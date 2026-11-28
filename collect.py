@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v101"
+APP_VERSION = "v102"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -1782,19 +1782,35 @@ def _draw_summary_unit_block_bi(c, font_name, ar, page_w, unit, tid, unit_code="
 
 def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, total_count, pdf_count,
                         manual_count, void_count, total_sum, chosen_unit="", chosen_tid="",
-                        total_label="إجمالي مبالغ السيستم:", footer_top="", footer_bottom="",
+                        total_label="إجمالي السيستم", footer_top="", footer_bottom="",
                         show_date_row=True, big=True):
     """الرسم الوحيد لإيصال ملخص الفحص (البرنامج + الإضافة + الأرشيف).
-    v96: نفس تصميم v95 بالظبط (نفس المربعات والترتيب والمقاسات) بس العناوين عربي + إنجليزي،
-    وكود الوحدة بالإنجليزي تحت اسمها، وكل رقم لسه في سطر لوحده (A2R-POS2 القديم بيقراه زي ما هو)."""
-    PAGE_W, PAGE_H = 226, 500
-    c = canvas.Canvas(pdf_path, pagesize=(PAGE_W, PAGE_H))
+    v100: الإيصال مضغوط وطوله على قد المحتوى. صفوف اليدوي والملغي بتطبع بس لو أكبر من صفر.
+    العناوين الإنجليزي (TOTAL/CARD/MANUAL/VOID و SYSTEM TOTAL و EGP) ثابتة عشان POS2 بيقراها بالـ OCR."""
+    PAGE_W = 226
     font_name = _summary_slip_font()
 
     def _ar(txt):
         try: return get_display(arabic_reshaper.reshape(str(txt)))
         except Exception: return str(txt)
 
+    rows = [("وحدة المرور", "UNIT", unit_label)]
+    if show_date_row:
+        rows.append(("تاريخ التقرير", "DATE", date_label))
+    rows += [
+        ("إجمالي العمليات", "TOTAL", f"{int(total_count or 0):,}"),
+        ("إيصالات إلكترونية", "CARD", f"{int(pdf_count or 0):,}"),
+    ]
+    if int(manual_count or 0) > 0:
+        rows.append(("معاملات يدوية", "MANUAL", f"{int(manual_count):,}"))
+    if int(void_count or 0) > 0:
+        rows.append(("معاملات ملغية", "VOID", f"{int(void_count):,}"))
+
+    ROW_H, PITCH, BOX_H = 22, 26, 34
+    reserve = 182 if chosen_unit else 62
+    PAGE_H = int(72 + len(rows) * PITCH + BOX_H + 10 + reserve)
+
+    c = canvas.Canvas(pdf_path, pagesize=(PAGE_W, PAGE_H))
     unit_code = UNIT_LATIN.get(str(chosen_unit or "").strip(), "")
     c.setStrokeColorRGB(0.15, 0.35, 0.55)
     c.setLineWidth(1.5)
@@ -1807,50 +1823,50 @@ def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, to
     c.setFillColorRGB(0.15, 0.15, 0.15)
     c.drawCentredString(PAGE_W / 2, PAGE_H - 52, subtitle)
     c.setStrokeColorRGB(0.6, 0.6, 0.6)
+    c.setLineWidth(1)
     c.line(14, PAGE_H - 64, PAGE_W - 14, PAGE_H - 64)
 
-    y = PAGE_H - 92
-    rows = [("وحدة المرور", "UNIT", unit_label)]
-    if show_date_row:
-        rows.append(("تاريخ التقرير", "DATE", date_label))
-    rows += [
-        ("إجمالي العمليات", "TOTAL", f"{int(total_count or 0):,}"),
-        ("إيصالات إلكترونية", "CARD", f"{int(pdf_count or 0):,}"),
-        ("معاملات يدوية", "MANUAL", f"{int(manual_count or 0):,}"),
-        ("معاملات ملغية", "VOID", f"{int(void_count or 0):,}"),
-    ]
+    ty = PAGE_H - 72                      # أعلى الصف الحالي
     lbl_sz, val_sz = (10, 11) if big else (9.5, 10.5)
     for lbl, en, val in rows:
+        yb = ty - ROW_H                   # أسفل الصف
         c.setFillColorRGB(0.94, 0.96, 0.98)
-        c.rect(12, y - 6, PAGE_W - 24, 24, fill=True, stroke=False)
+        c.rect(12, yb, PAGE_W - 24, ROW_H, fill=True, stroke=False)
         c.setFont(font_name, lbl_sz)
         c.setFillColorRGB(0.25, 0.25, 0.25)
         t_ar = _ar(lbl)
-        c.drawRightString(PAGE_W - 18, y + 2, t_ar)
+        c.drawRightString(PAGE_W - 18, yb + 7, t_ar)
         w_ar = pdfmetrics.stringWidth(t_ar, font_name, lbl_sz)
         c.setFont("Helvetica-Bold", 7.5)
         c.setFillColorRGB(0.3, 0.35, 0.45)
-        c.drawRightString(PAGE_W - 18 - w_ar - 5, y + 3, en)
+        c.drawRightString(PAGE_W - 18 - w_ar - 5, yb + 8, en)
         c.setFont(font_name, val_sz)
         c.setFillColorRGB(0.0, 0.0, 0.0)
-        c.drawString(18, y + 2, _ar(val))
-        y -= 30
+        c.drawString(18, yb + 7, _ar(val))
+        ty -= PITCH
 
-    # المربع الأخضر: نزل 4 نقط عشان مايغطيش آخر سطر (كان بيركب عليه في v95)
-    c.setFillColorRGB(0.08, 0.48, 0.28)
-    c.roundRect(12, y - 22, PAGE_W - 24, 46, 5, fill=True, stroke=False)
-    c.setFont(font_name, 11 if big else 10)
-    c.setFillColorRGB(1, 1, 1)
-    c.drawRightString(PAGE_W - 20, y + 4, _ar(total_label))
+    # صندوق إجمالي السيستم: فاتح بكتابة سودا (أوضح للكاميرا و OCR)
+    c.setFillColorRGB(0.925, 0.957, 0.937)
+    c.setStrokeColorRGB(0.078, 0.478, 0.278)
+    c.setLineWidth(1.2)
+    c.roundRect(12, ty - BOX_H, PAGE_W - 24, BOX_H, 5, fill=True, stroke=True)
+    c.setFillColorRGB(0.078, 0.478, 0.278)
+    c.rect(12, ty - BOX_H + 1, 4, BOX_H - 2, fill=True, stroke=False)
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont(font_name, 10.5 if big else 10)
+    c.drawRightString(PAGE_W - 20, ty - 15, _ar(total_label))
     c.setFont("Helvetica-Bold", 7.5)
-    c.drawString(20, y + 5, "SYSTEM TOTAL")
-    c.setFont("Helvetica-Bold", 15 if big else 14)
-    c.drawCentredString(PAGE_W / 2, y - 13, f"{float(total_sum or 0):,.2f} EGP")
+    c.setFillColorRGB(0.12, 0.12, 0.12)
+    c.drawRightString(PAGE_W - 20, ty - 27, "SYSTEM TOTAL")
+    c.setFont("Helvetica-Bold", 11 if big else 10.5)
+    c.setFillColorRGB(0, 0, 0)
+    c.drawString(24, ty - 22, f"{float(total_sum or 0):,.2f} EGP")
 
     if chosen_unit:
         _draw_summary_unit_block_bi(c, font_name, _ar, PAGE_W, chosen_unit, chosen_tid, unit_code)
 
     c.setStrokeColorRGB(0.7, 0.7, 0.7)
+    c.setLineWidth(1)
     c.line(14, 46, PAGE_W - 14, 46)
     c.setFont("Helvetica", 8)
     c.setFillColorRGB(0.35, 0.35, 0.35)
@@ -1999,7 +2015,7 @@ def build_summary_pdf_file(info, pdf_path, chosen_unit, chosen_tid):
     """يبني إيصال ملخص الفحص PDF (نفس تصميم البرنامج الرسمي) للاستخدام من البرنامج والإضافة معًا.
     v96: الرسم كله في render_summary_slip (مكان واحد بدل 3 نسخ)."""
     return render_summary_slip(
-        pdf_path, title="إيصال ملخص الفحص", subtitle=f"A2R Operations Console {APP_VERSION}",
+        pdf_path, title="إيصال ملخص الفحص", subtitle="A2R SYSTEM",
         unit_label=info.get('unit', '-'), date_label=info.get('date_label', '-'),
         total_count=info.get('total_count', 0), pdf_count=info.get('pdf_count', 0),
         manual_count=info.get('manual_count', 0), void_count=info.get('void_count', 0),
