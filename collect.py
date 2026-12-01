@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v103"
+APP_VERSION = "v104"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
