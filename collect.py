@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v108"
+APP_VERSION = "v109"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -6165,12 +6165,13 @@ import weakref
 
 from PySide6.QtCore import Qt, QTimer, QByteArray, QSize, QEvent, QObject, Signal, QRect, QRectF, QPointF
 from PySide6.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QKeySequence, QShortcut, QAction,
-                           QGuiApplication, QPen, QFontMetrics)
+                           QGuiApplication, QPen, QFontMetrics, QCursor)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QLineEdit, QComboBox, QCheckBox,
                                QProgressBar, QFrame, QHBoxLayout, QVBoxLayout, QMessageBox, QFileDialog,
                                QInputDialog, QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView,
-                               QMenu, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter, QDialog)
+                               QMenu, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter, QDialog,
+                               QToolTip)
 
 
 FONT_FAMILIES = ["Segoe UI", "Noto Sans Arabic", "Noto Sans", "Tahoma", "Arial"]
@@ -8274,7 +8275,63 @@ class Tree(QTreeWidget, TkCompat):
             return
         iid = it.data(0, Qt.UserRole)
         self.selection_set(iid)
+        # v109: الخانة اللي عليها الكليك اليمين هي اللي «نسخ» بينسخها
+        col = self.columnAt(pos.x())
+        self._ctx_col = col if col >= 0 else 0
+        self.setCurrentItem(it, self._ctx_col)
         self._menu_cb(iid, self.viewport().mapToGlobal(pos))
+
+    # ───── v109: نسخ أي خانة من السجل (Ctrl+C أو كليك يمين) ─────
+    @staticmethod
+    def _cell_txt(it, col):
+        t = it.text(col).strip() if it is not None and col >= 0 else ""
+        return "" if t == "-" else t
+
+    def _put_clip(self, txt):
+        if not txt:
+            return False
+        QGuiApplication.clipboard().setText(txt)
+        try:
+            QToolTip.showText(QCursor.pos(), T2("✓ اتنسخ", "✓ Copied"), self)
+            QTimer.singleShot(1200, QToolTip.hideText)
+        except Exception:
+            pass
+        return True
+
+    def copy_cell(self, col=None):
+        it = self.currentItem()
+        if it is None:
+            sel = self.selectedItems()
+            it = sel[0] if sel else None
+        if it is None:
+            return False
+        if col is None:
+            col = self.currentColumn()
+        if col is None or col < 0:
+            col = 0
+        return self._put_clip(self._cell_txt(it, col))
+
+    def copy_row(self):
+        it = self.currentItem()
+        if it is None:
+            sel = self.selectedItems()
+            it = sel[0] if sel else None
+        if it is None:
+            return False
+        return self._put_clip("\t".join(self._cell_txt(it, c) for c in range(self.columnCount())))
+
+    def copy_menu_items(self):
+        col = getattr(self, "_ctx_col", 0)
+        return [None,
+                ("📋 " + tr("copy"), lambda: self.copy_cell(col)),
+                ("📋 " + T2("نسخ الصف كله", "Copy whole row"), self.copy_row)]
+
+    def keyPressEvent(self, e):
+        if e.matches(QKeySequence.Copy):
+            self.copy_cell()
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
     def batch(self, on):
         self.setUpdatesEnabled(not on)
@@ -10723,7 +10780,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def _tx_pop(iid, pos):
             items = [(tr("menu_open_file"), open_receipt), (tr("menu_reprint"), reprint_receipt)]
             if is_admin: items.append((T2("📂 فتح الفولدر", "📂 Open folder"), open_receipt_folder))
-            popup_menu(win, items, pos)
+            popup_menu(win, items + tx_tree.copy_menu_items(), pos)
         tx_tree.set_context_menu(_tx_pop)
 
         leg2 = QLabel(legend_html([(tagc["dup"][0], T2("مكرر", "Duplicate")), (tagc["missing"][0], T2("ناقص", "Incomplete")),
@@ -10831,7 +10888,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 items.append((T2("📂 فولدر اليوم", "📂 Day folder"), d_folder))
                 items.append((T2("♻️ إعادة أرشفة اليوم ده", "♻️ Re-archive this day"),
                               lambda: run_rearchive([st["iso"]] if st["iso"] else [])))
-            popup_menu(win, items, pos)
+            popup_menu(win, items + day_tree.copy_menu_items(), pos)
         day_tree.set_context_menu(_dpop)
 
         # ================= تبويب البحث العام =================
@@ -10962,7 +11019,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             items = [(T2("📄 فتح الإيصال", "📄 Open receipt"), open_result)]
             if is_admin: items.append((T2("📂 فتح فولدر اليوم", "📂 Open day folder"), lambda: open_result(folder_only=True)))
             items.append((T2("📋 عرض كل معاملات اليوم ده", "📋 View all transactions of this day"), view_result_day))
-            popup_menu(win, items, pos)
+            popup_menu(win, items + s_tree.copy_menu_items(), pos)
         s_tree.set_context_menu(_spop)
 
         load_days()
@@ -11141,7 +11198,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def show_row_menu(iid, pos):
             items = self._rec_menu_items(open_selected, reprint_selected, open_folder,
                                          cancel_selected if live else None, restore_selected_void if live else None)
-            popup_menu(win, items, pos)
+            popup_menu(win, items + tree.copy_menu_items(), pos)
         tree.set_context_menu(show_row_menu)
         win.bind("<Escape>", lambda e: win.destroy())
         win.bind("<Control-f>", lambda e: search_entry.setFocus())
