@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v110"
+APP_VERSION = "v111"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -843,7 +843,7 @@ LANGUAGES = {
         "start": "⚡ START EXTRACTION", "reset": "Reset",
         "manual": "➕ Manual", "summary_btn": "📊 Summary", "print_slip": "🖨️ Photocopy", "arch_hist_btn": "📚 Archive History", "view_records": "🔍 Records Viewer",
         "export_pdf": "📄 PDF Summary", "kpi1": "OPERATIONS", "kpi2": "TOTAL SUM",
-        "open_excel": "📊 Open Excel", "currency": "EGP", "open_chrome": "🌐 Traffic Portal",
+        "open_excel": "📊 Open Excel", "currency": "EGP", "open_chrome": "🌐 Traffic Portal", "ins_calc": "🧮 Insurance Calc",
         "cash_btn": "💵 Cash", "clean_downloads": "📦 Archive", "autosync_on": "Auto Sync ON", "autosync_off": "Auto Sync OFF",
         "autoprint_on": "Auto Print ON", "autoprint_off": "Auto Print OFF", "invalid_date": "Invalid Date selected!",
         "dir_missing": "Receipts directory not found!", "pdf_missing": "pdftotext.exe not found in directory:\n",
@@ -899,7 +899,7 @@ LANGUAGES = {
         "start": "⚡ بدء استخراج ومعالجة البيانات", "reset": "تصفير",
         "manual": "➕ إضافة يدوي", "summary_btn": "📊 ملخص الفحص", "print_slip": "🖨️ إيصال تصوير", "arch_hist_btn": "📚 سجل الأرشيف", "view_records": "🔍 عرض السجلات",
         "export_pdf": "📄 تقرير PDF", "kpi1": "عدد العمليات", "kpi2": "إجمالي مبالغ السيستم",
-        "open_excel": "📊 فتح الإكسيل", "currency": "ج.م", "open_chrome": "🌐 بوابة المرور",
+        "open_excel": "📊 فتح الإكسيل", "currency": "ج.م", "open_chrome": "🌐 بوابة المرور", "ins_calc": "🧮 حاسبة التأمين",
         "cash_btn": "💵 حاسبة الكاش", "clean_downloads": "📦 أرشفة", "autosync_on": "مزامنة تلقائية: مفعل", "autosync_off": "مزامنة تلقائية: معطل",
         "autoprint_on": "طباعة فورية: مفعل", "autoprint_off": "طباعة فورية: معطل", "invalid_date": "التاريخ المحدد غير صحيح!",
         "dir_missing": "مجلد الإيصالات المحدد غير موجود!",
@@ -6124,7 +6124,17 @@ class ConsoleLogic:
         global SOUND_MUTED
         SOUND_MUTED = not SOUND_MUTED
         self.btn_mute.configure(text="🔇 Muted" if SOUND_MUTED else "🔊 Sound")
+        self._tail_tips()
         _save_app_prefs(sound_muted=SOUND_MUTED)
+
+    def _tail_tips(self):
+        """v111: اللغة والصوت أيقونات بس → التلميح بيقول الحالة واللي هيحصل بالدوسة."""
+        try:
+            self.btn_lang.setToolTip(T2("تغيير اللغة ← English", "Switch language → عربي"))
+            self.btn_mute.setToolTip(T2("الصوت مكتوم — دوس للتشغيل", "Sound muted — click to unmute") if core.SOUND_MUTED
+                                     else T2("الصوت شغال — دوس للكتم", "Sound on — click to mute"))
+        except Exception as e:
+            core._log_silent("tail_tips", e)
 
     def _render_status_bar(self, count, total):
         """شريط الحالة السفلي: عدد العمليات وإجمالي المبالغ (بيتحدث لايف مع كل فحص أو مسح)."""
@@ -6217,6 +6227,7 @@ class ConsoleLogic:
         self.btn_excel.configure(text=L["open_excel"])
         self.btn_arch_full.configure(text=L["arch_hist_btn"])
         self.btn_chrome.configure(text=L["open_chrome"])
+        self.btn_ins_calc.configure(text=L["ins_calc"])
         for _cap, _ar, _en in getattr(self, "_bar_captions", []):
             _cap.configure(text=_ar if lang == "ar" else _en)
         self._render_status_bar(getattr(self, "_status_count_val", 0), getattr(self, "_status_total_val", 0.0))
@@ -7308,6 +7319,7 @@ def build_glass_background(key, w, h, rtl=True):
 
 # ───────────────────────── الأيقونات (SVG outline) ─────────────────────────
 ICON_PATHS = dict(
+    calc="M6 3h12v18H6zM9 6h6v3H9zM9 12h.01M12 12h.01M15 12h.01M9 15h.01M12 15h.01M15 15h.01M9 18h.01M12 18h.01M15 18h3",   # v111
     plus="M12 5v14M5 12h14", chart="M4 20V10M10 20V4M16 20v-7M22 20H2",
     cash="M3 7h18v10H3zM12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5",
     box="M3 7h18v4H3zM5 11v9h14v-9M10 15h4", reset="M3 12a9 9 0 1 0 3-6.7M3 4v5h5",
@@ -7337,7 +7349,7 @@ EMOJI_ICON = {
     "🔒": "lock", "⚙": "gear", "🔄": "reset", "🗖": "maximize", "♻": "reset", "📂": "folder", "📁": "folder",
     "🗄": "archive", "🧩": "puzzle", "⛶": "expand", "✖": "x", "📅": "cal", "👈": "arrowl", "⏳": "hourglass",
     "⚠": "alert", "✅": "check", "🏢": "building", "📋": "list", "▶": "play", "👁": "eye", "🙈": "eyeoff",
-    "🔇": "mute", "🔊": "sound", "📈": "chart",
+    "🔇": "mute", "🔊": "sound", "📈": "chart", "🧮": "calc",
 }
 _EMOJI_RE = re.compile(r"^\s*([\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF])[\uFE0F\u200D]*\s*")
 
@@ -9078,6 +9090,7 @@ APP_TITLE = f"A2R SYSTEM - {APP_OWNER}"     # اسم النافذة (برضه ب
 APP_NAME = "A2R SYSTEM"
 FOOT_TEXT = f"A2R {APP_VERSION} • {APP_OWNER} • Alexandria"
 FULL_W, FULL_H = 800, 472   # كانت 800×500: الأرشفة والمفتاحين اتنقلوا للشريط الجانبي
+RAIL_TAIL_H = 21     # v111: صف اللغة والصوت (أيقونات بس) — كانوا زرارين 40 بكلام
 RAIL_BTN_H = 46      # كان 40: سطرين في الشريط الجانبي كانوا بيتزنقوا
 MINI_W, MINI_H = 440, 232
 
@@ -9548,6 +9561,378 @@ class _ActivityFilter(QObject):
 
 
 # ───────────────────────── النافذة الرئيسية ─────────────────────────
+import math
+# ===== v111: حاسبة التأمين الإجباري (منقولة بالحرف من صفحة insurance-calc/index.html — قانون 155 لسنة 2024) =====
+# حاسبة بس: مفيش أي ربط بالمعاملة اليدوية ولا الإيصالات ولا الإجماليات ولا الداتابيز، ومبيتحفظش حاجة.
+# كل جدول: [حد أعلى للشريحة، القسط السنوي، القسط الشهري، الوصف(، أقل عدد)]
+INS_CC = [[999, 115, 11.5, "أقل من 1000 سي سي"], [1300, 135, 15, "من 1000 لـ 1300 سي سي"], [1600, 170, 18, "من 1301 لـ 1600 سي سي"], [2000, 185, 20, "من 1601 لـ 2000 سي سي"], [2500, 215, 25, "من 2001 لـ 2500 سي سي"], [1000000000000, 400, 40, "أكتر من 2500 سي سي"]]
+INS_KW = [[100, 200, 20, "حتى 100 كيلو وات"], [150, 210, 21, "من 101 لـ 150 كيلو وات"], [200, 225, 23, "من 151 لـ 200 كيلو وات"], [1000000000000, 240, 25, "أكتر من 200 كيلو وات"]]
+INS_LOAD = [[750, 300, 30, "حتى 750 كجم"], [2000, 380, 40, "من 751 لـ 2,000 كجم"], [3000, 580, 60, "من 2,001 لـ 3,000 كجم"], [5000, 750, 75, "من 3,001 لـ 5,000 كجم"], [10000, 1000, 100, "من 5,001 لـ 10,000 كجم"], [15000, 1450, 145, "من 10,001 لـ 15,000 كجم"], [20000, 1950, 195, "من 15,001 لـ 20,000 كجم"]]
+INS_WEIGHT = [[750, 230, 25, "حتى 750 كجم"], [2000, 300, 30, "من 751 لـ 2,000 كجم"], [3000, 480, 50, "من 2,001 لـ 3,000 كجم"], [5000, 600, 60, "من 3,001 لـ 5,000 كجم"], [10000, 850, 85, "من 5,001 لـ 10,000 كجم"], [15000, 1220, 120, "من 10,001 لـ 15,000 كجم"], [20000, 1720, 170, "من 15,001 لـ 20,000 كجم"], [1000000000000, 2470, 250, "أكتر من 20,000 كجم"]]
+INS_SEMI = [[5000, 680, 70, "حتى 5,000 كجم"], [10000, 820, 85, "من 5,001 لـ 10,000 كجم"], [15000, 1200, 120, "من 10,001 لـ 15,000 كجم"], [20000, 1280, 130, "من 15,001 لـ 20,000 كجم"]]
+INS_TRAIL = [[5000, 830, 85, "حتى 5,000 كجم"], [10000, 1150, 115, "من 5,001 لـ 10,000 كجم"], [15000, 1550, 155, "من 10,001 لـ 15,000 كجم"], [20000, 2200, 220, "من 15,001 لـ 20,000 كجم"]]
+INS_AXLE = [[1, 700, 70, "محور واحد"], [2, 980, 100, "محورين"], [3, 1400, 140, "تلات محاور"], [1000000000000, 2250, 225, "أكتر من تلات محاور"]]
+INS_BUS_PUB = [[29, 600, 60, "من 17 لـ 29 راكب", 17], [52, 950, 95, "من 30 لـ 52 راكب"]]
+INS_BUS_PRV = [[14, 600, 60, "حتى 14 راكب"], [26, 1300, 130, "من 15 لـ 26 راكب"], [52, 1460, 145, "من 27 لـ 52 راكب"]]
+INS_BUS_SCH = [[14, 600, 60, "من 8 لـ 14 راكب", 8], [26, 1300, 130, "من 15 لـ 26 راكب"], [52, 1460, 145, "من 27 لـ 52 راكب"]]
+INS_BUS_TRP = [[14, 950, 95, "حتى 14 راكب"], [26, 1300, 130, "من 15 لـ 26 راكب"], [52, 1460, 145, "من 27 لـ 52 راكب"]]
+INS_BUS_TUR = [[14, 1100, 110, "حتى 14 راكب"], [26, 1350, 135, "من 15 لـ 26 راكب"], [52, 1670, 170, "من 27 لـ 52 راكب"]]
+INS_TABLES = {"CC": INS_CC, "KW": INS_KW, "LOAD": INS_LOAD, "WEIGHT": INS_WEIGHT, "SEMI": INS_SEMI, "TRAIL": INS_TRAIL, "AXLE": INS_AXLE, "BUS_PUB": INS_BUS_PUB, "BUS_PRV": INS_BUS_PRV, "BUS_SCH": INS_BUS_SCH, "BUS_TRP": INS_BUS_TRP, "BUS_TUR": INS_BUS_TUR}
+INS_TYPES = [
+    {"n": "ملاكي", "k": "car"},
+    {"n": "نقل", "k": "band", "t": "LOAD", "lbl": "الحمولة (كجم)", "over": [70, 8], "extra": ["عدد الركاب غير السائق (نقل مشترك)", 35, 5]},
+    {"n": "معدات", "k": "band", "t": "WEIGHT", "lbl": "الوزن (كجم)"},
+    {"n": "قاطرة (رأس جرار)", "k": "band", "t": "AXLE", "lbl": "عدد المحاور"},
+    {"n": "نصف المقطورة", "k": "band", "t": "SEMI", "lbl": "الحمولة (كجم)", "over": [40, 5]},
+    {"n": "المقطورة", "k": "band", "t": "TRAIL", "lbl": "الحمولة (كجم)", "over": [40, 5]},
+    {"n": "سيارة أجرة", "k": "pax", "base": [5, 170, 17], "per": [30, 3], "lbl": "عدد الركاب"},
+    {"n": "سيارة أجرة سياحة", "k": "pax", "base": [7, 970, 100], "per": None, "lbl": "عدد الركاب"},
+    {"n": "أتوبيس عام", "k": "bus", "t": "BUS_PUB", "per": [110, 10]},
+    {"n": "أتوبيس خاص", "k": "bus", "t": "BUS_PRV", "per": [55, 5]},
+    {"n": "أتوبيس مدارس", "k": "bus", "t": "BUS_SCH", "per": [55, 5]},
+    {"n": "أتوبيس رحلات", "k": "bus", "t": "BUS_TRP", "per": [55, 5]},
+    {"n": "أتوبيس سياحي", "k": "bus", "t": "BUS_TUR", "per": [110, 10]},
+    {"n": "دراجة نارية مفردة", "k": "moto", "m": {"cc": [[500, 110, 10, "حتى 500 سي سي"], [1000000000000, 185, 20, "أكتر من 500 سي سي"]], "kw": [[10, 190, 20, "حتى 10 كيلو وات"], [1000000000000, 220, 25, "أكتر من 10 كيلو وات"]]}},
+    {"n": "دراجة نارية بصندوق جانبي", "k": "moto", "m": {"cc": [[500, 130, 15, "حتى 500 سي سي"], [1000000000000, 225, 25, "أكتر من 500 سي سي"]], "kw": [[10, 230, 25, "حتى 10 كيلو وات"], [1000000000000, 270, 30, "أكتر من 10 كيلو وات"]]}},
+    {"n": "دراجة نارية بصندوق خلفي", "k": "moto", "m": {"cc": [[500, 160, 15, "حتى 500 سي سي"], [1000000000000, 280, 30, "أكتر من 500 سي سي"]], "kw": [[10, 300, 30, "حتى 10 كيلو وات"], [1000000000000, 320, 35, "أكتر من 10 كيلو وات"]]}},
+    {"n": "دراجة نارية ذو أربع عجلات", "k": "moto", "m": {"cc": [[500, 170, 15, "حتى 500 سي سي"], [1000000000000, 280, 30, "أكتر من 500 سي سي"]], "kw": [[10, 285, 30, "حتى 10 كيلو وات"], [1000000000000, 320, 35, "أكتر من 10 كيلو وات"]]}},
+    {"n": "دراجة نارية أجرة", "k": "pax", "base": [3, 185, 20], "per": [30, 3], "lbl": "عدد الركاب"},
+    {"n": "رخص تجارية", "k": "flat", "a": 2780, "mo": 280, "lbl": "عدد الرخص", "cnt": True},
+    {"n": "جرار زراعي", "k": "flat", "a": 140, "mo": 15},
+    {"n": "المقطورة الزراعية", "k": "flat", "a": 45, "mo": 4.5},
+    {"n": "الملحقة لعربة ملاكي", "k": "flat", "a": 140, "mo": 15},
+    {"n": "الملحقة — الكرافان", "k": "flat", "a": 560, "mo": 55},
+    {"n": "إسعاف", "k": "flat", "a": 40, "mo": 5},
+    {"n": "تحت الطلب", "k": "flat", "a": 40, "mo": 5},
+    {"n": "إطفاء", "k": "flat", "a": 40, "mo": 5},
+    {"n": "الهيئة الدبلوماسية وما في حكمها (ولوحات «د» زي د/11)", "k": "flat", "a": 1110, "mo": 110},
+    {"n": "لوحات مؤقتة", "k": "tmp"},
+    {"n": "دراجة نارية مفردة", "k": "cus", "p": [90, 175, 265, 90]},
+    {"n": "سايد كار", "k": "cus", "p": [90, 175, 265, 90]},
+    {"n": "دراجة ناريه صندوق", "k": "cus", "p": [90, 175, 265, 90]},
+    {"n": "بيتش باجى", "k": "cus", "p": [90, 175, 265, 90]},
+    {"n": "توك توك", "k": "cus", "p": [90, 175, 265, 90]},
+    {"n": "جيب مقفوله", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "ليموزين", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "ستيشن", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "كابورليه", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "كوبيه", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "جيب مكشوف", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "هاتشباك", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "ملحقه شاسيه", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "ليموجيب", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "جيب", "k": "cus", "p": [265, 615, 875, 265]},
+    {"n": "فان مقفوله", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "بيك اب", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "اسعاف", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "فان", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "ملحقه صندوق", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "بيك اب مزدوجة", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "نقل", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "مزدوجه مقفول", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "بيك اب مزدوجة ومقفول", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "سوبر فان", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "معدة ثقيلة", "k": "cus", "p": [350, 700, 1050, 350]},
+    {"n": "نصف مقطورة سايلون", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "مطافي", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "كارافان", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "مضخة أسمنت", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "ميكروباص", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "نقل مسطح", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "نقل بجوانب", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "صندوق مغلق", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "فنطاس", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "ثلاجة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "ونش", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "جرار", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "اوتوبيس", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "خلاط خرسانة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "قاطرة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "كساحة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "مينى باص", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "جريدر", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "لودر", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "حفار", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "ونش بشوكة", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "نصف مقطورة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "بلدوزر", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "كلارك", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "حاملة سيارات", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "مينى فان", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "بيك آب طويل", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "سلة اناره", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "اختبارات كهرباء", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مجسات كهرباء", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "خزان اسمنت", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "ونش تلسكوبي", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مجهزة ورشه", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "سلم هيدروليكي", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "بكرة كابلات", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "جمالون", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مضخة خرسانة", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مكنسة نظافة", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "خزينة نقل أموال", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "لفت باك", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "شفاط", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مكتب متنقل", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مكبس قمامه", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "هاي روف", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "مجهزة مكبس", "k": "cus", "p": [315, 625, 1000, 315]},
+    {"n": "قفص حديد", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "صندوق شبك", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "جوانب مشمع", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "عيادة متنقلة", "k": "cus", "p": [440, 875, 1400, 440]},
+    {"n": "قلاب", "k": "cus", "p": [525, 1050, 1665, 525]},
+    {"n": "مقطورة", "k": "cus", "p": [525, 1050, 1665, 525]},
+    {"n": "طبلية", "k": "cus", "p": [525, 1050, 1665, 525]},
+    {"n": "مقطورة مسطح", "k": "cus", "p": [525, 1050, 1665, 525]},
+    {"n": "مقطورة بجوانب", "k": "cus", "p": [525, 1050, 1665, 525]},
+    {"n": "مقطورة زراعية", "k": "cusA", "a": 265, "f": 35},
+    {"n": "جرار زراعي", "k": "cusA", "a": 265, "f": 35},
+]
+
+
+_INS_WS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_INS_RE_WS = re.compile("[\u066c" + re.escape(_INS_WS) + "]")
+_INS_RE_THC = re.compile(r"[\u060c,](?=[0-9]{3}([^0-9]|$))")
+_INS_RE_COMMA = re.compile(r"[\u060c,]")
+_INS_RE_THD = re.compile(r"\.(?=[0-9]{3}([^0-9]|$))")
+_INS_RE_JUNK = re.compile(r"[^0-9.]")
+_INS_RE_PF = re.compile(r"[0-9]+\.?[0-9]*|\.[0-9]+")
+INS_YEARS_TXT = ["من غير سنين", "سنة", "سنتين", "3 سنين"]
+
+
+def ins_num(v):
+    """نفس num() في الصفحة: أرقام عربي، «٫» عشري، نقطة/فاصلة + 3 أرقام = آلاف، غير كده الفاصلة عشري. مش رقم → None."""
+    v = "" if v is None else str(v)
+    v = "".join(chr(ord(c) - 1632 + 48) if "\u0660" <= c <= "\u0669" else c for c in v)
+    v = v.replace("\u066b", ".")
+    v = _INS_RE_WS.sub("", v)
+    v = _INS_RE_THC.sub("", v)
+    v = _INS_RE_COMMA.sub(".", v)
+    v = _INS_RE_THD.sub("", v)
+    v = _INS_RE_JUNK.sub("", v)
+    if v == "":
+        return None
+    m = _INS_RE_PF.match(v)
+    return float(m.group(0)) if m else None
+
+
+def _ins_round2(x):
+    return math.floor(x * 100 + 0.5) / 100
+
+
+def ins_money(x):
+    s = ("%.2f" % _ins_round2(x)).split(".")
+    return re.sub(r"\B(?=(\d{3})+(?!\d))", ",", s[0]) + "." + s[1]
+
+
+def _ins_js(x):
+    """رقم زي ما الجافاسكريبت بيكتبه (2 مش 2.0)."""
+    if isinstance(x, int):
+        return str(x)
+    if x == int(x) and abs(x) < 1e21:
+        return str(int(x))
+    r = repr(x)
+    if "e" in r:
+        if abs(x) >= 1e-6:
+            from decimal import Decimal
+            return format(Decimal(r), "f")
+        mant, ex = r.split("e")
+        return mant + "e" + ("-" if ex.startswith("-") else "+") + ex.lstrip("+-").lstrip("0")
+    return r
+
+
+def _ins_band(t, v):
+    for row in t:
+        if v <= row[0]:
+            return row
+    return None
+
+
+def ins_months_txt(i):
+    return "من غير شهور" if i == 0 else ("شهر / كسر شهر" if i == 1 else ("شهرين" if i == 2 else f"{i} شهور"))
+
+
+def ins_val_label(T, ev):
+    k = T["k"]
+    if k in ("car", "moto"):
+        return "القدرة (كيلو وات)" if ev else "السعة اللترية (سي سي)"
+    if k in ("band", "pax"):
+        return T["lbl"]
+    if k == "bus":
+        return "عدد الركاب"
+    if k == "flat" and T.get("cnt"):
+        return T["lbl"]
+    return ""
+
+
+def ins_layout(T):
+    """إيه اللي يظهر لكل نوع (نفس setup() في الصفحة)."""
+    k = T["k"]
+    cus = k.startswith("cus")
+    inf = []
+    if k == "band" and T.get("over") and T.get("t") != "AXLE":
+        inf.append("• الحمولة فوق 20,000 كجم: كل طن زيادة بيتحسب لوحده تلقائي.")
+    if k != "tmp":
+        inf.append("• أكتر من 10 شهور = سنة كاملة، وأقل من شهر = شهر (تلقائي في المدة).")
+    if k not in ("car", "moto", "tmp"):
+        inf.append("• الكهرباء والكهرباء & وقود: نفس السعر بنفس المعيار.")
+    inf.append("• عربيات الحكومة والقطاع العام وهيئة النقل العام: اختار النوع حسب اللوحة والترخيص — مفيش فرق سعر.")
+    return {
+        "fuel": k in ("car", "moto"),
+        "extra": bool(T.get("extra")),
+        "add": not cus,
+        "dip": not (k == "tmp" or "الدبلوماسية" in T["n"]),   # النوع الدبلوماسي نفسه مش محتاج علامة «د»
+        "months_only": k in ("tmp", "cus"),
+        "info": inf,
+    }
+
+
+INS_NOTES = [
+    "أكتر من 10 شهور لحد 12 شهر = قسط سنة كاملة.",
+    "أقل من شهر = قسط شهر.",
+    "مدة التأمين لازم تغطي مدة الضريبة + الـ 30 يوم اللي بعدها (اختار المدة على كده).",
+    "بروز وأطوال = +50% من القسط الصافي.",
+    "النقل المصرح له بركاب = 35 في السنة و5 في الشهر لكل راكب غير السائق + قسط الحمولة.",
+    "الكهرباء والكهرباء & وقود بتتحسب بنفس معيار نوعها (الحمولة / الوزن / المحاور / الركاب).",
+    "عربيات الحكومة والقطاع العام = زي العربيات الخاصة حسب نوع اللوحة والغرض من الترخيص.",
+    "باقي مركبات هيئة النقل العام بالقاهرة = زي المركبات العادية حسب نوعها.",
+    "لوحات «د» زي «د/11» = زي الهيئة الدبلوماسية.",
+    "الجمركي: الكهرباء والكهرباء & وقود بنفس أسعار غير الكهربا.",
+]
+
+
+def _ins_rate(T, s, lay):
+    if s.get("dip") and lay["dip"]:
+        return {"a": 1110, "m": 110, "d": "لوحة «د» = سعر الهيئة الدبلوماسية"}
+    k = T["k"]
+    v = ins_num(s.get("val"))
+    ev = s.get("fuel") == "e"
+    if k == "flat":
+        c = (1 if (v is None or v < 1) else math.floor(v)) if T.get("cnt") else 1
+        return {"a": T["a"] * c, "m": T["mo"] * c, "d": (_ins_js(c) + " رخصة") if T.get("cnt") else ""}
+    if v is None or v <= 0:
+        return {"err": "اكتب " + ins_val_label(T, ev)}
+    if k == "car":
+        b = _ins_band(INS_KW if ev else INS_CC, v)
+        return {"a": b[1], "m": b[2], "d": b[3] + (" (كهرباء)" if ev else "")}
+    if k == "moto":
+        b = _ins_band(T["m"]["kw"] if ev else T["m"]["cc"], v)
+        return {"a": b[1], "m": b[2], "d": b[3] + (" (كهرباء)" if ev else "")}
+    if k == "band":
+        t = INS_TABLES[T["t"]]
+        b = _ins_band(t, v)
+        if b:
+            r = {"a": b[1], "m": b[2], "d": b[3]}
+        else:
+            last = t[-1]
+            tons = math.ceil((v - last[0]) / 1000)
+            r = {"a": last[1] + tons * T["over"][0], "m": last[2] + tons * T["over"][1],
+                 "d": last[3] + " + " + _ins_js(tons) + " طن زيادة"}
+        if T.get("extra"):
+            x = ins_num(s.get("extra"))
+            if x is not None and x > 0:
+                r["a"] += x * T["extra"][1]; r["m"] += x * T["extra"][2]
+                r["d"] += " + " + _ins_js(x) + " راكب (نقل مشترك)"
+        return r
+    if k == "pax":
+        base = T["base"]
+        if v <= base[0]:
+            return {"a": base[1], "m": base[2], "d": "حتى " + _ins_js(base[0]) + " راكب"}
+        if not T.get("per"):
+            return {"err": "الشيت فيه " + T["n"] + " لحد " + _ins_js(base[0]) + " راكب بس"}
+        x = v - base[0]
+        return {"a": base[1] + x * T["per"][0], "m": base[2] + x * T["per"][1],
+                "d": "حتى " + _ins_js(base[0]) + " راكب + " + _ins_js(x) + " راكب زيادة"}
+    if k == "bus":
+        t = INS_TABLES[T["t"]]
+        mn = (t[0][4] if len(t[0]) > 4 else 0) or 1
+        if v < mn:
+            return {"err": T["n"] + " في الشيت بيبدأ من " + _ins_js(mn) + " راكب"}
+        b = _ins_band(t, v)
+        if b:
+            return {"a": b[1], "m": b[2], "d": b[3]}
+        l = t[-1]; x = v - l[0]
+        return {"a": l[1] + x * T["per"][0], "m": l[2] + x * T["per"][1], "d": l[3] + " + " + _ins_js(x) + " راكب زيادة"}
+    return {"err": "—"}
+
+
+def ins_calc(s):
+    """s: type (رقم النوع)، fuel ('f'/'e')، val، extra، years، months، tmpM، bruz، dip.
+    بيرجّع: ok، total (نص)، total_num، desc، err، hint، lines [(نص، مبلغ نص)]، note."""
+    T = INS_TYPES[int(s.get("type", 0))]
+    lay = ins_layout(T)
+    k = T["k"]
+    lines = []
+    res = {"ok": False, "total": "—", "total_num": None, "desc": "", "err": "", "hint": "", "lines": [], "note": ""}
+    if k == "tmp":
+        m = int(s.get("tmpM", 1))
+        net = 230 if m == 1 else (300 if m == 2 else 380 + (m - 3) * 40)
+        dd = "لوحات مؤقتة"; dur = ins_months_txt(m)
+        lines.append(("القسط (" + dur + ")", net))
+    elif k == "cus":
+        cm = int(s.get("tmpM", 1)); P = T["p"]
+        net = P[0] if cm == 1 else (P[1] if cm == 2 else P[2] + (cm - 3) * P[3])
+        dd = "تعريفة جمركية — " + T["n"]; dur = ins_months_txt(cm)
+        if cm <= 3:
+            lines.append(("القسط عن " + dur, net))
+        else:
+            lines.append(("القسط عن 3 شهور", P[2]))
+            lines.append(("كل شهر زيادة " + ins_money(P[3]) + " × " + str(cm - 3), (cm - 3) * P[3]))
+    elif k == "cusA":
+        ay = int(s.get("years", 1)); am = int(s.get("months", 0))
+        if ay == 0:
+            res["err"] = T["n"] + " الجمركي بيتحسب بالسنة — اختار سنة على الأقل"
+            return res
+        net = ay * T["a"] + am * T["f"]
+        lines.append(("القسط السنوي " + ins_money(T["a"]) + " × " + str(ay), ay * T["a"]))
+        if am > 0:
+            lines.append(("كل شهر زيادة " + ins_money(T["f"]) + " × " + str(am), am * T["f"]))
+        dd = "تعريفة جمركية — " + T["n"]
+        dur = INS_YEARS_TXT[ay] + ((" و" + ins_months_txt(am)) if am else "")
+    else:
+        r = _ins_rate(T, s, lay)
+        res["hint"] = ("الشريحة: " + r["d"]) if (not r.get("err") and r.get("d")) else ""
+        if r.get("err"):
+            res["err"] = r["err"]
+            return res
+        y = int(s.get("years", 1)); mo = int(s.get("months", 0))
+        if y == 0 and mo == 0:
+            res["err"] = "اختار المدة"
+            return res
+        net = 0
+        if y > 0:
+            net += y * r["a"]
+            lines.append(("القسط السنوي " + ins_money(r["a"]) + " × " + str(y) + (" سنة" if y == 1 else (" سنتين" if y == 2 else " سنين")), y * r["a"]))
+        if mo > 0:
+            if mo > 10:
+                net += r["a"]; lines.append((str(mo) + " شهور = قسط سنة كاملة", r["a"]))
+            else:
+                net += mo * r["m"]
+                lines.append(("القسط الشهري " + ins_money(r["m"]) + " × " + str(mo) + (" شهر" if mo == 1 else (" شهرين" if mo == 2 else " شهور")), mo * r["m"]))
+        dd = T["n"] + ((" — " + r["d"]) if r.get("d") else "")
+        dur = (INS_YEARS_TXT[y] if y else "") + (" و" if (y and mo) else "") + (ins_months_txt(mo) if mo else "")
+    cus = k.startswith("cus")
+    if not cus and s.get("bruz"):
+        bz = net * 0.5
+        lines.append(("القسط قبل البروز", net)); lines.append(("بروز وأطوال +50%", bz))
+        net += bz
+    tax = 2.9; stamp = net * 0.01; app = net * 0.006; sup = net * 0.001
+    tot = net + tax + stamp + app + sup
+    tot = _ins_round2(tot)
+    out = [(a, ins_money(b)) for a, b in lines]
+    out += [("القسط الصافي", ins_money(net)), ("الضريبة النوعية", ins_money(tax)),
+            ("نصف الدمغة النسبية 1%", ins_money(stamp)), ("رسم الإعتماد والمراجعة 0.6%", ins_money(app)),
+            ("رسم الإشراف والرقابة 0.1%", ins_money(sup)), ("القسط الإجمالي", ins_money(tot))]
+    res.update(ok=True, total=ins_money(tot), total_num=tot, desc=dd + " • " + dur, lines=out)
+    if cus:
+        res["note"] = "المركبات الكهربائية والكهرباء & وقود اللي بلوحات جمركية ليها نفس الأسعار."
+    elif k != "tmp" and int(s.get("months", 0)) > 10:
+        res["note"] = "لو المدة أكتر من 10 شهور لحد 12 شهر، القسط بيبقى قسط السنة كاملة (حسب الشيت)."
+    return res
+
+
 class MainWindow(QWidget, core.ConsoleLogic):
     def __init__(self):
         super().__init__()
@@ -9835,13 +10220,13 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.b_bar.layout().invalidate()
         if not self.is_mini_mode:
             for b in (self.btn_lang, self.btn_mute):
-                b.setFixedHeight(36 if compact else 40)
+                b.setFixedHeight(RAIL_TAIL_H)
             # شاشة صغيرة بتكبير 150%: الشعار يطلع الهيدر عشان الشريط يساع كل الأزرار
             self._dock_logo(rail=not compact)
         self._main_col.setSpacing(6 if compact else 8)
 
     def _rail_buttons(self):
-        return (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_excel, self.btn_print_slip,
+        return (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc, self.btn_excel, self.btn_print_slip,
                 self.btn_archive_downloads)
 
     def _dock_logo(self, rail):
@@ -9942,6 +10327,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.btn_view_rec = StackButton("", command=self.open_records_viewer)
         self.btn_arch_full = StackButton("", command=self.open_archive_history)
         self.btn_chrome = StackButton("", command=self.open_chrome_browser)
+        self.btn_ins_calc = StackButton("", command=self.open_ins_calc)   # v111: حاسبة التأمين — للكل (موظف ومشرف)
         self.btn_pdf_export = StackButton("", command=self.export_pdf_summary, role="tileaccent")
         self.btn_excel = StackButton("", command=self.open_excel)
         self.btn_print_slip = StackButton("", command=self.print_slip)
@@ -9964,10 +10350,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.sw_ingest.setFocusPolicy(Qt.StrongFocus)
         self.sw_ingest.deselect()
         self.f_ingest = RailToggle(self.sw_ingest, self.lbl_sw_ingest)
-        for b in (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_excel, self.btn_print_slip,
+        for b in (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc, self.btn_excel, self.btn_print_slip,
                   self.btn_archive_downloads):
             f = b.font(); f.setPointSizeF(7.2); b.setFont(f)
-        _mk_group("العرض", "View", [self.btn_view_rec, self.btn_arch_full, self.btn_chrome])
+        _mk_group("العرض", "View", [self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc])
         _mk_group("التقارير", "Reports", [self.btn_excel])
         self._cap_reports = self._bar_captions[-1][0]   # بيستخبى لو الإكسيل مستخبي (مش مشرف)
         _mk_group("الطباعة", "Print", [self.btn_print_slip])
@@ -10244,9 +10630,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if getattr(self, "_compact", False):
                 self._dock_logo(rail=False)
             for b in (self.btn_lang, self.btn_mute):
-                b._icon_only = False
-                b.set_stacked(True)
-                b.setFixedHeight(36 if getattr(self, "_compact", False) else 40)   # بعد set_stacked: الستايل كان بيرجّع الارتفاع الأدنى
+                # v111 (طلب أحمد): اللغة والصوت أيقونة بس جنب بعض في صف واحد صغير — دوسة تغيّر اللغة ودوسة تغيّر الصوت
+                b._icon_only = True
+                b.set_stacked(False, "pill")
+                b.setFixedHeight(RAIL_TAIL_H)   # بعد set_stacked: الستايل كان بيرجّع الارتفاع الأدنى
                 b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 self._rail_tail.addWidget(b, 1)
             self._cap_reports.setVisible(not self.btn_excel.isHidden())
@@ -10333,6 +10720,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             "btn_excel": T2("فتح ملف الإكسيل", "Open Excel file"),
             "btn_arch_full": T2("سجل الأرشيف الكامل (كل الأيام)", "Full archive history (all days)"),
             "btn_chrome": T2("فتح المتصفح", "Open browser"),
+            "btn_ins_calc": T2("حاسبة قسط التأمين الإجباري (حاسبة بس)", "Compulsory insurance premium calculator"),
             "btn_today": T2("تاريخ النهارده", "Set date to today"),
             "btn_yesterday": T2("تاريخ امبارح", "Set date to yesterday"),
             "btn_browse": T2("اختيار مجلد الإيصالات", "Choose receipts folder"),
@@ -10447,6 +10835,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         try:
             core.SOUND_MUTED = True
             self.btn_mute.configure(text="🔇 Muted")
+            self._tail_tips()
         except Exception as e:
             core._log_silent("reset_defaults#sound", e)
         try:
@@ -10487,6 +10876,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.lbl_ring_sub.configure(text=T2("تمت المعالجة", "Processed"))
         self._fill_theme_combo()
         self._install_tooltips()
+        self._tail_tips()
         self._ops_sig = None
         self._refresh_ops()
         try:
@@ -12652,6 +13042,181 @@ class MainWindow(QWidget, core.ConsoleLogic):
         win.bind("<Return>", apply_and_close)
         recalc()
         win.show_centered(self, 620 if _short else 410, 0 if _short else 470, focus=e_manual_cash)
+
+
+    # ---------- v111: حاسبة التأمين الإجباري (حاسبة بس — مالهاش علاقة بالمعاملة اليدوية ولا الإيصالات) ----------
+    def open_ins_calc(self):
+        old = getattr(self, "_ins_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.lift(); old.focus_force(); return
+        except Exception as _e: _log_silent("open_ins_calc#exists", _e)
+        win = Window(self, title=T2("🧮 حاسبة التأمين الإجباري", "🧮 Compulsory insurance calculator"))
+        self._ins_win = win
+        root = QVBoxLayout(win); root.setContentsMargins(14, 10, 14, 12); root.setSpacing(6)
+        root.addWidget(Label(T2("تعريفة قانون التأمين الموحد 155 لسنة 2024 • من غير نت",
+                                "Unified Insurance Law 155/2024 tariff • offline"), size=8, bold=False, color_key="muted"))
+        cols = QHBoxLayout(); cols.setSpacing(12); root.addLayout(cols)
+        # العمود الأول (يمين في العربي): الاختيارات
+        rc = QVBoxLayout(); rc.setSpacing(3)
+        lw = QWidget(); lc = QVBoxLayout(lw); lc.setContentsMargins(0, 0, 0, 0); lc.setSpacing(4)
+        cols.addLayout(rc, 1); cols.addWidget(lw, 1)
+
+        def lab(t):
+            return Label(t, size=8.4, bold=False, color_key="muted")
+        cb_type = Combo(readonly=True); cb_type.setMaxVisibleItems(20)
+        rows = []
+        for i, Tp in enumerate(INS_TYPES):
+            cu = Tp["k"].startswith("cus")
+            if cu and None not in rows:
+                cb_type.addItem("— تعريفة جمركية —"); rows.append(None)
+                try: cb_type.model().item(cb_type.count() - 1).setEnabled(False)
+                except Exception as _e: _log_silent("ins_hdr", _e)
+            cb_type.addItem(Tp["n"] + (" (جمركي)" if cu else "")); rows.append(i)
+        cb_fuel = Combo(readonly=True, values=["بنزين / سولار", "كهرباء أو كهرباء & وقود"])
+        l_val = lab(""); e_val = Entry(); e_val.setMinimumHeight(28)
+        l_hint = Label("", size=8.2, bold=False, color_key="acc"); l_hint.setMinimumWidth(1)
+        cb_y = Combo(readonly=True, values=INS_YEARS_TXT)
+        cb_m = Combo(readonly=True, values=[ins_months_txt(i) for i in range(12)])
+        cb_t = Combo(readonly=True, values=[ins_months_txt(i) for i in range(1, 13)])
+        l_fuel = lab(T2("الوقود", "Fuel")); l_dur = lab(T2("المدة", "Duration"))
+        rc.addWidget(lab(T2("نوع المركبة", "Vehicle type"))); rc.addWidget(cb_type)
+        rc.addWidget(l_fuel); rc.addWidget(cb_fuel)
+        rc.addWidget(l_val); rc.addWidget(e_val); rc.addWidget(l_hint)
+        rc.addWidget(l_dur)
+        dur_row = hbox(cb_y, cb_m, spacing=6); rc.addLayout(dur_row)
+        rc.addWidget(cb_t)
+        add = Card(); al = QVBoxLayout(add); al.setContentsMargins(10, 7, 10, 7); al.setSpacing(4)
+        al.addWidget(Label("إضافات من تنبيهات الشيت (بتغيّر السعر)", size=8.4, color_key="acc"))
+        sw_bz = Switch(); sw_dp = Switch()
+        f_bz = QWidget(); f_bz.setLayout(hbox(sw_bz, Label("فيها بروز وأطوال (+50% من القسط الصافي)", size=8.2, bold=False), None, spacing=6))
+        f_dp = QWidget(); f_dp.setLayout(hbox(sw_dp, Label("لوحة «د» زي «د/11» (سعر الدبلوماسية 1,110 / 110)", size=8.2, bold=False), None, spacing=6))
+        al.addWidget(f_bz); al.addWidget(f_dp)
+        f_ex = QWidget(); exl = QVBoxLayout(f_ex); exl.setContentsMargins(0, 0, 0, 0); exl.setSpacing(2)
+        exl.addWidget(Label("ركاب غير السائق — نقل مصرح بركاب (+35 سنة / +5 شهر للراكب)", size=8, bold=False, color_key="muted"))
+        e_ex = Entry(); e_ex.setMinimumHeight(26); exl.addWidget(e_ex)
+        al.addWidget(f_ex)
+        info_lbls = []
+        for _i in range(4):
+            _l = Label("", size=7.8, bold=False, color_key="muted"); _l.setMinimumWidth(1)
+            al.addWidget(_l); info_lbls.append(_l)
+        rc.addWidget(add); rc.addStretch(1)
+        # العمود التاني: المبلغ فوق + التفاصيل
+        box = self._v110_box(); bl = QVBoxLayout(box); bl.setContentsMargins(10, 6, 10, 6); bl.setSpacing(1)
+        bl.addWidget(Label(T2("القسط الإجمالي", "Total premium"), size=8.2, bold=False, color_key="muted", align=Qt.AlignCenter))
+        l_tot = Label("—", size=22, color_key="acc", align=Qt.AlignCenter, mono=True); bl.addWidget(l_tot)
+        l_desc = Label("", size=8.2, bold=False, align=Qt.AlignCenter); l_desc.setMinimumWidth(1); bl.addWidget(l_desc)
+        lc.addWidget(box)
+        grid = QGridLayout(); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(2)
+        trows = []
+        for r in range(12):
+            a = Label("", size=8.2, bold=False); a.setMinimumWidth(1); b = Label("", size=8.2, bold=False, mono=True)
+            b.setAlignment(Qt.AlignVCenter | (Qt.AlignLeft if _rtl() else Qt.AlignRight))
+            grid.addWidget(a, r, 0); grid.addWidget(b, r, 1); trows.append((a, b))
+        grid.setColumnStretch(0, 1)
+        lc.addLayout(grid)
+        l_note = Label("", size=7.8, bold=False, color_key="muted"); l_note.setMinimumWidth(1); lc.addWidget(l_note)
+        lc.addStretch(1)
+        st = {"res": None, "busy": False}
+
+        def cur_type():
+            ix = cb_type.currentIndex()
+            return rows[ix] if 0 <= ix < len(rows) and rows[ix] is not None else 0
+
+        def calc(*_):
+            if st["busy"]:
+                return
+            Tp = INS_TYPES[cur_type()]
+            res = ins_calc({"type": cur_type(), "fuel": "e" if cb_fuel.currentIndex() == 1 else "f",
+                            "val": e_val.get(), "extra": e_ex.get(), "years": max(cb_y.currentIndex(), 0),
+                            "months": max(cb_m.currentIndex(), 0), "tmpM": max(cb_t.currentIndex(), 0) + 1,
+                            "bruz": bool(sw_bz.get()), "dip": bool(sw_dp.get())})
+            st["res"] = res
+            l_tot.configure(text=res["total"])
+            l_desc.configure(text=res["desc"] if res["ok"] else res["err"])
+            l_desc.set_color_key("text" if res["ok"] else "bad")
+            l_hint.configure(text=res["hint"]); l_hint.setVisible(bool(res["hint"]))
+            for r, (a, b) in enumerate(trows):
+                if r < len(res["lines"]):
+                    t1, t2 = res["lines"][r]
+                    last = r == len(res["lines"]) - 1
+                    a.configure(text=t1); b.configure(text=t2)
+                    for w in (a, b):
+                        w.set_color_key("acc" if last else "text"); w.show()
+                else:
+                    a.hide(); b.hide()
+            l_note.configure(text=res["note"]); l_note.setVisible(bool(res["note"]))
+
+        def setup(*_):
+            Tp = INS_TYPES[cur_type()]
+            lay = ins_layout(Tp)
+            ev = cb_fuel.currentIndex() == 1
+            for w in (l_fuel, cb_fuel): w.setVisible(lay["fuel"])
+            vl = ins_val_label(Tp, ev)
+            l_val.configure(text=vl)
+            for w in (l_val, e_val): w.setVisible(bool(vl))
+            e_val.setPlaceholderText("بالكيلو — مثلاً 3500" if (Tp["k"] == "band" and Tp.get("t") != "AXLE")
+                                     else (("مثلاً 120" if ev else "مثلاً 1600") if Tp["k"] in ("car", "moto") else ""))
+            if Tp["k"] == "flat" and Tp.get("cnt") and not e_val.get():
+                e_val.setText("1")
+            add.setVisible(lay["add"]); f_dp.setVisible(lay["dip"]); f_ex.setVisible(lay["extra"])
+            short = {"• الحمولة فوق": "• فوق 20,000 كجم: كل طن زيادة بيتحسب تلقائي.",
+                     "• أكتر من 10": "• أكتر من 10 شهور = سنة، وأقل من شهر = شهر (تلقائي).",
+                     "• الكهرباء": "• الكهرباء والكهرباء & وقود: نفس السعر بنفس المعيار.",
+                     "• عربيات": "• الحكومة والقطاع العام وهيئة النقل العام: حسب اللوحة — نفس السعر."}
+            inf = [next((v for k_, v in short.items() if x.startswith(k_)), x) for x in lay["info"]]
+            for _j, _l in enumerate(info_lbls):
+                _l.configure(text=inf[_j] if _j < len(inf) else ""); _l.setVisible(_j < len(inf))
+            mo = lay["months_only"]
+            cb_y.setVisible(not mo); cb_m.setVisible(not mo); cb_t.setVisible(mo)
+            calc()
+
+        def type_changed(*_):
+            st["busy"] = True
+            e_val.setText(""); e_ex.setText("0")
+            st["busy"] = False
+            setup()
+
+        def reset():
+            st["busy"] = True
+            cb_type.setCurrentIndex(0); cb_fuel.setCurrentIndex(0); cb_y.setCurrentIndex(1)
+            cb_m.setCurrentIndex(0); cb_t.setCurrentIndex(0); sw_bz.deselect(); sw_dp.deselect()
+            e_val.setText(""); e_ex.setText("0")
+            st["busy"] = False
+            setup(); e_val.setFocus()
+
+        def copy():
+            r = st["res"]
+            if r and r["ok"]:
+                try:
+                    QGuiApplication.clipboard().setText("%.2f" % r["total_num"])
+                    quiet_toast(T2("اتنسخ ✓", "Copied ✓"), "%.2f" % r["total_num"], 2500)
+                except Exception as _e: _log_silent("ins_copy", _e)
+
+        def notes():
+            messagebox.showinfo(T2("تنبيهات الشيت", "Sheet notes"),
+                                "\n".join("• " + n for n in INS_NOTES) +
+                                "\n\nالحساب: القسط الصافي + الضريبة النوعية 2.90 + نصف الدمغة 1% + الإعتماد والمراجعة 0.6% + الإشراف والرقابة 0.1%."
+                                "\nللمراجعة — الرقم الرسمي هو اللي في البوابة.", parent=win)
+
+        cb_type.currentIndexChanged.connect(type_changed)
+        cb_fuel.currentIndexChanged.connect(setup)
+        for c in (cb_y, cb_m, cb_t):
+            c.currentIndexChanged.connect(calc)
+        e_val.textChanged.connect(calc); e_ex.textChanged.connect(calc)
+        sw_bz.configure(command=calc); sw_dp.configure(command=calc)
+        lc.addLayout(hbox(Button(T2("📋 نسخ المبلغ", "📋 Copy amount"), command=copy),
+                          Button(T2("↺ جديد", "↺ New"), command=reset),
+                          Button(T2("ℹ️ تنبيهات الشيت", "ℹ️ Sheet notes"), command=notes), spacing=6))
+        win._ins = dict(type=cb_type, rows=rows, fuel=cb_fuel, val=e_val, extra=e_ex, years=cb_y, months=cb_m,
+                        tmpM=cb_t, bruz=sw_bz, dip=sw_dp, total=l_tot, desc=l_desc, add=add, dipbox=f_dp, exbox=f_ex)
+        # المقاس بيتحسب وكل الأجزاء ظاهرة (نقل + ركاب + بروز = أطول حالة) عشان مفيش حاجة تتزنق لما تظهر بعدين
+        st["busy"] = True
+        cb_type.setCurrentIndex(rows.index(1)); cb_m.setCurrentIndex(11); sw_bz.select()
+        st["busy"] = False
+        setup(); e_val.setText("25000")
+        win.show_centered(self, 780, 0, focus=e_val)
+        reset()
 
 
 def _restore_geom(win, key):
