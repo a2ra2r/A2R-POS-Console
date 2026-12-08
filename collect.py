@@ -563,7 +563,36 @@ def add_void(file_key, amount, plate, reason):
         conn.close()
     _VOID_KEYS[file_key] = {"reason": reason or "", "at": at, "by": by}
 
+AUTO_VOID_TAG = "ملغاة تلقائي: مكرر بنفس البيانات"
+
+
+def _auto_keep_set():
+    """v116: المعاملات اللي اتلغت تلقائي واترجعت بإيد ← مابتتلغيش تلقائي تاني."""
+    try:
+        conn = db_connect()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS auto_void_keep (file_key TEXT PRIMARY KEY, at TEXT)")
+            return {r[0] for r in conn.execute("SELECT file_key FROM auto_void_keep")}
+        finally:
+            conn.close()
+    except Exception as e:
+        log_exception("auto_keep_load", e)
+        return set()
+
+
 def remove_void(file_key):
+    if str((_VOID_KEYS.get(file_key) or {}).get("reason", "")).startswith(AUTO_VOID_TAG):
+        try:
+            conn = db_connect()
+            try:
+                conn.execute("CREATE TABLE IF NOT EXISTS auto_void_keep (file_key TEXT PRIMARY KEY, at TEXT)")
+                conn.execute("INSERT OR REPLACE INTO auto_void_keep (file_key, at) VALUES (?,?)",
+                             (file_key, datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S")))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log_exception("auto_keep_add", e)
     conn = db_connect()
     try:
         conn.execute("DELETE FROM voids WHERE file_key = ?", (file_key,))
@@ -5573,6 +5602,58 @@ def pay_match(records):
     return marks
 
 
+_PAYQ = {"busy": False}
+
+
+def pay_quick_match(folder):
+    """v116: الإيصالات اللي وصلت الفولدر بعد قراءة «دفع» بتتقارن على طول (من غير «توليد») ← القراءة تتشال
+    ومايطلعش «الإيصال مجاش». بيقرا بس الـ PDF الجديدة (بعد أقدم قراءة مستنية) ومابيغيّرش العد ولا الإجمالي."""
+    if _PAYQ["busy"]:
+        return
+    _PAYQ["busy"] = True
+    try:
+        rows = pay_list()
+        if not rows or not folder or not os.path.isdir(folder) or not os.path.exists(PDFTOTEXT_EXE):
+            return
+        t0 = min(r["ts"] for r in rows) - 300
+        files = []
+        dirs = [folder]
+        try:
+            ad = archive_day_dir(folder, datetime.date.today())
+            if os.path.isdir(ad):
+                dirs.append(ad)
+        except Exception as e:
+            _log_silent("payq_arch", e)
+        for d in dirs:
+            for f in glob.glob(os.path.join(d, "*.pdf")):
+                b = os.path.basename(f)
+                if b.endswith("_Summary.pdf") or b.endswith("_cropped.pdf") or b.startswith("Samary_") or MANUAL_NAME_RE.match(b):
+                    continue
+                try:
+                    if os.path.getmtime(f) >= t0:
+                        files.append(f)
+                except OSError:
+                    continue
+        if not files:
+            return
+        load_void_map()
+        recs = []
+        for f in files[:80]:
+            try:
+                r = read_pdf_record(f, {})
+            except Exception as e:
+                _log_silent("payq_read", e)
+                r = None
+            if r and not r.get("is_manual") and not r.get("is_void"):
+                recs.append(r)
+        if recs:
+            pay_match(recs)
+    except Exception as e:
+        _log_silent("pay_quick_match", e)
+    finally:
+        _PAYQ["busy"] = False
+
+
 def pay_hint():
     """للشريط: أحدث قراءة مستنية وعدّى عليها قد إيه (ثواني)."""
     try:
@@ -6089,7 +6170,48 @@ def _arch_sub_status(plate, insured):
     return "ok"
 
 
+def auto_void_same(records):
+    """v116 (طلب أحمد): إيصال بوابة جه بنفس كل البيانات بالظبط (الوحدة، اللوحة، الاسم، المبلغ، الشاسيه، الموتور،
+    الماركة، الموديل، المدة) لإيصال قديم النهارده ← القديم يتلغي تلقائي ويتعلّم، من غير شرط وقت.
+    اليدوي مالوش دعوة. اللي اترجع بإيد مايتلغيش تاني. النهارده بس (الأيام اللي فاتت زي ما هي)."""
+    today = datetime.date.today()
+    groups = {}
+    for r in records:
+        if r.get("is_void") or r.get("is_manual") or r.get("actual_date") != today:
+            continue
+        if dup_ident(r) is None or round(float(r.get("amount") or 0), 2) <= 0:
+            continue
+        k = (r["unit"], r["plate"], r["insured"], round(r["amount"], 2), r["chassis"], r["motor"],
+             r["make"], r["model"], r["period"])
+        groups.setdefault(k, []).append(r)
+    todo = [g for g in groups.values() if len(g) > 1]
+    if not todo:
+        return 0
+    keep = _auto_keep_set()
+    n = 0
+    for g in todo:
+        g.sort(key=lambda x: (x["dt_key"], x.get("file") or ""))
+        newest = g[-1]
+        for r in g[:-1]:
+            key = void_key(r.get("file", "") or r.get("path", ""))
+            if not key or key in keep:
+                continue
+            reason = AUTO_VOID_TAG + " (اتعملت تاني " + str(newest.get("time") or "-")[-5:] + ")"
+            try:
+                add_void(key, r["amount"], r.get("plate", "-"), reason)
+            except Exception as e:
+                log_exception("auto_void", e)
+                continue
+            r["is_void"], r["void_reason"] = True, reason
+            n += 1
+    return n
+
+
 def annotate_records(records):
+    try:
+        auto_void_same(records)
+    except Exception as _e:
+        log_exception("auto_void_same", _e)
     for r in records:
         r["txn"] = txn_for(r) or "-"  # v108: رقم المعاملة (عرض بس — مش داخل في _key)
         r["_key"] = (r["unit"], r["plate"], r["insured"], round(r["amount"], 2), r["time"],
@@ -13574,6 +13696,26 @@ class MainWindow(QWidget, core.ConsoleLogic):
             log_exception("pay_alert_setup", e)
 
     def _pay_alert_tick(self):
+        # v116: قبل التنبيه بنقارن القراءات المستنية بالإيصالات اللي وصلت الفولدر فعلاً (في الخلفية)، وبعدين التنبيه
+        try:
+            if pay_list():
+                if _PAYQ["busy"]:
+                    return
+                _f = getattr(self, "_watch_path", None) or DEFAULT_RECEIPTS_DIR
+
+                def _job():
+                    pay_quick_match(_f)
+                    try:
+                        self.run_on_main(self._pay_alert_ui)
+                    except Exception as _e:
+                        _log_silent("payq_ui", _e)
+                threading.Thread(target=_job, daemon=True).start()
+                return
+        except Exception as e:
+            _log_silent("pay_alert_tick_q", e)
+        self._pay_alert_ui()
+
+    def _pay_alert_ui(self):
         try:
             rows = pay_overdue()
             n = len(rows)
