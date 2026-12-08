@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v116"
+APP_VERSION = "v117"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -2464,12 +2464,12 @@ def _draw_summary_unit_block_bi(c, font_name, ar, page_w, unit, tid, unit_code="
     if not unit: return
     x0, w = 12, page_w - 24
     c.saveState()
-    c.setStrokeColorRGB(0.15, 0.35, 0.55)
+    c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1.2)
     c.setDash(3, 2)
     c.roundRect(x0, y0, w, h, 6, stroke=1, fill=0)
     c.setDash()
-    c.setFillColorRGB(0.35, 0.35, 0.35)
+    c.setFillColorRGB(0, 0, 0)
     _t = ar("الوحدة المختارة"); _e = "UNIT"
     _wt = pdfmetrics.stringWidth(_t, font_name, 9); _we = pdfmetrics.stringWidth(_e, "Helvetica-Bold", 8)
     _x = page_w / 2 + (_wt + 6 + _we) / 2
@@ -2485,7 +2485,7 @@ def _draw_summary_unit_block_bi(c, font_name, ar, page_w, unit, tid, unit_code="
     c.setStrokeColorRGB(0.75, 0.75, 0.75)
     c.setLineWidth(0.6)
     c.line(x0 + 10, y0 + h - 66, x0 + w - 10, y0 + h - 66)
-    c.setFillColorRGB(0.35, 0.35, 0.35)
+    c.setFillColorRGB(0, 0, 0)
     _t = ar("رقم الترمنل"); _e = "TID"
     _wt = pdfmetrics.stringWidth(_t, font_name, 9); _we = pdfmetrics.stringWidth(_e, "Helvetica-Bold", 8)
     _x = page_w / 2 + (_wt + 6 + _we) / 2
@@ -2502,7 +2502,7 @@ def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, to
                         total_label="إجمالي السيستم", footer_top="", footer_bottom="",
                         show_date_row=True, big=True):
     """الرسم الوحيد لإيصال ملخص الفحص (البرنامج + الإضافة + الأرشيف).
-    v100: الإيصال مضغوط وطوله على قد المحتوى. صفوف اليدوي والملغي بتطبع بس لو أكبر من صفر.
+    v100: الإيصال مضغوط وطوله على قد المحتوى. v117: صفوف اليدوي والملغي بتطبع دايمًا (حتى لو صفر)، أبيض وأسود بس، وسطر كود تحت الإجمالي (A2R TID T C M V المبلغ) عشان POS2 يقراه الأول.
     العناوين الإنجليزي (TOTAL/CARD/MANUAL/VOID و SYSTEM TOTAL و EGP) ثابتة عشان POS2 بيقراها بالـ OCR."""
     PAGE_W = 226
     font_name = _summary_slip_font()
@@ -2518,23 +2518,22 @@ def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, to
         ("إجمالي العمليات", "TOTAL", f"{int(total_count or 0):,}"),
         ("إيصالات إلكترونية", "CARD", f"{int(pdf_count or 0):,}"),
     ]
-    if int(manual_count or 0) > 0:
-        rows.append(("معاملات يدوية", "MANUAL", f"{int(manual_count):,}"))
-    if int(void_count or 0) > 0:
-        rows.append(("معاملات ملغية", "VOID", f"{int(void_count):,}"))
+    rows.append(("معاملات يدوية", "MANUAL", f"{int(manual_count or 0):,}"))   # v117: دايمًا
+    rows.append(("معاملات ملغية", "VOID", f"{int(void_count or 0):,}"))
 
     ROW_H, PITCH, BOX_H = 22, 26, 34
     reserve = 182 if chosen_unit else 62
-    PAGE_H = int(72 + len(rows) * PITCH + BOX_H + 10 + reserve)
+    CODE_H = 30                            # v117: مكان سطر الكود
+    PAGE_H = int(72 + len(rows) * PITCH + BOX_H + 10 + reserve + CODE_H)
 
     c = canvas.Canvas(pdf_path, pagesize=(PAGE_W, PAGE_H))
     unit_code = UNIT_LATIN.get(str(chosen_unit or "").strip(), "")
-    c.setStrokeColorRGB(0.15, 0.35, 0.55)
+    c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1.5)
     c.rect(6, 6, PAGE_W - 12, PAGE_H - 12)
 
     c.setFont(font_name, 15 if big else 14)
-    c.setFillColorRGB(0.05, 0.25, 0.55)
+    c.setFillColorRGB(0, 0, 0)
     c.drawCentredString(PAGE_W / 2, PAGE_H - 32, _ar(title))
     c.setFont("Helvetica-Bold", 12 if big else 11)
     c.setFillColorRGB(0.15, 0.15, 0.15)
@@ -2547,46 +2546,62 @@ def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, to
     lbl_sz, val_sz = (10, 11) if big else (9.5, 10.5)
     for lbl, en, val in rows:
         yb = ty - ROW_H                   # أسفل الصف
-        c.setFillColorRGB(0.94, 0.96, 0.98)
-        c.rect(12, yb, PAGE_W - 24, ROW_H, fill=True, stroke=False)
+        c.setStrokeColorRGB(0.55, 0.55, 0.55)   # v117: خط رفيع بدل الخلفية الملوّنة
+        c.setLineWidth(0.6)
+        c.line(12, yb, PAGE_W - 12, yb)
         c.setFont(font_name, lbl_sz)
-        c.setFillColorRGB(0.25, 0.25, 0.25)
+        c.setFillColorRGB(0, 0, 0)
         t_ar = _ar(lbl)
         c.drawRightString(PAGE_W - 18, yb + 7, t_ar)
         w_ar = pdfmetrics.stringWidth(t_ar, font_name, lbl_sz)
-        c.setFont("Helvetica-Bold", 7.5)
-        c.setFillColorRGB(0.3, 0.35, 0.45)
+        c.setFont("Helvetica-Bold", 10)
+        c.setFillColorRGB(0, 0, 0)
         c.drawRightString(PAGE_W - 18 - w_ar - 5, yb + 8, en)
-        c.setFont(font_name, val_sz)
+        _num = bool(re.fullmatch(r"[0-9.,]+", str(val)))
+        c.setFont("Helvetica-Bold" if _num else font_name, 15 if _num else val_sz)
         c.setFillColorRGB(0.0, 0.0, 0.0)
-        c.drawString(18, yb + 7, _ar(val))
+        c.drawString(18, yb + (6 if _num else 7), _ar(val))
         ty -= PITCH
 
-    # صندوق إجمالي السيستم: فاتح بكتابة سودا (أوضح للكاميرا و OCR)
-    c.setFillColorRGB(0.925, 0.957, 0.937)
-    c.setStrokeColorRGB(0.078, 0.478, 0.278)
-    c.setLineWidth(1.2)
+    # صندوق إجمالي السيستم: v117 أبيض ببرواز أسود سميك (أوضح للكاميرا و OCR)
+    c.setFillColorRGB(1, 1, 1)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setLineWidth(2.2)
     c.roundRect(12, ty - BOX_H, PAGE_W - 24, BOX_H, 5, fill=True, stroke=True)
-    c.setFillColorRGB(0.078, 0.478, 0.278)
-    c.rect(12, ty - BOX_H + 1, 4, BOX_H - 2, fill=True, stroke=False)
     c.setFillColorRGB(0, 0, 0)
     c.setFont(font_name, 10.5 if big else 10)
     c.drawRightString(PAGE_W - 20, ty - 15, _ar(total_label))
-    c.setFont("Helvetica-Bold", 7.5)
-    c.setFillColorRGB(0.12, 0.12, 0.12)
-    c.drawRightString(PAGE_W - 20, ty - 27, "SYSTEM TOTAL")
-    c.setFont("Helvetica-Bold", 11 if big else 10.5)
+    c.setFont("Helvetica-Bold", 9)
     c.setFillColorRGB(0, 0, 0)
-    c.drawString(24, ty - 22, f"{float(total_sum or 0):,.2f} EGP")
+    c.drawRightString(PAGE_W - 20, ty - 28, "SYSTEM TOTAL")
+    _amt = f"{float(total_sum or 0):,.2f} EGP"
+    _asz = 15
+    _lbl_w = max(pdfmetrics.stringWidth(_ar(total_label), font_name, 10.5 if big else 10), pdfmetrics.stringWidth("SYSTEM TOTAL", "Helvetica-Bold", 9))
+    while _asz > 9 and pdfmetrics.stringWidth(_amt, "Helvetica-Bold", _asz) > (PAGE_W - 40 - _lbl_w - 10):
+        _asz -= 0.5
+    c.setFont("Helvetica-Bold", _asz)
+    c.setFillColorRGB(0, 0, 0)
+    c.drawString(20, ty - 23, _amt)
+
+    # v117: سطر الكود — كل الأرقام في سطر واحد بخط ثابت. POS2 بيقراه الأول.
+    _tid = re.sub(r"\D", "", str(chosen_tid or "")) or "-"
+    _code = "A2R %s T%d C%d M%d V%d %.2f" % (_tid, int(total_count or 0), int(pdf_count or 0),
+                                            int(manual_count or 0), int(void_count or 0), float(total_sum or 0))
+    _csz = 8.6
+    while _csz > 6 and pdfmetrics.stringWidth(_code, "Courier-Bold", _csz) > PAGE_W - 24:
+        _csz -= 0.2
+    c.setFont("Courier-Bold", _csz)
+    c.setFillColorRGB(0, 0, 0)
+    c.drawCentredString(PAGE_W / 2, ty - BOX_H - 22, _code)
 
     if chosen_unit:
         _draw_summary_unit_block_bi(c, font_name, _ar, PAGE_W, chosen_unit, chosen_tid, unit_code)
 
-    c.setStrokeColorRGB(0.7, 0.7, 0.7)
+    c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1)
     c.line(14, 46, PAGE_W - 14, 46)
     c.setFont("Helvetica", 8)
-    c.setFillColorRGB(0.35, 0.35, 0.35)
+    c.setFillColorRGB(0.1, 0.1, 0.1)
     c.drawCentredString(PAGE_W / 2, 30, footer_top)
     c.drawCentredString(PAGE_W / 2, 16, footer_bottom)
     c.save()
