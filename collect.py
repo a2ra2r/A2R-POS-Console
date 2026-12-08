@@ -121,7 +121,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v115"
+APP_VERSION = "v116"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -10834,8 +10834,11 @@ def ins_calc(s):
             else:
                 net += mo * r["m"]
                 lines.append(("القسط الشهري " + ins_money(r["m"]) + " × " + str(mo) + (" شهر" if mo == 1 else (" شهرين" if mo == 2 else " شهور")), mo * r["m"]))
+        zr = bool(s.get("zero")) and y > 0   # v116: عربية زيرو = السنين + شهر
+        if zr:
+            net += r["m"]; lines.append(("عربية زيرو: شهر زيادة " + ins_money(r["m"]), r["m"]))
         dd = T["n"] + ((" — " + r["d"]) if r.get("d") else "")
-        dur = (INS_YEARS_TXT[y] if y else "") + (" و" if (y and mo) else "") + (ins_months_txt(mo) if mo else "")
+        dur = ("زيرو • " if zr else "") + (INS_YEARS_TXT[y] if y else "") + (" و" if (y and mo) else "") + (ins_months_txt(mo) if mo else "")
     cus = k.startswith("cus")
     if not cus and s.get("bruz"):
         bz = net * 0.5
@@ -10956,29 +10959,29 @@ def _ins_dip_ok(ti):
     return T["k"] != "tmp" and not T["k"].startswith("cus") and "الدبلوماسية" not in T["n"]
 
 
-def ins_rev_search(target, ft=-1, yf=-1, mf=0, wb=False, wd=False):
+def ins_rev_search(target, ft=-1, yf=-1, mf=0, wb=False, wd=False, wz=False):
     """target بالقروش. ft نوع (-1 أي نوع)، yf سنين (-1 أي)، mf شهور (0 بدون شهور، -1 بشهور). نفس ترتيب الصفحة."""
     E = ins_rev_build()
     res, cnt = [], [0]
     near = {"below": -1, "above": 10 ** 15, "bl": [], "ab": []}
 
-    def hit(e, y, mo, cm, bz, net):
+    def hit(e, y, mo, cm, bz, net, z=0):
         c = ins_rev_cents(net)
         if c == target:
             cnt[0] += 1
             if len(res) < 3000:
-                res.append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net})
+                res.append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net, "z": z})
             return
         if c < target:
             if c > near["below"]:
-                near["below"] = c; near["bl"] = [{"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net}]
+                near["below"] = c; near["bl"] = [{"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net, "z": z}]
             elif c == near["below"] and len(near["bl"]) < 300:
-                near["bl"].append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net})
+                near["bl"].append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net, "z": z})
         else:
             if c < near["above"]:
-                near["above"] = c; near["ab"] = [{"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net}]
+                near["above"] = c; near["ab"] = [{"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net, "z": z}]
             elif c == near["above"] and len(near["ab"]) < 300:
-                near["ab"].append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net})
+                near["ab"].append({"e": e, "y": y, "mo": mo, "cm": cm, "bz": bz, "net": net, "z": z})
 
     def dur_ok(y, mo):
         return (yf < 0 or yf == y) and (mf < 0 or mf == mo)
@@ -11036,10 +11039,19 @@ def ins_rev_search(target, ft=-1, yf=-1, mf=0, wb=False, wd=False):
                     if q:
                         net += net * 0.5
                     hit(e, y, mo, 0, q, net)
+        if wz and sp != "cusA":   # v116: عربية زيرو = السنين + شهر بالقسط الشهري
+            for y in range(1, 4):
+                if yf >= 0 and yf != y:
+                    continue
+                for q in bzs:
+                    net = y * e["a"] + e["m"]
+                    if q:
+                        net += net * 0.5
+                    hit(e, y, 0, 0, q, net, 1)
 
     def key(r):
         e = r["e"]
-        hm = 1 if (r["cm"] or r["mo"]) else 0
+        hm = 2 if (r["cm"] or r["mo"]) else (1 if r.get("z") else 0)
         cu = 1 if (not e.get("dip") and INS_TYPES[e["ti"]]["k"].startswith("cus")) else 0
         return (hm, e["pen"] + r["bz"], 1 if r["mo"] > 10 else 0, cu, len(INS_TYPES) if e.get("dip") else e["ti"],
                 e["ord"], r["y"], r["mo"], r["cm"])
@@ -11058,7 +11070,7 @@ def ins_rev_row(r):
         T = INS_TYPES[e["ti"]]
         nm = T["n"] + (" (جمركي)" if T["k"].startswith("cus") else "")
     a = nm + ((" • " + e["bt"]) if e.get("bt") else "")
-    b = "المدة: " + ins_rev_dur(r) + (" • بروز وأطوال" if r["bz"] else "")
+    b = "المدة: " + ins_rev_dur(r) + (" • زيرو (+ شهر)" if r.get("z") else "") + (" • بروز وأطوال" if r["bz"] else "")
     return a, b
 
 
@@ -14272,10 +14284,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
         rc.addWidget(cb_t)
         add = Card(); al = QVBoxLayout(add); al.setContentsMargins(10, 7, 10, 7); al.setSpacing(4)
         al.addWidget(Label("إضافات من تنبيهات الشيت (بتغيّر السعر)", size=8.4, color_key="acc"))
-        sw_bz = Switch(); sw_dp = Switch()
+        sw_bz = Switch(); sw_dp = Switch(); sw_zr = Switch()
         f_bz = QWidget(); f_bz.setLayout(hbox(sw_bz, Label("فيها بروز وأطوال (+50% من القسط الصافي)", size=8.2, bold=False), None, spacing=6))
         f_dp = QWidget(); f_dp.setLayout(hbox(sw_dp, Label("لوحة «د» زي «د/11» (سعر الدبلوماسية 1,110 / 110)", size=8.2, bold=False), None, spacing=6))
-        al.addWidget(f_bz); al.addWidget(f_dp)
+        f_zr = QWidget(); f_zr.setLayout(hbox(sw_zr, Label("عربية جديدة (زيرو): + شهر على المدة", size=8.2, bold=False), None, spacing=6))
+        al.addWidget(f_zr); al.addWidget(f_bz); al.addWidget(f_dp)
         f_ex = QWidget(); exl = QVBoxLayout(f_ex); exl.setContentsMargins(0, 0, 0, 0); exl.setSpacing(2)
         exl.addWidget(Label("ركاب غير السائق — نقل مصرح بركاب (+35 سنة / +5 شهر للراكب)", size=8, bold=False, color_key="muted"))
         e_ex = Entry(); e_ex.setMinimumHeight(26); exl.addWidget(e_ex)
@@ -14314,7 +14327,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
             res = ins_calc({"type": cur_type(), "fuel": "e" if cb_fuel.currentIndex() == 1 else "f",
                             "val": e_val.get(), "extra": e_ex.get(), "years": max(cb_y.currentIndex(), 0),
                             "months": max(cb_m.currentIndex(), 0), "tmpM": max(cb_t.currentIndex(), 0) + 1,
-                            "bruz": bool(sw_bz.get()), "dip": bool(sw_dp.get())})
+                            "bruz": bool(sw_bz.get()), "dip": bool(sw_dp.get()),
+                            "zero": bool(sw_zr.get()) and not ins_layout(Tp)["months_only"]})
             st["res"] = res
             l_tot.configure(text=res["total"])
             l_desc.configure(text=res["desc"] if res["ok"] else res["err"])
@@ -14344,6 +14358,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if Tp["k"] == "flat" and Tp.get("cnt") and not e_val.get():
                 e_val.setText("1")
             add.setVisible(lay["add"]); f_dp.setVisible(lay["dip"]); f_ex.setVisible(lay["extra"])
+            f_zr.setVisible(not lay["months_only"])
             short = {"• الحمولة فوق": "• فوق 20,000 كجم: كل طن زيادة بيتحسب تلقائي.",
                      "• أكتر من 10": "• أكتر من 10 شهور = سنة، وأقل من شهر = شهر (تلقائي).",
                      "• الكهرباء": "• الكهرباء والكهرباء & وقود: نفس السعر بنفس المعيار.",
@@ -14364,7 +14379,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def reset():
             st["busy"] = True
             cb_type.setCurrentIndex(0); cb_fuel.setCurrentIndex(0); cb_y.setCurrentIndex(1)
-            cb_m.setCurrentIndex(0); cb_t.setCurrentIndex(0); sw_bz.deselect(); sw_dp.deselect()
+            cb_m.setCurrentIndex(0); cb_t.setCurrentIndex(0); sw_bz.deselect(); sw_dp.deselect(); sw_zr.deselect()
             e_val.setText(""); e_ex.setText("0")
             st["busy"] = False
             setup(); e_val.setFocus()
@@ -14388,7 +14403,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         for c in (cb_y, cb_m, cb_t):
             c.currentIndexChanged.connect(calc)
         e_val.textChanged.connect(calc); e_ex.textChanged.connect(calc)
-        sw_bz.configure(command=calc); sw_dp.configure(command=calc)
+        sw_bz.configure(command=calc); sw_dp.configure(command=calc); sw_zr.configure(command=calc)
         lc.addLayout(hbox(Button(T2("📋 نسخ المبلغ", "📋 Copy amount"), command=copy),
                           Button(T2("↺ جديد", "↺ New"), command=reset),
                           Button(T2("ℹ️ تنبيهات الشيت", "ℹ️ Sheet notes"), command=notes), spacing=6))
@@ -14410,13 +14425,14 @@ class MainWindow(QWidget, core.ConsoleLogic):
         cb_ry = Combo(readonly=True, values=["أي سنين"] + INS_YEARS_TXT)
         cb_rm = Combo(readonly=True, values=["بدون شهور", "بشهور"])
         cb_ry.setCurrentIndex(0); cb_rm.setCurrentIndex(0)
-        sw_rbz = Switch(); sw_rdp = Switch()
+        sw_rbz = Switch(); sw_rdp = Switch(); sw_rzr = Switch(); sw_rzr.select()
         rq.addWidget(lab(T2("المبلغ الإجمالي (زي ما هو في البوابة)", "Total amount (as on the portal)"))); rq.addWidget(e_ramt)
         rq.addWidget(lab(T2("نوع المركبة (اختياري)", "Vehicle type (optional)"))); rq.addWidget(cb_rtype)
         rq.addWidget(lab(T2("المدة (اختياري)", "Duration (optional)"))); rq.addLayout(hbox(cb_ry, cb_rm, spacing=6))
         f_rbz = QWidget(); f_rbz.setLayout(hbox(sw_rbz, Label("دوّر كمان على حالات فيها بروز وأطوال", size=8.2, bold=False), None, spacing=6))
         f_rdp = QWidget(); f_rdp.setLayout(hbox(sw_rdp, Label("دوّر كمان على لوحة «د»", size=8.2, bold=False), None, spacing=6))
-        rq.addWidget(f_rbz); rq.addWidget(f_rdp)
+        f_rzr = QWidget(); f_rzr.setLayout(hbox(sw_rzr, Label("دوّر كمان على عربيات زيرو (السنين + شهر)", size=8.2, bold=False), None, spacing=6))
+        rq.addWidget(f_rzr); rq.addWidget(f_rbz); rq.addWidget(f_rdp)
         rq.addWidget(Label("كل السي سي (أو الكيلو) اللي في الشريحة ليهم نفس السعر — علشان كده بيظهرلك الشريحة. "
                            "دوس على أي حالة تشوف الحساب كامل.", size=7.8, bold=False, color_key="muted", wrap=True))
         rq.addStretch(1)
@@ -14488,7 +14504,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             yf = cb_ry.currentIndex() - 1
             mf = 0 if cb_rm.currentIndex() <= 0 else -1
             try:
-                rst["rs"] = ins_rev_search(int(_ins_jround(v * 100)), ft, yf, mf, bool(sw_rbz.get()), bool(sw_rdp.get()))
+                rst["rs"] = ins_rev_search(int(_ins_jround(v * 100)), ft, yf, mf, bool(sw_rbz.get()), bool(sw_rdp.get()), bool(sw_rzr.get()))
             except Exception as ex:
                 log_exception("ins_rev", ex); rst["rs"] = None
             r_render()
@@ -14504,6 +14520,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             e_val.setText(""); e_ex.setText("0")
             (sw_bz.select if r["bz"] else sw_bz.deselect)()
             (sw_dp.select if e.get("dip") else sw_dp.deselect)()
+            (sw_zr.select if r.get("z") else sw_zr.deselect)()
             st["busy"] = False
             setup()
             st["busy"] = True
@@ -14529,13 +14546,13 @@ class MainWindow(QWidget, core.ConsoleLogic):
         e_ramt.textChanged.connect(lambda *_: r_timer.start(150))
         for c in (cb_rtype, cb_ry, cb_rm):
             c.currentIndexChanged.connect(lambda *_: r_run())
-        sw_rbz.configure(command=r_run); sw_rdp.configure(command=r_run)
+        sw_rbz.configure(command=r_run); sw_rdp.configure(command=r_run); sw_rzr.configure(command=r_run)
         b_mf.configure(command=lambda: set_mode(0)); b_mr.configure(command=lambda: set_mode(1))
         r_render()
         win._ins = dict(type=cb_type, rows=rows, fuel=cb_fuel, val=e_val, extra=e_ex, years=cb_y, months=cb_m,
                         tmpM=cb_t, bruz=sw_bz, dip=sw_dp, total=l_tot, desc=l_desc, add=add, dipbox=f_dp, exbox=f_ex,
                         stack=stack, ramt=e_ramt, rtype=cb_rtype, rrows=rrows, ry=cb_ry, rm=cb_rm, rbruz=sw_rbz,
-                        rdip=sw_rdp, rbox=rlay, set_mode=set_mode, rst=rst)
+                        rdip=sw_rdp, zero=sw_zr, rzero=sw_rzr, rbox=rlay, set_mode=set_mode, rst=rst)
         # المقاس بيتحسب وكل الأجزاء ظاهرة (نقل + ركاب + بروز = أطول حالة) عشان مفيش حاجة تتزنق لما تظهر بعدين
         st["busy"] = True
         cb_type.setCurrentIndex(rows.index(1)); cb_m.setCurrentIndex(11); sw_bz.select()
