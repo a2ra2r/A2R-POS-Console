@@ -32,7 +32,19 @@ if sys.platform == "win32":
         _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         _user32.SetForegroundWindow.restype = wintypes.BOOL
         _SINGLE_INSTANCE_MUTEX = _kernel32.CreateMutexW(None, wintypes.BOOL(False), MUTEX_NAME)
-        if _kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        # v119b (A16-11): بعد المسح الكامل/إعادة التشغيل البرنامج القديم ممكن ياخد وقت يقفل (حفظ/طابعة/خيوط)؛
+        # النسخة الجديدة («--restarted») بتستنى لحد 15 ثانية بدل ما تلاقي القديمة وتقفل وماحدش يفتح خالص
+        _mutex_exists = (_kernel32.GetLastError() == 183)  # ERROR_ALREADY_EXISTS
+        if "--restarted" in sys.argv and _mutex_exists:
+            import time as _t0
+            _deadline = _t0.time() + 15
+            while _mutex_exists and _t0.time() < _deadline:
+                if _SINGLE_INSTANCE_MUTEX:
+                    _kernel32.CloseHandle(wintypes.HANDLE(_SINGLE_INSTANCE_MUTEX))
+                _t0.sleep(0.5)
+                _SINGLE_INSTANCE_MUTEX = _kernel32.CreateMutexW(None, wintypes.BOOL(False), MUTEX_NAME)
+                _mutex_exists = (_kernel32.GetLastError() == 183)
+        if _mutex_exists:
             hwnd = (_user32.FindWindowW(None, "A2R SYSTEM - Ahmed Ramadan")
                     or _user32.FindWindowW(None, "A2R Console - Ahmed Ramadan")
                     or _user32.FindWindowW(None, "A2R POS Console - Ahmed Ramadan")
@@ -49,6 +61,7 @@ import re
 import time
 import json
 import shutil
+import filecmp
 import sqlite3
 import hashlib
 import hmac
@@ -121,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v118"
+APP_VERSION = "v119"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -194,6 +207,20 @@ def set_window_icon_safe(window):
 def setup_windows_autostart():
     if not WINREG_AVAILABLE or sys.platform != "win32":
         return
+    try:   # v119b phase 4 (1.3): لو المشرف قفل «التشغيل مع الويندوز» ← نشيل القيمة بدل ما نكتبها
+        if not hub_get("autostart"):
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
+                try:
+                    winreg.DeleteValue(key, "A2R_Console")
+                except FileNotFoundError:
+                    pass
+                winreg.CloseKey(key)
+            except Exception as _e:
+                _log_silent("autostart_off", _e)
+            return
+    except Exception as _e:
+        _log_silent("autostart_pref", _e)
     try:
         exe_path = os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__)
         if not exe_path.lower().endswith(".exe"):
@@ -205,8 +232,148 @@ def setup_windows_autostart():
     except Exception as _e:
         _log_silent("setup_windows_autostart#1", _e)
 DEFAULT_RECEIPTS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
-DOCUMENTS_DIR = os.path.join(os.path.expanduser("~"), "Documents", "A2R_Reports")
-os.makedirs(DOCUMENTS_DIR, exist_ok=True)
+# v119: فولدر التقارير بيتعمل تاني قبل أي كتابة لو اتمسح. لو مقدرش يتعمل خالص بنستخدم فولدر بديل.
+# القاعدة (a2r_vault.db) عمرها ما بتتقسم على مكانين: الفولدر اللي فيه القاعدة بيتاخد الأول.
+def _a2r_known_documents():
+    """مسار Documents الحقيقي من الويندوز (لو متحوّل لـ OneDrive أو درايف تاني)."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes, uuid
+        from ctypes import wintypes
+
+        class _A2RGUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                        ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+        u = uuid.UUID("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")   # FOLDERID_Documents
+        g = _A2RGUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+        pp = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(pp)) != 0:
+            return ""
+        try:
+            return pp.value or ""
+        finally:
+            ctypes.windll.ole32.CoTaskMemFree(pp)
+    except Exception as _e:
+        _log_silent("known_documents", _e)
+        return ""
+
+
+def _a2r_reports_candidates():
+    c = [os.path.join(os.path.expanduser("~"), "Documents", "A2R_Reports")]
+    kd = _a2r_known_documents()
+    if kd:
+        c.append(os.path.join(kd, "A2R_Reports"))
+    la = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or ""
+    if la:
+        c.append(os.path.join(la, "A2R_Reports"))
+    c.append(os.path.join(tempfile.gettempdir(), "A2R_Reports"))
+    out, seen = [], set()
+    for pth in c:
+        k = os.path.normcase(os.path.abspath(pth))
+        if k not in seen:
+            seen.add(k); out.append(pth)
+    return out
+
+
+def _a2r_dir_ok(d):
+    try:
+        os.makedirs(d, exist_ok=True)
+        t = os.path.join(d, ".a2r_w_%d.tmp" % os.getpid())
+        with open(t, "w") as fh:
+            fh.write("1")
+        os.remove(t)
+        return True
+    except Exception as _e:
+        _log_silent("reports_dir_ok", _e)
+        return False
+
+
+def _a2r_pick_reports_dir(skip=()):
+    sk = set(os.path.normcase(os.path.abspath(x)) for x in skip)
+    cands = [d for d in _a2r_reports_candidates() if os.path.normcase(os.path.abspath(d)) not in sk]
+    if not cands:
+        return ""
+    prim = cands[0]
+    if not skip and os.path.isfile(os.path.join(prim, "a2r_vault.db")):
+        return prim                      # القاعدة هنا ← نفضل هنا (حتى لو الكتابة فشلت مرة)
+    for d in cands:                      # فولدر بديل اتعمل قبل كده وفيه القاعدة
+        if os.path.isfile(os.path.join(d, "a2r_vault.db")) and _a2r_dir_ok(d):
+            return d
+    for d in cands:
+        if _a2r_dir_ok(d):
+            return d
+    return prim
+
+
+DOCUMENTS_DIR = _a2r_pick_reports_dir()
+_A2R_DOCS_FALLBACK = None
+
+
+def ensure_dir(path, fallback=True):
+    """v119: بيعمل فولدر الملف لو مش موجود قبل الكتابة. لو فولدر التقارير مش قادر يتعمل خالص،
+    بيرجّع نفس الملف جوه فولدر بديل (للتقارير بس — القاعدة عمرها ما بتتنقل). عمره ما بيرمي خطأ."""
+    global _A2R_DOCS_FALLBACK
+    try:
+        d = os.path.dirname(path)
+        if not d:
+            return path
+        try:
+            os.makedirs(d, exist_ok=True)
+            return path
+        except Exception as _e:
+            _log_silent("ensure_dir", _e)
+        if not fallback or os.path.basename(path).lower().startswith("a2r_vault"):
+            return path
+        base = os.path.normcase(os.path.abspath(DOCUMENTS_DIR))
+        ap = os.path.abspath(path)
+        if os.path.normcase(ap).startswith(base + os.sep):
+            if _A2R_DOCS_FALLBACK is None:
+                _A2R_DOCS_FALLBACK = _a2r_pick_reports_dir(skip=(DOCUMENTS_DIR,)) or ""
+            fb = _A2R_DOCS_FALLBACK
+            if fb and os.path.normcase(os.path.abspath(fb)) != base:
+                np_ = os.path.join(fb, os.path.relpath(ap, os.path.abspath(DOCUMENTS_DIR)))
+                try:
+                    os.makedirs(os.path.dirname(np_), exist_ok=True)
+                    try: logging.warning(f"[ensure_dir] reports folder unavailable, using {fb}")
+                    except Exception: pass
+                    return np_
+                except Exception as _e2:
+                    _log_silent("ensure_dir#fb", _e2)
+    except Exception as _e:
+        _log_silent("ensure_dir#2", _e)
+    return path
+
+
+def build_summary_pdf_safe(info, pdf_path, unit, tid):
+    """v119b (A15): ملف الملخص القديم مفتوح في عارض الـ PDF ← بيتحفظ باسم بالوقت (…_Summary_HHMMSS.pdf) بدل
+    «Permission denied». بيرجّع المسار اللي اتحفظ فيه فعلاً، أو بيرمي الغلطة لو الاتنين فشلوا."""
+    try:
+        build_summary_pdf_file(info, pdf_path, unit, tid)
+        return pdf_path
+    except Exception as e1:
+        if not os.path.exists(pdf_path):
+            raise
+        alt = pdf_path[:-4] + datetime.datetime.now().strftime("_%H%M%S") + ".pdf"
+        try:
+            build_summary_pdf_file(info, alt, unit, tid)
+        except Exception:
+            raise e1
+        _log_silent("summary_pdf_alt", f"{pdf_path} locked → {alt}")
+        return alt
+
+
+def summary_save_err_text(path):
+    if path and os.path.exists(path):
+        return T2("ملف الملخص القديم مفتوح — اقفله وجرّب تاني.\n\n" + path,
+                  "The old summary file is open — close it and try again.\n\n" + path)
+    return _a2r_save_err_text(path)
+
+
+def _a2r_save_err_text(path, what_ar="ملف الملخص", what_en="the summary file"):
+    folder = os.path.dirname(path or "") or DOCUMENTS_DIR
+    return T2(f"مقدرناش نحفظ {what_ar}.\nاتأكد إن فولدر المستندات (Documents) موجود ومش مقفول، وجرّب تاني.\n\nالمكان: {folder}",
+              f"Could not save {what_en}.\nMake sure the Documents folder exists and is not locked, then try again.\n\nFolder: {folder}")
 
 APPDATA_DIR = os.path.join(os.getenv("APPDATA", os.path.expanduser("~")), "A2R")
 os.makedirs(APPDATA_DIR, exist_ok=True)
@@ -290,17 +457,94 @@ def save_print_paper(w, h, name=""):
         log_exception("save_print_paper", e)
         return False
 
+def cash_qirsh_value(v):
+    """v119b (A16-9): خانة «قروش / فكة» في حاسبة الكاش — مبلغ بالجنيه (0.57 أو 3.5)، والفاصلة العربي/الإنجليزي مقبولة.
+    أي حاجة مش رقم = 0. أقصى حاجة 999.99 (فكة مش فئات)."""
+    s = str(v or "").strip().replace("٫", ".").replace(",", ".")
+    s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    try:
+        x = round(float(s), 2)
+    except Exception:
+        return 0.0
+    return x if 0 < x < 1000 else 0.0
+
+
 def print_paper_label():
     return f"{_fmt_mm(_PRINT_PAPER_MM[0])}x{_fmt_mm(_PRINT_PAPER_MM[1])}"
 
-def print_settings_arg(scaled=True):
+def print_settings_arg(scaled=True, paper_name=None):
     """إعدادات الطباعة لـ SumatraPDF:
     نرسل paper= فقط لو في اسم ورق حقيقي من درايفر الطابعة (الأسماء الوهمية بيتجاهلها SumatraPDF).
-    ولو الصفحة اتظبط مقاسها بـ pypdf بنستخدم noscale عشان الدرايفر ميرجعش يصغّرها."""
+    ولو الصفحة اتظبط مقاسها بـ pypdf بنستخدم noscale عشان الدرايفر ميرجعش يصغّرها.
+    v119 (A11): paper_name = اسم مؤقت للطباعة التجريبية من غير ما يتحفظ."""
     mode = "noscale" if scaled else "shrink"
-    if _PRINT_PAPER_NAME:
-        return f"paper={_PRINT_PAPER_NAME},{mode}"
+    name = _PRINT_PAPER_NAME if paper_name is None else (paper_name or "").strip()
+    if name:
+        return f"paper={name},{mode}"
     return mode
+
+def print_slip_fail_msg():
+    return T2("ورقة التصوير ماتطبعتش — اتأكد من الطابعة وجرّب تاني",
+                         "The copy slip was not printed — check the printer and try again")
+
+
+def _sumatra_exe():
+    for d in (BASE_DIR, BUNDLE_DIR):
+        pth = os.path.join(d, "SumatraPDF.exe")
+        if os.path.exists(pth):
+            return pth
+    return ""
+
+
+def print_photocopy_slip(emp_val, unit_val, date_val, tid_val, timeout=90):
+    """v119b (A16-5): ورقة التصوير (من البرنامج أو من الشريط). قبل كده: اسم ثابت Copy_Slip.pdf في Documents
+    (طباعتين ورا بعض بيكتبوا على نفس الملف)، من غير قفل الطباعة، والفشل ساكت. دلوقتي: ملف مؤقت باسم فريد في
+    PRINT_TEMP_DIR، طباعة واحدة في الوقت (_PRINT_LOCK)، ونفس اسم الورق المحفوظ (shrink زي الأول)،
+    وبيرجّع True/False عشان اللي نداه يطلع إشعار لو فشلت. شكل الورقة نفسها زي ما هو."""
+    try:
+        os.makedirs(PRINT_TEMP_DIR, exist_ok=True)
+    except Exception as e:
+        log_exception("print_slip_dir", e)
+        return False
+    stamp = datetime.datetime.now().strftime("%H%M%S_%f")
+    pdf_path = os.path.join(PRINT_TEMP_DIR, f"Copy_Slip_{stamp}.pdf")
+    ok = False
+    with _PRINT_LOCK:
+        try:   # الملفات المؤقتة القديمة (أقدم من 10 دقايق) تتمسح
+            for fn in os.listdir(PRINT_TEMP_DIR):
+                if fn.startswith("Copy_Slip_"):
+                    fp_ = os.path.join(PRINT_TEMP_DIR, fn)
+                    if time.time() - os.path.getmtime(fp_) > 600:
+                        os.remove(fp_)
+        except Exception as _e:
+            _log_silent("print_slip_clean", _e)
+        try:
+            if create_photocopy_slip_pdf(pdf_path, emp_val, unit_val, date_val, tid_val):
+                sumatra = _sumatra_exe()
+                if sumatra:
+                    r = subprocess.run([sumatra] + sumatra_printer_args() + ["-print-settings", print_settings_arg(scaled=False),
+                                        "-silent", pdf_path],
+                                       creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                                       timeout=timeout)
+                    ok = (r.returncode == 0)
+                elif sys.platform == "win32":
+                    os.startfile(pdf_path, "print")
+                    ok = True
+            else:
+                txt_path = os.path.join(PRINT_TEMP_DIR, f"Copy_Slip_{stamp}.txt")
+                lines = [l for l in [emp_val, unit_val, (f"TID: {tid_val}" if tid_val else ""), date_val] if l]
+                with open(txt_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                if sys.platform == "win32":
+                    os.startfile(txt_path, "print")
+                    ok = True
+        except Exception as e:
+            log_exception("print_photocopy_slip", e)
+            ok = False
+    if not ok:
+        logging.warning("Photocopy slip print failed (emp=%s unit=%s)", bool(emp_val), unit_val)
+    return ok
+
 
 def get_default_printer_name():
     """يجلب اسم الطابعة الافتراضية مباشرة من Win32 API أو الريجستري (فوري بدون PowerShell أو أدمن)."""
@@ -470,10 +714,22 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}\.pdf$", re.IGNORECASE)
 SOUND_MUTED = True
 
 from logging.handlers import RotatingFileHandler
+
+
+def _a2r_log_handler():
+    """v119: لو فولدر التقارير مقفول، السجل بيتكتب في TEMP بدل ما البرنامج يقع قبل ما يفتح."""
+    try:
+        return RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    except Exception:
+        try:
+            return RotatingFileHandler(os.path.join(tempfile.gettempdir(), "A2R_app_log.txt"),
+                                       maxBytes=2_000_000, backupCount=1, encoding="utf-8")
+        except Exception:
+            return logging.NullHandler()
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8")],
+    handlers=[_a2r_log_handler()],
 )
 
 def log_exception(context, exc):
@@ -482,9 +738,60 @@ def log_exception(context, exc):
 
 load_print_paper()
 
+
+def _cfg_pop(key):
+    """v119b phase 4: يشيل مفتاح من config.json (من غير ما يلمس الباقي)."""
+    with _CONFIG_LOCK:
+        try:
+            d = _read_app_config()
+            if key not in d:
+                return False
+            d.pop(key, None)
+            tmp = CONFIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, CONFIG_FILE)
+            return True
+        except Exception as e:
+            log_exception("cfg_pop", e)
+            return False
+
+
+def _full_reset_startup_note():
+    """v119b phase 4: بعد «🧨 مسح البرنامج بالكامل» أول سطر في السجل الجديد بيقول إمتى (معلومة بس)."""
+    try:
+        at = str(_read_app_config().get("full_reset_at") or "").strip()
+        if not at:
+            return ""
+        d_, _sp, t_ = at.partition(" ")
+        logging.warning("البرنامج اتعمله مسح كامل يوم %s الساعة %s (Full reset on %s)", d_, t_ or "-", at)
+        _cfg_pop("full_reset_at")
+        return at
+    except Exception as _e:
+        _log_silent("full_reset_note", _e)
+        return ""
+
+
+_full_reset_startup_note()
+
 def db_connect():
-    """اتصال موحّد بقاعدة البيانات مع تفعيل WAL ومهلة انتظار 15 ثانية لمنع database is locked."""
+    """اتصال موحّد بقاعدة البيانات مع تفعيل WAL ومهلة انتظار 15 ثانية لمنع database is locked.
+    v119: لو ملف القاعدة اختفى (الفولدر اتمسح/اتغيّر اسمه) ← بيرجع من المرايا، ولو مفيش بيتعمل جديد بجداوله."""
+    fresh = False
+    if not os.path.isfile(DB_FILE) and not _VAULT_STATE.get("busy"):
+        try:
+            ensure_dir(DB_FILE, fallback=False)
+            fresh = not vault_auto_restore("db_missing")
+        except Exception as _e:
+            _log_silent("db_connect#restore", _e)
+            fresh = True
     conn = sqlite3.connect(DB_FILE, timeout=15)
+    if fresh:
+        try:
+            _init_core_tables(conn)
+            conn.commit()
+        except Exception as _e:
+            _log_silent("db_connect#init", _e)
     try:
         conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA journal_mode=WAL")
@@ -493,11 +800,10 @@ def db_connect():
         log_exception("db_connect", e)
     return conn
 
-def init_local_database():
-    try:
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('''
+def _init_core_tables(conn):
+    """v119: الجداول الأساسية (نفس اللي كانت في init_local_database) + بصمة القاعدة (vault_epoch)."""
+    c = conn.cursor()
+    c.execute('''
             CREATE TABLE IF NOT EXISTS manual_tx (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 unit TEXT,
@@ -508,7 +814,7 @@ def init_local_database():
                 file_name TEXT
             )
         ''')
-        c.execute('''
+    c.execute('''
             CREATE TABLE IF NOT EXISTS voids (
                 file_key TEXT PRIMARY KEY,
                 amount REAL,
@@ -518,17 +824,231 @@ def init_local_database():
                 voided_by TEXT
             )
         ''')
-        c.execute('''
+    c.execute('''
             CREATE TABLE IF NOT EXISTS system_meta (
                 meta_key TEXT PRIMARY KEY,
                 meta_value TEXT
             )
         ''')
+    import uuid as _uuid
+    c.execute("INSERT OR IGNORE INTO system_meta (meta_key, meta_value) VALUES ('vault_epoch', ?)", (_uuid.uuid4().hex,))
+
+
+def init_local_database():
+    try:
+        conn = db_connect()
+        _init_core_tables(conn)
         conn.commit()
         conn.close()
     except Exception as e:
         log_exception("init_db", e)
 
+
+# ================= v119: مرايا القاعدة برّه Documents (طلب أحمد «امنو ولو») =================
+# نسخة sqlite سليمة من a2r_vault.db في %LOCALAPPDATA%\A2R_SYSTEM\vault_mirror (آخر نسخة + نسخة لكل يوم، آخر 5 أيام).
+# بتتحدّث بعد أي تغيير في الملغي/اليدوي وكل كنسة (كل 10 دقايق). لو القاعدة الأساسية اختفت أو بقت فاضية
+# والمرايا فيها بيانات ← بترجع منها لوحدها. عمرها ما بتكتب فوق قاعدة فيها بيانات، ولا بتدمج.
+VAULT_MIRROR_DIR = os.path.join(os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or os.path.expanduser("~"),
+                                "A2R_SYSTEM", "vault_mirror")
+VAULT_MIRROR_FILE = os.path.join(VAULT_MIRROR_DIR, "vault_mirror.db")
+VAULT_MIRROR_KEEP = 5
+_VAULT_LOCK = threading.RLock()
+_VAULT_STATE = {"last": 0.0, "restored_at": 0.0, "timer": None, "busy": False}
+_VAULT_SKIP = ("system_meta", "otp_req", "archive_index", "day_files_sig")
+
+
+def _vault_rows(path):
+    """عدد صفوف البيانات المهمة (من غير الفهرس والإعدادات). -1 = مش موجودة/بايظة، 0 = فاضية."""
+    try:
+        if not path or not os.path.isfile(path):
+            return -1
+        if os.path.getsize(path) == 0:
+            return 0
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            n = 0
+            for t in names:
+                if t.startswith("sqlite_") or t.startswith("archive_fts") or t in _VAULT_SKIP:
+                    continue
+                try:
+                    n += conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+                except Exception:
+                    pass
+            return n
+        finally:
+            conn.close()
+    except Exception as _e:
+        _log_silent("vault_rows", _e)
+        return -1
+
+
+def _vault_file_epoch(path):
+    """بصمة القاعدة (vault_epoch) — نفس البصمة = نفس القاعدة. None لو مش معروفة."""
+    try:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+            return None
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            r = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key='vault_epoch'").fetchone()
+            return r[0] if r else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def _vault_same(a, b):
+    ea, eb = _vault_file_epoch(a), _vault_file_epoch(b)
+    return bool(ea and eb and ea == eb)
+
+
+def _vault_copy(src, dst):
+    tmp = dst + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    s_ = sqlite3.connect(src, timeout=15)
+    try:
+        o_ = sqlite3.connect(tmp)
+        try:
+            s_.backup(o_)
+        finally:
+            o_.close()
+    finally:
+        s_.close()
+    os.replace(tmp, dst)
+
+
+def vault_mirror_refresh(force=False, reset=False):
+    """تحديث المرايا. reset=True (بعد المسح): بيمسح النسخ القديمة عشان مايرجعش اللي اتمسح."""
+    with _VAULT_LOCK:
+        try:
+            now = time.time()
+            if not force and not reset and now - _VAULT_STATE["last"] < 60:
+                return False
+            if not os.path.isfile(DB_FILE):
+                return False
+            main_n = _vault_rows(DB_FILE)
+            if main_n < 0:
+                return False
+            if not reset and main_n == 0 and _vault_rows(VAULT_MIRROR_FILE) > 0 \
+                    and not _vault_same(DB_FILE, VAULT_MIRROR_FILE):
+                return False             # قاعدة جديدة فاضية ماتكتبش فوق مرايا فيها بيانات
+            os.makedirs(VAULT_MIRROR_DIR, exist_ok=True)
+            if reset:
+                for fp in glob.glob(os.path.join(VAULT_MIRROR_DIR, "vault_*.db")):
+                    try: os.remove(fp)
+                    except Exception as _e: _log_silent("vault_mirror_reset", _e)
+            _vault_copy(DB_FILE, VAULT_MIRROR_FILE)
+            dated = os.path.join(VAULT_MIRROR_DIR, "vault_" + datetime.date.today().strftime("%Y%m%d") + ".db")
+            shutil.copy2(VAULT_MIRROR_FILE, dated)
+            olds = sorted(glob.glob(os.path.join(VAULT_MIRROR_DIR, "vault_????????.db")))
+            for fp in olds[:-VAULT_MIRROR_KEEP]:
+                try: os.remove(fp)
+                except Exception as _e: _log_silent("vault_mirror_prune", _e)
+            _VAULT_STATE["last"] = now
+            return True
+        except Exception as e:
+            log_exception("vault_mirror_refresh", e)
+            return False
+
+
+def vault_mirror_touch():
+    """بعد أي تغيير في الملغي/اليدوي: تحديث المرايا بعد 3 ثواني (تغييرات ورا بعض = تحديث واحد)."""
+    try:
+        if _VAULT_STATE.get("timer"):
+            return
+
+        def _go():
+            _VAULT_STATE["timer"] = None
+            vault_mirror_refresh(force=True)
+        t = threading.Timer(3.0, _go)
+        t.daemon = True
+        _VAULT_STATE["timer"] = t
+        t.start()
+    except Exception as _e:
+        _log_silent("vault_mirror_touch", _e)
+
+
+def _vault_best_mirror():
+    cands = [VAULT_MIRROR_FILE] + sorted(glob.glob(os.path.join(VAULT_MIRROR_DIR, "vault_*.db")), reverse=True)
+    for fp in cands:
+        if _vault_rows(fp) > 0:
+            try:
+                c_ = sqlite3.connect(fp, timeout=10)
+                try:
+                    if (c_.execute("PRAGMA quick_check").fetchone() or [""])[0] == "ok":
+                        return fp
+                finally:
+                    c_.close()
+            except Exception as _e:
+                _log_silent("vault_best_mirror", _e)
+    return ""
+
+
+def vault_auto_restore(reason=""):
+    """لو القاعدة الأساسية مش موجودة أو فاضية والمرايا فيها بيانات ← بترجع منها. (True لو رجعت)"""
+    with _VAULT_LOCK:
+        if _VAULT_STATE.get("busy"):
+            return False
+        _VAULT_STATE["busy"] = True
+        try:
+            if _vault_rows(DB_FILE) > 0:
+                return False
+            src = _vault_best_mirror()
+            if not src:
+                return False
+            if _vault_same(DB_FILE, src):
+                return False             # نفس القاعدة وفضيت بإيد صاحبها (مش ضايعة) ← ماترجعش القديم
+            ensure_dir(DB_FILE, fallback=False)
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            for ext in ("", "-wal", "-shm"):
+                fp = DB_FILE + ext
+                if os.path.exists(fp):
+                    os.replace(fp, DB_FILE + f".empty_{stamp}" + ext)
+            _vault_copy(src, DB_FILE)
+            _VAULT_STATE["restored_at"] = time.time()
+            try: logging.warning(f"[vault] main DB restored from mirror ({reason}): {os.path.basename(src)}")
+            except Exception: pass
+            return True
+        except Exception as e:
+            log_exception("vault_auto_restore", e)
+            return False
+        finally:
+            _VAULT_STATE["busy"] = False
+
+
+A2R_LAYOUT_VER = "119.1"
+
+
+def _vault_pre_upgrade_copy():
+    """v119: قبل أي تحديث لشكل القاعدة (أول تشغيل بعد كونسول قديم/نسخة أقدم) ← نسخة منها في المرايا مرة واحدة."""
+    try:
+        if _vault_rows(DB_FILE) <= 0:
+            return
+        conn = sqlite3.connect(DB_FILE, timeout=10)
+        try:
+            has = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone()
+            ver = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key='a2r_layout'").fetchone() if has else None
+        finally:
+            conn.close()
+        if ver and ver[0] == A2R_LAYOUT_VER:
+            return
+        os.makedirs(VAULT_MIRROR_DIR, exist_ok=True)
+        dst = os.path.join(VAULT_MIRROR_DIR, "vault_pre_" + A2R_LAYOUT_VER.replace(".", "_") + ".db")
+        if not os.path.exists(dst):
+            _vault_copy(DB_FILE, dst)
+            try: logging.warning("[vault] pre-upgrade copy saved")
+            except Exception: pass
+    except Exception as e:
+        log_exception("vault_pre_upgrade_copy", e)
+
+
+try:
+    vault_auto_restore("startup")
+except Exception as _e:
+    _log_silent("vault_startup_restore", _e)
+_vault_pre_upgrade_copy()
 init_local_database()
 
 _VOID_KEYS = {}      # file_key → info. القديم: اسم الملف بس. v118: «اسم|يوم» + بصمة المحتوى
@@ -660,8 +1180,34 @@ def is_voided(path_or_name, day=None):
     return os.path.basename(path_or_name or "").startswith("_") or bool(void_info(path_or_name, day))
 
 
-def add_void(file_key, amount, plate, reason, path=None, day=None):
-    by = os.environ.get("USERNAME") or os.environ.get("USER") or "-"
+def void_tip_text(inf, reason=""):
+    """v119b phase 3 (C15): تلميح «ملغي» — مين / إمتى / ليه (من سجل الإلغاء)."""
+    inf = inf or {}
+    by = str(inf.get("by") or "").strip() or "-"
+    at = str(inf.get("at") or "").strip() or "-"
+    why = str(inf.get("reason") or reason or "").strip() or "-"
+    return T2(f"ملغي\nبواسطة: {by}\nالوقت: {at}\nالسبب: {why}",
+              f"Voided\nBy: {by}\nAt: {at}\nReason: {why}")
+
+
+def rec_void_tip(rec):
+    """تلميح سجل ملغي من الجدول (أو "" لو مش ملغي)."""
+    try:
+        if not rec or not rec.get("is_void"):
+            return ""
+        inf = void_info(rec.get("path") or rec.get("file") or "", rec.get("actual_date") or rec.get("day"))
+        return void_tip_text(inf, rec.get("void_reason", ""))
+    except Exception as e:
+        _log_silent("rec_void_tip", e)
+        return ""
+
+
+def add_void(file_key, amount, plate, reason, path=None, day=None, by=None):
+    # v119 (B4): «مين لغى» = الدور (موظف/مشرف/مشرف بكود) + رقم الجهاز + جلسة الموظف، مش اسم يوزر الويندوز
+    if not by:
+        try: by = session_actor_label()
+        except Exception: by = ""
+    by = by or os.environ.get("USERNAME") or os.environ.get("USER") or "-"
     at = datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S")
     fname = void_key(file_key or path)
     d = _day_iso(day)
@@ -676,6 +1222,7 @@ def add_void(file_key, amount, plate, reason, path=None, day=None):
         conn.commit()
     finally:
         conn.close()
+    vault_mirror_touch(); _day_mark_iso(d)   # v119
     _VOID_KEYS[key] = {"key": key, "reason": reason or "", "at": at, "by": by, "fname": fname, "day": d, "sig": sig}
     _void_index(_VOID_KEYS)
     return key
@@ -720,8 +1267,72 @@ def remove_void(file_key, path=None, day=None):
         conn.commit()
     finally:
         conn.close()
+    vault_mirror_touch(); _day_mark_iso(inf.get("day") or day)   # v119
     _VOID_KEYS.pop(key, None)
     _void_index(_VOID_KEYS)
+
+
+def _rec_same(a, b):
+    """v119b (A4/A5): نفس الإيصال؟ بالمسار الكامل، وإلا بمفتاح الملف (من غير «_» الإلغاء) + اليوم."""
+    if a is b:
+        return True
+    if not a or not b:
+        return False
+    pa, pb = str(a.get("path") or ""), str(b.get("path") or "")
+    if pa and pb and os.path.normcase(os.path.abspath(pa)) == os.path.normcase(os.path.abspath(pb)):
+        return True
+    ka = void_key(a.get("file") or pa)
+    kb = void_key(b.get("file") or pb)
+    if not ka or ka != kb:
+        return False
+    da, db_ = a.get("actual_date"), b.get("actual_date")
+    if da and db_ and _day_iso(da) != _day_iso(db_):
+        return False
+    da2, db2 = os.path.dirname(pa), os.path.dirname(pb)
+    return not (da2 and db2 and os.path.normcase(da2) != os.path.normcase(db2))
+
+
+def sync_void_to_list(records, rec):
+    """v119b (A4): الإيصال اتلغى/اترجع من نسخة قديمة من القايمة ← نفس الإيصال في القايمة الحالية ياخد نفس الحالة
+    (والمسار/الاسم لو الاسترجاع غيّر «_»). بيرجّع الإيصال اللي في القايمة الحالية أو None."""
+    for r in (records or []):
+        if r is rec:
+            return r
+    for r in (records or []):
+        if _rec_same(r, rec):
+            r["is_void"] = bool(rec.get("is_void"))
+            r["void_reason"] = rec.get("void_reason", "") if rec.get("is_void") else ""
+            if rec.get("path"):
+                r["path"], r["file"] = rec["path"], rec.get("file") or os.path.basename(rec["path"])
+            return r
+    return None
+
+
+def find_rec_by_path(records, path):
+    """v119b (A5): مكان الإيصال في القايمة بالمسار (مش برقم الصف). -1 لو مش موجود."""
+    if not path:
+        return -1
+    want = {"path": path, "file": os.path.basename(path)}
+    for i, r in enumerate(records or []):
+        if str(r.get("path") or "") == path:
+            return i
+    for i, r in enumerate(records or []):
+        if _rec_same(r, want):
+            return i
+    return -1
+
+
+def ops_row_path(row):
+    """v119b (A5): مسار الإيصال اللي ورا كارت «آخر العمليات»."""
+    rec = (row or {}).get("rec") or {}
+    return str(rec.get("path") or rec.get("file") or "")
+
+
+def ops_reselect_index(sel_path, new_rows):
+    """v119b (A5): مكان نفس الإيصال في القايمة الجديدة، أو -1 (اتشال ← مايتحددش أي حاجة بداله)."""
+    if not sel_path:
+        return -1
+    return find_rec_by_path([(r or {}).get("rec") or {} for r in (new_rows or [])], sel_path)
 
 
 def migrate_void_identity(folder_path=None):
@@ -1674,6 +2285,7 @@ def create_manual_receipt_pdf(filepath, unit_val, plate_val, name_val, amt_val, 
     PAGE_W, PAGE_H = 160, 240          # مقاس التصميم؛ بيتكبّر بنفس النسبة ليملا عرض الورق المختار
     roll_w_mm = _PRINT_PAPER_MM[0] if (_PRINT_PAPER_MM and _PRINT_PAPER_MM[0] > 0) else 57.0
     _k = (roll_w_mm * 72 / 25.4) / PAGE_W
+    ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(PAGE_W * _k, PAGE_H * _k))
     c.scale(_k, _k)
     font_name = "Helvetica-Bold"
@@ -2291,6 +2903,14 @@ def manual_portal_look(pay, amt, unit_val, plate_val, name_val):
     return True
 
 
+def _portal_clock_dt(dt):
+    """v119b (A16-7): وقت الطباعة المكتوب في اليدوي بشكل البوابة بساعة البوابة (فرق ساعة الجهاز المعروف بيتشال)."""
+    try:
+        return dt - datetime.timedelta(seconds=_clock_skew_sec())
+    except Exception:
+        return dt
+
+
 def create_manual_portal_receipt_pdf(filepath, pay, unit_val, amt_val, op_dt=None):
     """إيصال يدوي بترتيب ومقاس «إيصال سداد قسط التأمين الإلزامي على المركبات» — للقراءة من البوابة بس.
     أي خانة مش في القراءة بتتشال (مابنخمّنش). «معاملة يدوية • رقم القراءة N» مابتتشالش أبداً.
@@ -2340,6 +2960,7 @@ def create_manual_portal_receipt_pdf(filepath, pay, unit_val, amt_val, op_dt=Non
         blocks.append(("المدة التأمينية", [pm.group(1) + " -", pm.group(2)]))
     blocks += [("إجمالي القسط", [amt_s]), ("الإجمالي العام", [amt_s])]
 
+    ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(W, H))
     try:   # بيانات الملف بتاعة البرنامج — مش بتاعة البوابة
         c.setTitle("A2R manual receipt"); c.setSubject(MANUAL_PDF_TAG); c.setKeywords(MANUAL_PDF_TAG)
@@ -2371,7 +2992,7 @@ def create_manual_portal_receipt_pdf(filepath, pay, unit_val, amt_val, op_dt=Non
     c.setFont(bold, SZ_F)
     # زي البوابة بالظبط: «HH:MM DD-MM-YYYY : تمت الطباعة في» (الأرقام مابتتقلبش)
     c.drawCentredString(W / 2, _base(t_print, SZ_F),
-                        op_dt.strftime("%H:%M %d-%m-%Y") + " : " + _ar("تمت الطباعة في"))
+                        _portal_clock_dt(op_dt).strftime("%H:%M %d-%m-%Y") + " : " + _ar("تمت الطباعة في"))
     rid = (pay or {}).get("id")
     t_mark = t_print + 14.0
     c.drawCentredString(W / 2, _base(t_mark, SZ_F),
@@ -2514,6 +3135,7 @@ def create_photocopy_slip_pdf(filepath, emp_name, unit_name, date_str, terminal_
         SHEET_H = min(SHEET_H, SLIP_MAX_H_MM * _pt)
         fh = SHEET_H - 2 * m
 
+    ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(SHEET_W, SHEET_H))
     ox, oy = SLIP_OFFSET_X_MM * _pt, SLIP_OFFSET_Y_MM * _pt
     fx, fy = m + ox, m + oy
@@ -2566,6 +3188,25 @@ def summary_unit_load(day_iso):
     except Exception as e:
         _log_silent("summary_unit_load", e)
     return None
+
+def summary_unit_preselect(day_iso, hint=""):
+    """v119b phase 3 (C5): «🏢 اختيار الوحدة» يفتح مختار عليه: الوحدة المحفوظة لليوم ده، وإلا وحدة «ملخص الفحص»
+    لو بتطابق وحدة واحدة بس في القايمة (مثلاً «القبارى»)، وإلا فاضي زي الأول."""
+    try:
+        saved = summary_unit_load(day_iso) if day_iso else None
+        if saved and saved[0] in UNIT_TERMINALS:
+            return saved[0]
+        h = clean_arabic(hint).strip() if hint and hint != UNSPEC else ""
+        if h:
+            if h in UNIT_TERMINALS:
+                return h
+            m = [u for u in UNITS_LIST if u in UNIT_TERMINALS and clean_arabic(u).strip() == h]
+            if len(m) == 1:
+                return m[0]
+    except Exception as e:
+        _log_silent("summary_unit_preselect", e)
+    return ""
+
 
 def _draw_summary_unit_block(c, font_name, ar, page_w, unit, tid, y0=58, h=114):
     """مربع منفصل (بعيد عن باقي بيانات الإيصال) فيه اسم الوحدة المختارة ورقم الترمنل."""
@@ -2691,6 +3332,7 @@ def render_summary_slip(pdf_path, *, title, subtitle, unit_label, date_label, to
     CODE_H = 30                            # v117: مكان سطر الكود
     PAGE_H = int(72 + len(rows) * PITCH + BOX_H + 10 + reserve + CODE_H)
 
+    ensure_dir(pdf_path, fallback=False)   # v119
     c = canvas.Canvas(pdf_path, pagesize=(PAGE_W, PAGE_H))
     unit_code = UNIT_LATIN.get(str(chosen_unit or "").strip(), "")
     c.setStrokeColorRGB(0, 0, 0)
@@ -2789,6 +3431,15 @@ def _hide_path(p):
     except Exception as e:
         log_exception("hide_path", e)
 
+def _unhide_path(p):
+    """v119: شيل Hidden قبل الكتابة فوق ملف مخفي (ويندوز بيرفض الكتابة فوقه)."""
+    try:
+        if sys.platform == "win32" and os.path.exists(p):
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(str(p), 0x80)
+    except Exception as e:
+        log_exception("unhide_path", e)
+
 # ================= إضافة كروم المدمجة v2.0.0 (الشريط الجانبي + جسر محلي 127.0.0.1) =================
 CHROME_EXT_DIR = os.path.join(ARCHIVE_BACKUP_DIR, "A2R_Chrome_Extension")
 _EXT_ORIGINS = ("chrome-extension://", "extension://")  # v97: أصل صفحات الإضافة في كروم وإيدج
@@ -2849,7 +3500,7 @@ def _bridge_safe_path(app, fpath, exts=(".pdf", ".txt", ".xlsx")):
     except Exception as e:
         _log_silent("bridge_safe_path", e)
     return ""
-_CHROME_EXT_TEXT_FILES = {'manifest.json': '{\n  "manifest_version": 3,\n  "name": "A2R SYSTEM",\n  "version": "2.9.24",\n  "description": "A2R SYSTEM - Persistent Slim Resizable Sidebar (170px) & Offline Traffic Portal Manager",\n  "permissions": [\n    "tabs",\n    "alarms",\n    "sidePanel",\n    "activeTab",\n    "scripting",\n    "storage",\n    "webRequest"\n  ],\n  "host_permissions": [\n    "http://127.0.0.1:47221/*",\n    "http://*/*",\n    "https://*/*"\n  ],\n  "action": {\n    "default_title": "A2R SYSTEM",\n    "default_icon": {\n      "16": "icons/icon16.png",\n      "48": "icons/icon48.png",\n      "128": "icons/icon128.png"\n    }\n  },\n  "side_panel": {\n    "default_path": "sidepanel.html"\n  },\n  "content_scripts": [\n    {\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ],\n      "js": [\n        "content_sidebar.js"\n      ],\n      "run_at": "document_start"\n    },\n    {\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ],\n      "js": [\n        "login_ids.js"\n      ],\n      "all_frames": true,\n      "run_at": "document_idle"\n    },\n    {\n      "matches": [\n        "http://192.168.235.50/*"\n      ],\n      "js": [\n        "txn_rows.js"\n      ],\n      "all_frames": true,\n      "run_at": "document_idle"\n    }\n  ],\n  "web_accessible_resources": [\n    {\n      "resources": [\n        "sidepanel.html",\n        "sidepanel.css",\n        "sidepanel.js",\n        "theme_boot.js",\n        "icons/*"\n      ],\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ]\n    }\n  ],\n  "background": {\n    "service_worker": "background.js"\n  },\n  "icons": {\n    "16": "icons/icon16.png",\n    "48": "icons/icon48.png",\n    "128": "icons/icon128.png"\n  }\n}\n', 'background.js': '// A2R SYSTEM - Chrome Extension v2.9.9 (100% Offline)\n// v2.9.9: الشريط بياخد ألوان وشكل البرنامج (A2R SYSTEM v100) + اسم الإضافة A2R SYSTEM. الشغل نفسه زي 2.9.8 بالظبط.\n// v2.9.8: استلام كروم: أي PDF بيتفتح (من غير اعتماد على الاسم أو الرابط) + البرنامج بيرفض المكرر والقديم\n// v2.9.6: لغة الشريط بتتبع لغة البرنامج + أرقام الإجمالي والعمليات في النص\n// v2.9.5: آخر نشاط محفوظ في التخزين (كروم 115 بيقفل الخلفية بعد ~30 ثانية فكان العد بيتمسح)،\n//          تابات إيصالات البوابة (PDF) بتتقفل فعلاً لما تزيد عن الحد، وصفحات البوابة نفسها عمرها ما بتتقفل.\n// 1) Persistent resizable slim sidebar (132px) across ALL web tabs (state & width saved in chrome.storage.local)\n// 2) Auto-pin Traffic Portal tab & keep last 4 PDF receipt tabs\n// 3) 40-second IDLE auto-return to Traffic Portal (192.168.235.50)\n\nconst PORTAL_HOST = "192.168.235.50";\nconst DEFAULT_RECEIPT_LIMIT = 4;\nfunction receiptLimit(value) {\n  const n = Number(value);\n  return Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : DEFAULT_RECEIPT_LIMIT;\n}\nlet maxReceiptTabs = DEFAULT_RECEIPT_LIMIT;\nconst receiptLimitReady = new Promise(resolve => {\n  try {\n    chrome.storage.local.get({ a2r_receipt_limit: DEFAULT_RECEIPT_LIMIT }, res => {\n      maxReceiptTabs = receiptLimit(res.a2r_receipt_limit);\n      resolve();\n    });\n  } catch (_) { resolve(); }\n});\nchrome.storage.onChanged.addListener((changes, area) => {\n  if (area !== "local" || !changes.a2r_receipt_limit) return;\n  maxReceiptTabs = receiptLimit(changes.a2r_receipt_limit.newValue);\n  // Apply a changed cap to each window, preserving the existing exclusions.\n  chrome.tabs.query({}).then(tabs => {\n    for (const id of new Set(tabs.map(t => t.windowId))) maintainPinAndReceipts(id);\n  }).catch(() => {});\n});\nconst DEFAULT_IDLE_SEC = 30;   // v2.9.20: طلب أحمد 2026-12-08 — الافتراضي 30 ثانية (كان 40)\nlet idleReturnSec = DEFAULT_IDLE_SEC;\n// v2.9.20: مرة واحدة: لو الرجوع التلقائي لسه على الافتراضي القديم (40 أو مش متسجّل) ← يبقى 30\ntry {\n  chrome.storage.local.get({ a2r_idle_sec: null, a2r_idle_mig30: false }, (res) => {\n    if (chrome.runtime.lastError || res.a2r_idle_mig30) return;\n    const upd = { a2r_idle_mig30: true };\n    if (res.a2r_idle_sec === null || Number(res.a2r_idle_sec) === 40) upd.a2r_idle_sec = DEFAULT_IDLE_SEC;\n    chrome.storage.local.set(upd);\n  });\n} catch (_) {}\ntry {\n  chrome.storage.local.get({ a2r_idle_sec: DEFAULT_IDLE_SEC }, (res) => {\n    idleReturnSec = Number(res.a2r_idle_sec);\n    if (isNaN(idleReturnSec)) idleReturnSec = DEFAULT_IDLE_SEC;\n  });\n  chrome.storage.onChanged.addListener((changes, area) => {\n    if (area === "local" && changes.a2r_idle_sec) {\n      idleReturnSec = Number(changes.a2r_idle_sec.newValue);\n      if (isNaN(idleReturnSec)) idleReturnSec = DEFAULT_IDLE_SEC;\n    }\n  });\n} catch (_) {}\nconst KEY_OPEN = "a2r_sidebar_open";\nconst KEY_WIDTH = "a2r_sidebar_width_v3";\n\nlet lastActivityTs = Date.now();\nlet returnedForCurrentIdle = false;\nlet activitySinceStart = false;\nconst KEY_LAST_ACT = "a2r_last_activity_ts";\nconst KEY_RETURNED = "a2r_idle_returned";\n// قراية آخر نشاط محفوظ (بدل ما يتصفّر كل ما الخلفية تصحى من جديد)\nconst idleStateReady = new Promise(resolve => {\n  try {\n    chrome.storage.local.get({ [KEY_LAST_ACT]: 0, [KEY_RETURNED]: false }, res => {\n      const ts = Number(res[KEY_LAST_ACT]) || 0;\n      if (!activitySinceStart) {\n        if (ts > 0 && ts <= Date.now()) lastActivityTs = ts;\n        returnedForCurrentIdle = !!res[KEY_RETURNED];\n      }\n      resolve();\n    });\n  } catch (_) { resolve(); }\n});\nlet lastSavedAct = 0;\nfunction saveIdleState(force = false) {\n  try {\n    const now = Date.now();\n    if (!force && now - lastSavedAct < 1500) return;\n    lastSavedAct = now;\n    chrome.storage.local.set({ [KEY_LAST_ACT]: lastActivityTs, [KEY_RETURNED]: returnedForCurrentIdle });\n  } catch (_) {}\n}\n// v2.9.5: تاب الـ PDF بيرجع للبوابة بنفس الثواني المختارة (زي النسخة القديمة)\nfunction isPdfLikeTab(tab) {\n  const u = getTabUrl(tab);\n  return u.endsWith(".pdf") || u.includes(".pdf?") || u.includes(".pdf#") || u.includes("quote_receipt") ||\n    u.includes("127.0.0.1:47221/api/pdf") || u.startsWith("blob:") || u.startsWith("data:application/pdf");\n}\n\ntry {\n  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {\n    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});\n  }\n} catch (_) {}\n\n// v2.9.6: نفس الإضافة شغالة على Edge كمان. لو Edge مافيهوش اللوحة الجانبية، الشريط بيفتح في شباك صغير\nconst IS_EDGE = /\\bEdg\\//.test(navigator.userAgent || "");\nfunction openSidePanel(windowId) {\n  try {\n    if (chrome.sidePanel && chrome.sidePanel.open && windowId !== undefined) {\n      chrome.sidePanel.open({ windowId }).catch(() => {});\n      return;\n    }\n    if (IS_EDGE && chrome.windows && chrome.windows.create) {\n      chrome.windows.create({ url: chrome.runtime.getURL("sidepanel.html"), type: "popup", width: 240, height: 720 }).catch(() => {});\n    }\n  } catch (_) {}\n}\n\nfunction getTabUrl(tab) {\n  return ((tab && (tab.url || tab.pendingUrl)) || "").toLowerCase();\n}\n\nfunction canInjectSlimSidebar(tab) {\n  const u = getTabUrl(tab);\n  if (!u.startsWith("http://") && !u.startsWith("https://")) return false;\n  if (u.startsWith("https://chrome.google.com/webstore") || u.startsWith("https://chromewebstore.google.com")) return false;\n  if (u.startsWith("https://microsoftedge.microsoft.com/addons")) return false;\n  if (u.endsWith(".pdf") || u.includes("quote_receipt") || u.includes("127.0.0.1:47221/api/pdf")) return false;\n  return true;\n}\n\nchrome.action.onClicked.addListener((tab) => {\n  if (!tab || tab.id === undefined) return;\n  markUserActive();\n\n  if (!canInjectSlimSidebar(tab)) {\n    openSidePanel(tab.windowId);\n    return;\n  }\n\n  chrome.storage.local.get({ [KEY_OPEN]: true, [KEY_WIDTH]: 0 }, (res) => {\n    // v92: الضغط على أيقونة الإضافة يفتح الشريط دائمًا (الإغلاق من زر ✕ فقط)\n    const nextOpen = true;\n    const savedWidth = res[KEY_WIDTH] || 0;\n    chrome.storage.local.set({ [KEY_OPEN]: nextOpen });\n\n    chrome.tabs.sendMessage(tab.id, { type: "A2R_SET_SIDEBAR", open: nextOpen, width: savedWidth }).catch(async () => {\n      try {\n        await chrome.scripting.executeScript({\n          target: { tabId: tab.id },\n          files: ["content_sidebar.js"],\n        });\n        await chrome.tabs.sendMessage(tab.id, { type: "A2R_SET_SIDEBAR", open: nextOpen, width: savedWidth });\n      } catch (_) {\n        openSidePanel(tab.windowId);\n      }\n    });\n  });\n});\n\nfunction isPortalTab(tab) {\n  const u = getTabUrl(tab);\n  if (!u.includes(PORTAL_HOST)) return false;\n  if (u.includes("quote_receipt") || u.includes(".pdf") || u.startsWith("blob:") || u.includes("receipt")) {\n    return false;\n  }\n  return true;\n}\n\nfunction isProtectedChromePage(tab) {\n  const u = getTabUrl(tab);\n  return u.startsWith("chrome://extensions") || u.startsWith("chrome://settings") ||\n    u.startsWith("edge://extensions") || u.startsWith("edge://settings");\n}\n\nfunction isReceiptPdfTab(tab, portalTabIds) {\n  if (!tab || tab.pinned) return false;\n  const u = getTabUrl(tab);\n  if (!u) return false;\n  if (isPortalTab(tab)) return false;\n  // v2.9.5: قبل كده أي رابط فيه 192.168 كان بيتساب، فإيصالات البوابة عمرها ما اتقفلت والحد ماكانش بيشتغل.\n  // دلوقتي: صفحات البوابة (أي حاجة مش PDF) عمرها ما بتتقفل، وإيصالات الـ PDF بس هي اللي بتتقفل لما تزيد عن الحد.\n  const isPdf = isPdfLikeTab(tab);\n  if (u.includes("192.168") && !isPdf) return false;\n\n  if (u.includes("quote_receipt") || u.includes("127.0.0.1:47221/api/pdf")) return true;\n  if (u.includes(PORTAL_HOST) && isPdf) {\n    return true;\n  }\n  if (\n    tab.openerTabId &&\n    portalTabIds.has(tab.openerTabId) &&\n    (u.includes(".pdf") || u.startsWith("blob:") || u.startsWith("data:application/pdf"))\n  ) {\n    return true;\n  }\n  return false;\n}\n\nfunction markUserActive() {\n  activitySinceStart = true;\n  lastActivityTs = Date.now();\n  const wasReturned = returnedForCurrentIdle;\n  returnedForCurrentIdle = false;\n  saveIdleState(wasReturned);\n}\n\nasync function maintainPinAndReceipts(windowId) {\n  try {\n    await receiptLimitReady;\n    if (maxReceiptTabs === 0) return;\n    const tabs = await chrome.tabs.query({ windowId });\n    const portalTabs = tabs.filter(isPortalTab);\n    const portalTabIds = new Set(portalTabs.map((t) => t.id));\n    // v93: لا يتم تثبيت تبويب البوابة بعد الآن\n    const receiptTabs = tabs\n      .filter((t) => isReceiptPdfTab(t, portalTabIds))\n      .sort((a, b) => a.id - b.id);\n    if (receiptTabs.length > maxReceiptTabs) {\n      const toClose = receiptTabs.slice(0, receiptTabs.length - maxReceiptTabs);\n      for (const oldTab of toClose) {\n        chrome.tabs.remove(oldTab.id).catch(() => {});\n      }\n    }\n  } catch (_) {}\n}\n\nlet idleSettingReady = null;\nasync function checkIdleAndReturnToPortal() {\n  try {\n    await idleStateReady;\n    if (!idleSettingReady) {\n      idleSettingReady = new Promise(resolve => {\n        try {\n          chrome.storage.local.get({ a2r_idle_sec: DEFAULT_IDLE_SEC }, res => {\n            const v = Number(res.a2r_idle_sec);\n            idleReturnSec = isNaN(v) ? DEFAULT_IDLE_SEC : v;\n            resolve();\n          });\n        } catch (_) { resolve(); }\n      });\n    }\n    await idleSettingReady;\n    if (returnedForCurrentIdle) return;\n    if (!idleReturnSec) return;\n    const idleSec = (Date.now() - lastActivityTs) / 1000;\n    if (idleSec < idleReturnSec) { scheduleAlarmAt(lastActivityTs + idleReturnSec * 1000); return; }\n\n    let activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });\n    if (!activeTabs || !activeTabs.length) {\n      activeTabs = await chrome.tabs.query({ active: true });\n    }\n    if (!activeTabs || !activeTabs.length) return;\n\n    const curTab = activeTabs[0];\n    if (!curTab || isPortalTab(curTab) || isProtectedChromePage(curTab)) return;\n\n    let winTabs = await chrome.tabs.query({ windowId: curTab.windowId });\n    let portal = winTabs.find(isPortalTab);\n\n    if (portal) {\n      if (!portal.active) {\n        returnedForCurrentIdle = true;\n        saveIdleState(true);\n        await chrome.tabs.update(portal.id, { active: true });\n      }\n      return;\n    }\n\n    const allTabs = await chrome.tabs.query({});\n    portal = allTabs.find(isPortalTab);\n    if (portal && portal.id !== curTab.id) {\n      returnedForCurrentIdle = true;\n      saveIdleState(true);\n      if (portal.windowId !== undefined) {\n        await chrome.windows.update(portal.windowId, { focused: true }).catch(() => {});\n      }\n      await chrome.tabs.update(portal.id, { active: true }).catch(() => {});\n    }\n  } catch (_) {}\n}\n\nsetInterval(checkIdleAndReturnToPortal, 2000);\n\nfunction scheduleAlarmAt(whenMs) {\n  try {\n    chrome.alarms.create("a2r_idle_check", { when: Math.max(Date.now() + 1000, whenMs + 300) });\n  } catch (_) {}\n}\n\nfunction scheduleAlarmFallback() {\n  try {\n    if (!idleReturnSec) return;\n    scheduleAlarmAt(Date.now() + idleReturnSec * 1000);\n  } catch (_) {}\n}\n\n// شبكة أمان: منبّه كل دقيقة يصحّي الخلفية ويراجع (لو المنبّه القصير اتأخر)\ntry { chrome.alarms.create("a2r_idle_tick", { periodInMinutes: 1 }); } catch (_) {}\n\nchrome.alarms.onAlarm.addListener((alarm) => {\n  if (alarm && (alarm.name === "a2r_idle_check" || alarm.name === "a2r_idle_tick")) {\n    checkIdleAndReturnToPortal();\n  }\n});\n\nconst EXT_ORIGIN = (() => { try { return new URL(chrome.runtime.getURL("/")).origin; } catch (_) { return ""; } })();\nfunction fromExtensionPage(sender) {\n  return !!(sender && sender.url && EXT_ORIGIN && sender.url.startsWith(EXT_ORIGIN));\n}\n\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg) return;\n  if (msg.type === "A2R_USER_ACTIVITY") {\n    markUserActive();\n    scheduleAlarmFallback();\n  } else if (msg.type === "A2R_IDLE_DUE") {\n    checkIdleAndReturnToPortal();\n  } else if (msg.type === "A2R_GOTO_PORTAL") {\n    (async () => {\n      try {\n        const all = await chrome.tabs.query({});\n        const portal = all.find(isPortalTab);\n        if (portal) {\n          if (portal.windowId !== undefined) await chrome.windows.update(portal.windowId, { focused: true }).catch(() => {});\n          await chrome.tabs.update(portal.id, { active: true }).catch(() => {});\n        } else {\n          await chrome.tabs.create({ url: "http://" + PORTAL_HOST + "/" }).catch(() => {});\n        }\n      } catch (_) {}\n    })();\n  } else if (msg.type === "A2R_OPEN_TAB" && msg.url) {\n    // v2.9.5: بنفتح بس روابط إيصالات البرنامج، وبطلب من الشريط نفسه\n    const u = String(msg.url);\n    if (fromExtensionPage(sender) && u.startsWith("http://127.0.0.1:47221/api/pdf?")) {\n      chrome.tabs.create({ url: u }).catch(() => {});\n    }\n  }\n});\n\nchrome.tabs.onCreated.addListener((tab) => {\n  if (!tab) return;\n  markUserActive();\n  scheduleAlarmFallback();\n  if (tab.windowId !== undefined) maintainPinAndReceipts(tab.windowId);\n});\n\nchrome.tabs.onActivated.addListener((activeInfo) => {\n  if (!activeInfo) return;\n  markUserActive();\n  scheduleAlarmFallback();\n  if (activeInfo.windowId !== undefined) maintainPinAndReceipts(activeInfo.windowId);\n});\n\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab) return;\n  if (changeInfo.status === "complete" || changeInfo.url) {\n    if (tab.windowId !== undefined) maintainPinAndReceipts(tab.windowId);\n  }\n});\n\n// ===== v2.9.8: إرسال نسخة أي PDF بيتفتح في كروم للبرنامج (للمستخدم A2R بس، والافتراضي متوقف) =====\n// v2.9.8: مفيش اعتماد على اسم الملف أو الرابط: أي رد نوعه PDF (من أي موقع http/https) بيتلقط من الهيدر\n//         (webRequest للمراقبة بس، مش بيوقف ولا بيغيّر أي طلب). البرنامج هو اللي بيقرا الإيصال ويرفض المكرر والقديم.\n//         الملفات اللي بتتنزّل (attachment) مش بتتبعت: دي بتنزل في Downloads والبرنامج بيعدّها لوحده.\ntry { importScripts("config.js"); } catch (_) {}\nconst A2R_API = "http://127.0.0.1:47221";\nconst KEY_INGEST_SENT = "a2r_ingest_sent";     // رابط -> وقت الإرسال (محفوظ عشان كروم 115 بيقفل الخلفية بعد ~30 ثانية)\nconst INGEST_KEEP_MS = 24 * 3600 * 1000;\nconst INGEST_MAX_SENT = 500;\nconst _ingestBusy = new Map();     // رابط -> وقت (منع إرسال نفس الفتحة مرتين من حدثين مختلفين)\nconst _pdfFromHeaders = new Map(); // رابط -> وقت: الهيدر قال إنه PDF\nfunction _extVer() {   // v2.9.24: البرنامج بيعرف نسخة الإضافة اللي شغالة فعلاً في كروم\n  try { return String(chrome.runtime.getManifest().version || ""); } catch (_) { return ""; }\n}\nfunction _ingestHeaders(extra) {\n  return Object.assign({ "X-A2R-Ext": _extVer(), "X-A2R-Token": (typeof A2R_BRIDGE_TOKEN === "string") ? A2R_BRIDGE_TOKEN : "" }, extra || {});\n}\nfunction _ingestUrlOk(url) {\n  const low = String(url || "").toLowerCase();\n  if (!(low.startsWith("http://") || low.startsWith("https://"))) return false;\n  if (low.startsWith("http://127.0.0.1:47221") || low.startsWith("http://localhost:47221")) return false;  // إيصالات البرنامج نفسه\n  return true;\n}\nfunction _trimMap(m, max) {\n  if (m.size > max) { for (const k of [...m.keys()].slice(0, m.size - Math.floor(max / 2))) m.delete(k); }\n}\nfunction _sentGet() {\n  return new Promise(resolve => {\n    try { chrome.storage.local.get({ [KEY_INGEST_SENT]: {} }, res => resolve((res && res[KEY_INGEST_SENT]) || {})); }\n    catch (_) { resolve({}); }\n  });\n}\nasync function _sentMark(url) {\n  const m = await _sentGet();\n  const now = Date.now();\n  m[url] = now;\n  let keys = Object.keys(m).filter(k => now - Number(m[k] || 0) < INGEST_KEEP_MS);\n  if (keys.length > INGEST_MAX_SENT) keys = keys.sort((x, y) => m[y] - m[x]).slice(0, INGEST_MAX_SENT);\n  const out = {};\n  for (const k of keys) out[k] = m[k];\n  try { chrome.storage.local.set({ [KEY_INGEST_SENT]: out }); } catch (_) {}\n}\n// fresh = true: الهيدر لسه واصل من الشبكة (فتحة جديدة حتى لو نفس الرابط) — false: تاب اتحدّث من غير ما نشوف الهيدر\nasync function ingestPdfUrl(url, fresh) {\n  try {\n    if (!_ingestUrlOk(url)) return;\n    const now = Date.now();\n    if (now - (_ingestBusy.get(url) || 0) < 15000) return;\n    _ingestBusy.set(url, now);\n    _trimMap(_ingestBusy, 200);\n    if (!fresh) {\n      const sent = await _sentGet();\n      if (now - Number(sent[url] || 0) < INGEST_KEEP_MS) return;   // تاب قديم اترجع: اتبعت قبل كده\n    }\n    const st = await fetch(A2R_API + "/api/status", { cache: "no-store", headers: _ingestHeaders() });\n    if (!st.ok) return;\n    const sj = await st.json();\n    if (!sj || !sj.ingest_user || !sj.ingest_on) return;   // متوقف أو مش المستخدم المصرّح\n    const r = await fetch(url, { credentials: "include", cache: "no-store" });\n    if (!r.ok) { _ingestNote("fail", "HTTP " + r.status); return; }\n    const buf = await r.arrayBuffer();\n    const head = new Uint8Array(buf.slice(0, 1024));\n    let sig = "";\n    for (let i = 0; i < head.length; i++) sig += String.fromCharCode(head[i]);\n    if (sig.indexOf("%PDF-") < 0) { if (fresh) _ingestNote("fail", "not pdf"); return; }\n    await _sentMark(url);\n    const up = await fetch(A2R_API + "/api/ingest", { method: "POST", headers: _ingestHeaders({ "Content-Type": "application/pdf" }), body: buf });\n    const uj = await up.json().catch(() => ({}));\n    if (uj && uj.ok) _ingestNote(uj.duplicate ? "dup" : (uj.same_car ? "samecar" : "ok"), uj.file || "");\n    else if (uj && uj.error === "old") _ingestNote("old", uj.file || "");\n    else if (uj && uj.error === "not_receipt") _ingestNote("skip", "مش إيصال");\n    else _ingestNote("fail", (uj && uj.error) || "error");\n  } catch (e) { _ingestNote("fail", String((e && e.message) || e)); }\n}\nfunction _ingestNote(kind, detail) {\n  try { chrome.storage.local.set({ a2r_ingest_last: { kind, detail, ts: Date.now() } }); } catch (_) {}\n}\nfunction _hdr(details, name) {\n  const h = (details.responseHeaders || []).find(x => x && String(x.name || "").toLowerCase() === name);\n  return h ? String(h.value || "").toLowerCase() : "";\n}\n// 1) الطريقة الأساسية: نوع الرد من الهيدر (أي موقع، أي اسم، أي رابط)\ntry {\n  chrome.webRequest.onHeadersReceived.addListener((details) => {\n    try {\n      if (!details || details.tabId < 0) return;                                  // طلبات الإضافة نفسها (مش من تاب)\n      if (details.initiator && String(details.initiator).startsWith("chrome-extension://")) return;\n      if (details.statusCode && details.statusCode !== 200) return;                // 206 = جزء من الملف (عارض كروم)، مش فتحة جديدة\n      if (!_ingestUrlOk(details.url)) return;\n      const ct = _hdr(details, "content-type");\n      const cd = _hdr(details, "content-disposition");\n      if (cd.startsWith("attachment")) return;                                     // تنزيل: البرنامج بيعدّه من Downloads\n      const isPdf = ct.includes("application/pdf") || ct.includes("application/x-pdf") ||\n        ((ct.includes("octet-stream") || ct.includes("binary") || !ct) && cd.includes(".pdf"));\n      if (!isPdf) return;\n      if (details.method && details.method !== "GET") {                             // POST مينفعش يتعاد من غير ما يكرر العملية\n        _ingestNote("fail", "PDF اتفتح بـ POST: نزّله تنزيل عادي");\n        return;\n      }\n      _pdfFromHeaders.set(details.url, Date.now());\n      _trimMap(_pdfFromHeaders, 200);\n      ingestPdfUrl(details.url, true);\n    } catch (_) {}\n  }, { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame", "object", "xmlhttprequest", "other"] }, ["responseHeaders"]);\n} catch (_) {}\n// 2) احتياطي: تاب شكله PDF والهيدر ماوصلناش (مثلاً تاب اترجع بعد قفل كروم) — بيتأكد إنه PDF فعلاً قبل الإرسال\nfunction _looksLikePdfTab(tab) {\n  const low = String(tab.url || "").toLowerCase();\n  const title = String(tab.title || "").toLowerCase();\n  return low.includes(".pdf") || low.includes("quote_receipt") || title.endsWith(".pdf");\n}\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab || !tab.url || !changeInfo || changeInfo.status !== "complete") return;\n  if (Date.now() - (_pdfFromHeaders.get(tab.url) || 0) < 60000) return;   // اتلقط من الهيدر خلاص\n  if (_looksLikePdfTab(tab)) ingestPdfUrl(tab.url, false);\n});\n\n// ===== v2.9.16: رقم المعاملة — صفوف جدول نتايج البوابة بتتبعت للبرنامج في الخلفية (لو البرنامج مقفول بتسكت) =====\nfunction _txnCleanVal(v, n) { return String(v == null ? "" : v).replace(/[\\u0000-\\u001f]/g, " ").trim().slice(0, n); }\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg || msg.type !== "A2R_TXN_ROWS" || !Array.isArray(msg.rows)) return;\n  let host = "";\n  try { host = new URL((sender && sender.url) || "").hostname; } catch (_) {}\n  if (host !== PORTAL_HOST) return;\n  const rows = msg.rows.slice(0, 50).map((r) => ({\n    txn: _txnCleanVal(r && r.txn, 15), chassis: _txnCleanVal(r && r.chassis, 60),\n    motor: _txnCleanVal(r && r.motor, 60), plate: _txnCleanVal(r && r.plate, 60),\n  })).filter((r) => /^\\d{5,15}$/.test(r.txn));\n  if (!rows.length) return;\n  try {\n    fetch(A2R_API + "/api/txn_seen", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify({ rows }),\n    }).catch(() => {});\n  } catch (_) {}\n});\n\n// v2.9.17: قراءة شاشة «دفع قسط التأمين» (من البوابة بس) → البرنامج. من غير رقم الدفع الالكتروني.\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg || msg.type !== "A2R_PAY_PENDING") return;\n  let host = "";\n  try { host = new URL((sender && sender.url) || "").hostname; } catch (_) {}\n  if (host !== PORTAL_HOST) return;\n  const amount = _txnCleanVal(msg.amount, 20);\n  if (!/^\\d{1,7}(\\.\\d{1,2})?$/.test(amount)) return;\n  const body = {\n    amount, plate: _txnCleanVal(msg.plate, 60), name: _txnCleanVal(msg.name, 80),\n    chassis: _txnCleanVal(msg.chassis, 60), motor: _txnCleanVal(msg.motor, 60), unit: _txnCleanVal(msg.unit, 60),\n    make: _txnCleanVal(msg.make, 60), model: _txnCleanVal(msg.model, 60), period: _txnCleanVal(msg.period, 40),\n  };\n  try {\n    fetch(A2R_API + "/api/pay_pending", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify(body),\n    }).catch(() => {});\n  } catch (_) {}\n});\n\n// ===== v2.9.23: تنبيه «الإضافة مش قادرة تقرا بيانات العربية» + زرار «ظبط الإضافة» =====\n// التنبيه سطر صغير في الشريط بس — عمره ما بيوقف أي حاجة. بيختفي أول ما قراية سليمة توصل.\nconst KEY_READ_WARN = "a2r_read_warn";       // { kind: "pay" | "txn", ts }\nconst KEY_TXN_WATCH = "a2r_txn_watch";       // { pdfs, lastTxn }\nconst KEY_PORTAL_ZOOM = "a2r_portal_zoom";   // تكبير تاب البوابة (1 = 100%)\nconst TXN_QUIET_MS = 20 * 60 * 1000;\nfunction _readWarn(kind) {\n  try { chrome.storage.local.set({ [KEY_READ_WARN]: { kind: String(kind || ""), ts: Date.now() } }); } catch (_) {}\n}\nfunction _readOk(kind) {\n  try {\n    chrome.storage.local.get({ [KEY_READ_WARN]: null }, (r) => {\n      const w = r && r[KEY_READ_WARN];\n      if (w && (!kind || w.kind === kind)) chrome.storage.local.remove(KEY_READ_WARN);\n    });\n  } catch (_) {}\n}\nfunction _fromPortal(sender) {\n  try { return new URL((sender && sender.url) || "").hostname === PORTAL_HOST; } catch (_) { return false; }\n}\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg) return;\n  if (msg.type === "A2R_READ_WARN" && _fromPortal(sender)) {\n    _readWarn(msg.kind === "pay" ? "pay" : "txn");\n  } else if (msg.type === "A2R_TXN_ROWS" && _fromPortal(sender) && Array.isArray(msg.rows) &&\n             msg.rows.some((r) => r && (r.chassis || r.motor))) {\n    try { chrome.storage.local.set({ [KEY_TXN_WATCH]: { pdfs: 0, lastTxn: Date.now() } }); } catch (_) {}\n    _readOk("txn");\n  } else if (msg.type === "A2R_PAY_PENDING" && _fromPortal(sender) && (msg.chassis || msg.motor)) {\n    _readOk("pay");\n  }\n});\n// إيصالات بتتفتح وبقالنا 20 دقيقة مفيش ولا صف رقم معاملة اتقرا ← غالبًا الجدول مش بيتقرا\nconst _txnPdfSeen = new Set();\nfunction _notePortalPdf(url) {\n  if (!url || _txnPdfSeen.has(url)) return;\n  _txnPdfSeen.add(url);\n  if (_txnPdfSeen.size > 300) _txnPdfSeen.clear();\n  try {\n    chrome.storage.local.get({ [KEY_TXN_WATCH]: { pdfs: 0, lastTxn: 0 } }, (r) => {\n      const w = (r && r[KEY_TXN_WATCH]) || { pdfs: 0, lastTxn: 0 };\n      if (Date.now() - Number(w.lastTxn || 0) < TXN_QUIET_MS) return;\n      const pdfs = Number(w.pdfs || 0) + 1;\n      chrome.storage.local.set({ [KEY_TXN_WATCH]: { pdfs, lastTxn: Number(w.lastTxn || 0) } });\n      if (pdfs >= 3) _readWarn("txn");\n    });\n  } catch (_) {}\n}\nfunction _noteZoom(tabId) {\n  try {\n    chrome.tabs.getZoom(tabId).then((z) => {\n      if (typeof z === "number" && z > 0) chrome.storage.local.set({ [KEY_PORTAL_ZOOM]: Math.round(z * 100) / 100 });\n    }).catch(() => {});\n  } catch (_) {}\n}\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab || !tab.url || !changeInfo || changeInfo.status !== "complete") return;\n  if (isPortalTab(tab)) { _noteZoom(tabId); return; }\n  if (_looksLikePdfTab(tab) || _pdfFromHeaders.has(tab.url)) {\n    const low = String(tab.url).toLowerCase();\n    if (low.includes("quote_receipt") || low.includes(PORTAL_HOST)) _notePortalPdf(tab.url);\n  }\n});\ntry {\n  chrome.tabs.onZoomChange.addListener((info) => {\n    if (!info || !info.tabId) return;\n    chrome.tabs.get(info.tabId).then((tab) => {\n      if (tab && isPortalTab(tab)) chrome.storage.local.set({ [KEY_PORTAL_ZOOM]: Math.round(info.newZoomFactor * 100) / 100 });\n    }).catch(() => {});\n  });\n} catch (_) {}\n\n// v2.9.24 «🔄 ظبط الإضافة» (باسورد المشرف): زي ما تشيل الإضافة وتضيفها من جديد.\n// البرنامج هو اللي بيتأكد من الباسورد (المشرف الأساسي بس) — الإضافة مابتحفظوش ولا بتكتبه في أي حتة.\n// بيتمسح كل اللي الإضافة حافظاه، ماعدا: سجل الـ PDF اللي اتبعتت (عشان القديم مايتبعتش تاني)، وأرقام الدخول (إلا لو اتعلّم «امسحها كمان»).\n// بعدين: البوابة 100%، والإضافة نفسها بتعمل إعادة تشغيل، وتابات البوابة بتتحدث عشان الإضافة الجديدة تشتغل فيها.\nconst KEY_RESET_RELOAD = "a2r_reset_reload";\nasync function fullReset(password, wipeIds) {\n  let res;\n  try {\n    const r = await fetch(A2R_API + "/api/ext_reset", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify({ password: String(password || "") }),\n    });\n    res = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));\n  } catch (_) {\n    return { ok: false, closed: true };\n  }\n  password = "";\n  if (!res || res.ok !== true) return { ok: false, error: (res && res.error) || "", locked: Number((res && res.locked) || 0) };\n  const out = { ok: true, tabs: 0, zoom: 0, idsKept: false };\n  try {\n    const all = await chrome.storage.local.get(null);\n    const keep = {};\n    if (all && all[KEY_INGEST_SENT]) keep[KEY_INGEST_SENT] = all[KEY_INGEST_SENT];\n    if (!wipeIds && all && Array.isArray(all.a2r_login_ids)) { keep.a2r_login_ids = all.a2r_login_ids; out.idsKept = true; }\n    keep[KEY_RESET_RELOAD] = Date.now();\n    await chrome.storage.local.clear();\n    await chrome.storage.local.set(keep);\n  } catch (_) { out.ok = false; }\n  try { if (chrome.storage.session && chrome.storage.session.clear) await chrome.storage.session.clear(); } catch (_) {}\n  let portals = [];\n  try { portals = (await chrome.tabs.query({})).filter(isPortalTab); } catch (_) {}\n  for (const t of portals) {\n    try { await chrome.tabs.setZoomSettings(t.id, { mode: "automatic", scope: "per-origin" }); } catch (_) {}\n    try { await chrome.tabs.setZoom(t.id, 1); out.zoom++; } catch (_) {}\n  }\n  out.tabs = portals.length;\n  // بعد شوية عشان الرد يوصل للشريط الأول\n  setTimeout(() => {\n    try {\n      if (chrome.runtime.reload) { chrome.runtime.reload(); return; }\n    } catch (_) {}\n    for (const t of portals) { try { chrome.tabs.reload(t.id).catch(() => {}); } catch (_) {} }\n    try { chrome.storage.local.remove(KEY_RESET_RELOAD); } catch (_) {}\n  }, 700);\n  return out;\n}\n// بعد إعادة التشغيل: تابات البوابة تتحدث عشان الإضافة الجديدة تتحط فيها (مرة واحدة، خلال دقيقة من الظبط)\ntry {\n  chrome.storage.local.get({ [KEY_RESET_RELOAD]: 0 }, (r) => {\n    const t = Number((r && r[KEY_RESET_RELOAD]) || 0);\n    if (!t) return;\n    chrome.storage.local.remove(KEY_RESET_RELOAD);\n    if (Date.now() - t > 60000) return;\n    chrome.tabs.query({}).then((tabs) => {\n      for (const tab of tabs.filter(isPortalTab)) { try { chrome.tabs.reload(tab.id).catch(() => {}); } catch (_) {} }\n    }).catch(() => {});\n  });\n} catch (_) {}\nchrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {\n  if (!msg || msg.type !== "A2R_FULL_RESET" || !fromExtensionPage(sender)) return;\n  const pw = String(msg.password || "");\n  msg.password = "";\n  fullReset(pw, !!msg.wipeIds).then(sendResponse).catch(() => sendResponse({ ok: false }));\n  return true;\n});\n', 'sidepanel.html': '<!DOCTYPE html>\n<html lang="ar" dir="rtl">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n  <title>A2R SYSTEM</title>\n  <link rel="stylesheet" href="sidepanel.css">\n  <script src="theme_boot.js"></script>\n</head>\n<body>\n  <header class="topbar">\n    <div class="brand">\n      <span class="logo" title="A2R SYSTEM"><b class="lm">A</b><b class="lt">2</b><b class="lm">R</b></span>\n      <span id="connBadge" class="badge offline">● مغلق</span>\n    </div>\n    <div class="top-actions">\n      <button id="btnPinSite" class="icon-btn hidden" title="تشغيل الإضافة تلقائيًا على هذا الموقع">📍</button>\n      <button id="btnTopOpenApp" class="icon-btn" title="إظهار البرنامج">🖥️</button>\n      <button id="btnCloseSlim" class="icon-btn close-btn hidden" title="إغلاق">✕</button>\n    </div>\n  </header>\n\n  <nav class="tabs">\n    <button class="tab-btn active" data-tab="home">الرئيسية</button>\n    <button class="tab-btn" data-tab="records">عرض السجل</button>\n    <button class="tab-btn hidden" data-tab="archive">الأرشيف</button>\n  </nav>\n\n  <div id="toast" class="toast hidden"></div>\n\n  <main class="content">\n    <!-- TAB 1: HOME -->\n    <section id="tab-home" class="tab-pane active">\n      <div class="stack">\n        <div class="kpi-card green">\n          <div class="kpi-title">إجمالي السيستم</div>\n          <div id="kpiSum" class="kpi-val green-txt">0.00</div>\n        </div>\n\n        <div class="kpi-card blue">\n          <div class="kpi-title">عدد العمليات</div>\n          <div id="kpiCount" class="kpi-val">0</div>\n        </div>\n\n        <div class="kpi-mini-stack hidden" aria-hidden="true">\n          <div class="mini-line"><span>مطبوع اليوم</span><strong id="kpiPrinted">0</strong></div>\n          <div class="mini-line"><span>ملغي</span><strong id="kpiVoid">0</strong></div>\n          <div class="mini-line"><span>مكرر</span><strong id="kpiDup">0</strong></div>\n        </div>\n\n        <!-- الأزرار بالترتيب المطلوب -->\n        <button id="btnScan" class="btn primary full hidden">⚡ فحص اليوم</button>\n        <div id="scanProg" class="scan-prog hidden"><div id="scanProgFill" class="scan-prog-fill"></div><span id="scanProgPct" class="scan-prog-pct">0%</span></div>\n\n        <button id="btnSummaryPdf" class="btn neutral full">📊 ملخص الفحص</button>\n        <div id="summaryBox" class="card compact hidden">\n          <div class="row-between">\n            <span class="card-title">اختر الوحدة للملخص</span>\n            <button id="btnSumCancel" class="chip-btn">✕</button>\n          </div>\n          <select id="sumUnit" class="input full mt-4"></select>\n          <div id="sumTid" class="hint mt-4">الماكينة: —</div>\n          <button id="btnSumPrint" class="btn primary full mt-4">📄 فتح الملخص PDF</button>\n        </div>\n\n        <div class="split-row"><button id="btnQuickManual" class="btn neutral full">➕ معاملة يدوية</button><button id="btnManualMenu" class="btn neutral split-arrow" type="button" title="آخر قراءات الدفع من البوابة">▾</button></div>\n        <div id="payHint" class="pay-hint hidden">الإيصال مجاش — اعمل يدوي</div>\n        <div id="manualMenu" class="card compact hidden"></div>\n        <div id="manualBox" class="card compact hidden">\n          <div class="row-between">\n            <span class="card-title">معاملة يدوية PDF</span>\n            <button id="btnManualCancel" class="chip-btn">✕</button>\n          </div>\n          <input id="mAmount" type="number" step="0.01" placeholder="المبلغ + Enter *" class="input full mt-4">\n          <input id="mName" type="text" placeholder="اسم المؤمن له (اختياري)" class="input full mt-4">\n          <input id="mPlate" type="text" placeholder="رقم اللوحة (اختياري)" class="input full mt-4">\n          <select id="mUnit" class="input full mt-4"></select>\n          <button id="btnAddManual" class="btn primary full mt-4">توليد وطباعة (Enter)</button>\n        </div>\n\n        <button id="btnViewRecords" class="btn neutral full hidden">عرض السجل</button>\n\n        <button id="btnReprintLast" class="btn neutral full">🖨️ طباعة الأخير</button>\n\n        <div id="kpWrap" class="hidden">\n          <button id="btnKp" class="btn primary full kp-toggle" type="button">أرقام المعاملة <span id="kpArr">▾</span></button>\n          <div id="kpPad" class="kp hidden">\n            <button class="key" data-k="7">7</button><button class="key" data-k="8">8</button><button class="key" data-k="9">9</button>\n            <button class="key" data-k="4">4</button><button class="key" data-k="5">5</button><button class="key" data-k="6">6</button>\n            <button class="key" data-k="1">1</button><button class="key" data-k="2">2</button><button class="key" data-k="3">3</button>\n            <button class="key fn" data-k="back" title="امسح آخر رقم">⌫</button><button class="key" data-k="0">0</button>\n            <button class="key fn" data-k="clear" title="امسح الخانة كلها"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg></button>\n            <button class="key enter" data-k="enter" title="دخول">↵</button>\n          </div>\n        </div>\n\n\n        <button id="btnSettings" class="btn neutral full" type="button">⚙ إعدادات <span id="setArr">▾</span></button>\n        <div id="setBox" class="card compact hidden">\n          <div class="set-title">⚙ الإعدادات</div>\n        <div class="settings-row">\n          <span>الرجوع للبوابة بعد</span>\n          <select id="selIdle" class="input">\n            <option value="0">إيقاف</option>\n            <option value="5">5 ثانية</option>\n            <option value="10">10 ثانية</option>\n            <option value="15">15 ثانية</option>\n            <option value="20">20 ثانية</option>\n            <option value="25">25 ثانية</option>\n            <option value="30">30 ثانية</option>\n            <option value="35">35 ثانية</option>\n            <option value="40">40 ثانية</option>\n            <option value="45">45 ثانية</option>\n            <option value="50">50 ثانية</option>\n            <option value="55">55 ثانية</option>\n            <option value="60">60 ثانية</option>\n          </select>\n        </div>\n        <div class="settings-row">\n          <span>اقفل الإيصالات بعد</span>\n          <select id="selReceiptLimit" class="input"><option value="0">إيقاف الإغلاق</option><option value="1">1 إيصال</option><option value="2">2 إيصال</option><option value="3">3 إيصالات</option><option value="4">4 إيصالات</option><option value="5">5 إيصالات</option><option value="6">6 إيصالات</option><option value="8">8 إيصالات</option><option value="10">10 إيصالات</option></select>\n        </div>\n        <div class="settings-row">\n          <span>تنبيه اليدوي بعد</span>\n          <select id="selPayAlert" class="input">\n            <option value="10">10 ثانية</option><option value="15">15 ثانية</option><option value="20">20 ثانية</option>\n            <option value="30">30 ثانية</option><option value="45">45 ثانية</option><option value="60">60 ثانية</option>\n            <option value="90">90 ثانية</option><option value="120">2 دقيقة</option><option value="180">3 دقايق</option>\n            <option value="300">5 دقايق</option><option value="600">10 دقايق</option>\n          </select>\n        </div>\n        <div id="rowSide" class="settings-row hidden">\n          <span>مكان الإضافة</span>\n          <button id="btnSide" class="side-sw" type="button"><span id="sideTxt">يمين</span><span class="side-dot"></span></button><select id="selSide" class="input hidden"><option value="right">يمين</option><option value="left">شمال</option></select>\n        </div>\n          <button id="btnSetSave" class="btn primary full" type="button">حفظ</button>\n          <button id="btnFixExt" class="btn neutral full mt-4" type="button" title="زي ما تشيل الإضافة وتضيفها من جديد (باسورد المشرف). بيانات البرنامج مابتتمسحش">🔄 ظبط الإضافة (باسورد المشرف)</button>\n          <div id="fixBox" class="fix-box hidden">\n            <div id="fixMsg" class="hint">متأكد؟ البوابة هتعمل تحديث — خلّص المعاملة المفتوحة الأول</div>\n            <input id="fixPwd" class="input" type="password" autocomplete="off" placeholder="باسورد المشرف">\n            <label class="fix-chk"><input id="fixIds" type="checkbox"> <span id="fixIdsTxt">امسح أرقام الدخول كمان</span></label>\n            <button id="btnFixGo" class="btn neutral full" type="button">امسح وابدأ من جديد</button>\n          </div>\n        </div>\n        <div class="settings-row hidden" id="rowIngest">\n          <span>استلام إيصالات كروم</span>\n          <button id="btnIngest" class="chip-btn">متوقف</button>\n        </div>\n        <div id="ingestLast" class="hint hidden"></div>\n        <div id="payLast" class="arch-pill hidden"></div>\n        <div id="readWarn" class="arch-pill read-warn hidden" role="button" tabindex="0"></div>\n        <div id="sysWarn" class="arch-pill read-warn sys-warn hidden"></div>\n      </div>\n    </section>\n\n    <!-- TAB 2: RECORDS -->\n    <section id="tab-records" class="tab-pane">\n      <div class="card compact">\n        <input id="recSearch" type="text" placeholder="بحث اسم، لوحة، شاسيه، مبلغ..." class="input full">\n        <select id="recFilter" class="input full mt-4">\n          <option value="all">كل الحالات</option>\n          <option value="ok">سليم</option>\n          <option value="manual">يدوي</option>\n          <option value="dup">مكرر</option>\n          <option value="void">ملغي</option>\n        </select>\n        <div id="recStats" class="hint mt-4">0 سجل</div>\n      </div>\n      <div id="recList" class="list-box"></div>\n    </section>\n\n    <!-- TAB 3: ARCHIVE -->\n    <section id="tab-archive" class="tab-pane">\n      <div class="card compact">\n        <input id="archQuery" type="text" placeholder="بحث في الأرشيف..." class="input full">\n        <button id="btnArchSearch" class="btn primary full mt-4">🔎 بحث</button>\n        <div id="archAuthRow" class="mt-4">\n          <input id="archPwd" type="password" placeholder="كلمة مرور المشرف" class="input full">\n          <button id="btnArchUnlock" class="btn neutral full mt-4">دخول المشرف</button>\n        </div>\n        <div id="archRoleHint" class="hint mt-4">آخر 7 أيام (للمشرف: الكل)</div>\n      </div>\n      <div id="archResults" class="list-box"></div>\n    </section>\n  </main>\n\n  <div id="archStatus" class="arch-pill arch-bottom">—</div>   <!-- v2.9.21: الأرشفة تحت خالص -->\n  <footer class="footer">\n    <span id="footVer" class="foot-line foot-app">A2R SYSTEM</span>\n    <span class="foot-line">Ahmed Ramadan</span>\n  </footer>\n\n  <script src="config.js"></script>\n  <script src="sidepanel.js"></script>\n</body>\n</html>\n', 'sidepanel.css': '* { box-sizing: border-box; margin: 0; padding: 0; }\n:root {\n  /* الألوان الافتراضية (البرنامج القديم / لسه ماتصلش). البرنامج الجديد بيغيّرها كلها من /api/status */\n  --bg: #202124;\n  --surface: #292A2D;\n  --surface-hover: #35363A;\n  --input: #171717;\n  --border: #3C4043;\n  --text: #E8EAED;\n  --muted: #9AA0A6;\n  --accent: #8AB4F8;\n  --accent-bg: #1A73E8;\n  --accent-bg-h: #1B66C9;\n  --green: #81C995;\n  --warn: #FDD663;\n  --danger: #F28B82;\n  /* v2.9.9 */\n  --card: var(--surface);\n  --card2: var(--surface-hover);\n  --edge: var(--border);\n  --solid: #303134;\n  --hover: var(--surface-hover);\n  --fill: var(--accent-bg);\n  --fill-h: var(--accent-bg-h);\n  --on-fill: #FFFFFF;\n  --accent-soft: rgba(138, 180, 248, 0.16);\n  --acc2: #81C995;\n  --man: var(--accent);\n  --man-soft: rgba(138, 180, 248, 0.1);\n  --void: #C58AF9;\n  --void-soft: rgba(197, 138, 249, 0.12);\n  --same: #2DD4BF;\n  --same-soft: rgba(45, 212, 191, 0.12);\n  --bad-soft: rgba(242, 139, 130, 0.12);\n  --ok-soft: rgba(129, 201, 149, 0.14);\n  --warn-soft: rgba(253, 214, 99, 0.1);\n  --rail: var(--bg);\n  --scroll: #4A4D51;\n  --g0: var(--bg); --g1: var(--bg); --g2: var(--bg);\n  --b0: transparent; --b1: transparent; --b2: transparent;\n  --logo-a0: var(--text); --logo-a1: var(--text); --logo-t0: var(--text); --logo-t1: var(--text);\n  --logo-sh: transparent;\n  --portal-bg: #F9AB00; --portal-bg-h: #FBBC04; --portal-fg: #202124; --portal-ring: rgba(249,171,0,0.25);\n}\n/* v2.9.9: بعد ما الشريط ياخد ثيم البرنامج: الزرار الأساسي والبوابة بلون البرنامج */\nhtml.themed {\n  --portal-bg: var(--accent); --portal-bg-h: var(--accent-h); --portal-fg: var(--on-accent); --portal-ring: var(--accent-soft);\n  --surface: var(--card); --surface-hover: var(--hover);\n}\nbody {\n  font-family: "Segoe UI", Roboto, Tahoma, sans-serif;\n  background: transparent;\n  color: var(--text);\n  font-size: 11px;\n  display: flex;\n  flex-direction: column;\n  height: 100vh;\n  overflow: hidden;\n  -webkit-font-smoothing: antialiased;\n}\n.topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 6px 6px 5px;\n  background: var(--rail);\n  border-bottom: 1px solid var(--border);\n}\n.brand { display: flex; align-items: center; gap: 5px; }\n.logo { font-size: 12px; font-weight: 700; color: var(--text); letter-spacing: 0.4px; }\n/* v2.9.9: نفس شعار البرنامج: A و R بتدرّج من لون الثيم، و2 باللون التاني، وشَرطة بلونين تحت */\n.logo { position: relative; display: inline-flex; direction: ltr; unicode-bidi: isolate; align-items: baseline; padding: 0 0 3px; font-weight: 900; font-size: 12px;\n        letter-spacing: 0.4px; line-height: 1; filter: drop-shadow(0.6px 1px 0 var(--logo-sh)); }\n.logo b { font-weight: 900; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }\n.logo .lm { background-image: linear-gradient(180deg, var(--logo-a0), var(--logo-a1)); }\n.logo .lt { background-image: linear-gradient(180deg, var(--logo-t0), var(--logo-t1)); }\n.logo::after { content: ""; position: absolute; left: 12%; right: 12%; bottom: 0; height: 2px; border-radius: 2px;\n               background: linear-gradient(90deg, var(--accent) 62%, var(--acc2) 64%); }\nhtml:not(.themed) .logo::after { display: none; }\n.badge { font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 99px; }\n.badge.online { background: rgba(129, 201, 149, 0.14); color: var(--green); }\n.badge.offline { background: rgba(242, 139, 130, 0.14); color: var(--danger); }\n.top-actions { display: flex; gap: 3px; }\n.icon-btn {\n  background: transparent; color: var(--muted); border: 1px solid transparent;\n  border-radius: 50%; width: 22px; height: 22px; cursor: pointer; font-size: 10.5px;\n  display: flex; align-items: center; justify-content: center; transition: background 0.15s;\n}\n.icon-btn:hover { background: var(--surface-hover); color: var(--text); }\n.icon-btn.close-btn:hover { background: rgba(242, 139, 130, 0.18); color: var(--danger); }\n\n.tabs {\n  display: grid;\n  grid-template-columns: repeat(3, 1fr);\n  gap: 3px;\n  padding: 5px 5px;\n  background: var(--rail);\n  border-bottom: 1px solid var(--border);\n}\n.tab-btn {\n  background: transparent; color: var(--muted); border: 1px solid transparent;\n  border-radius: 14px; padding: 5px 2px; font-weight: 600; font-size: 10px; cursor: pointer;\n  transition: background 0.15s, color 0.15s;\n}\n.tab-btn:hover { background: var(--surface); color: var(--text); }\n.tab-btn.active {\n  background: var(--accent-soft);\n  color: var(--accent);\n  border-color: var(--accent-soft);\n}\n\n.content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 6px 5px; }\n.content::-webkit-scrollbar { width: 4px; }\n.content::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 4px; }\n.tab-pane { display: none; }\n.tab-pane.active { display: block; }\n\n.stack { display: flex; flex-direction: column; gap: 6px; }\n.hidden { display: none !important; }\n\n.card {\n  background: var(--card); border: 1px solid var(--edge);\n  border-radius: 10px; padding: 7px 6px; margin-bottom: 6px;\n}\n.card.compact { padding: 6px; }\n.card-title { font-size: 10px; font-weight: 600; color: var(--accent); }\n.hint { font-size: 9.5px; color: var(--muted); }\n.center { text-align: center; }\n\n.row-between { display: flex; align-items: center; justify-content: space-between; }\n.full { width: 100%; }\n.mt-4 { margin-top: 5px; }\n\n.input {\n  background: var(--input); color: var(--text); border: 1px solid var(--border);\n  border-radius: 6px; padding: 6px 6px; font-size: 10px; outline: none; width: 100%;\n  transition: border-color 0.15s;\n}\n.input:focus { border-color: var(--accent); }\n.input::placeholder { color: var(--muted); opacity: 0.85; }\n/* v2.9.10: قايمة الاختيارات (select) كانت بتفتح أبيض والكلام أبيض فمش باين غير المختار.\n   خلفية الخانة شفافة (زجاج) وكروم مش بيرسم قايمة شفافة → لون مصمت للقايمة نفسها. */\nselect.input option, select.input optgroup { background-color: var(--solid); color: var(--text); }\nselect.input option:disabled { color: var(--muted); }\n\n/* أزرار بنمط جوجل كروم الداكن */\n.btn {\n  border: 1px solid var(--border); border-radius: 18px; padding: 8px 6px; min-height: 34px;\n  color: var(--text); font-weight: 600; font-size: 10.5px; line-height: 1.25;\n  cursor: pointer; text-align: center; display: flex; align-items: center;\n  justify-content: center; gap: 4px; word-break: break-word;\n  transition: background 0.15s, border-color 0.15s;\n}\n.btn.primary {\n  background: var(--fill); border-color: var(--fill); color: var(--on-fill);\n}\n.btn.primary:hover { background: var(--fill-h); border-color: var(--fill-h); }\n.btn.neutral { background: var(--card); border-color: var(--edge); color: var(--text); }\n.btn.neutral:hover { background: var(--card2); border-color: var(--accent); }\n.btn:disabled { opacity: 0.5; cursor: not-allowed; }\n\n.chip-btn {\n  background: var(--surface-hover); color: var(--text); border: 1px solid var(--border);\n  border-radius: 12px; padding: 1px 6px; font-size: 10px; font-weight: 600; cursor: pointer;\n}\n.chip-btn:hover { border-color: var(--accent); color: var(--accent); }\n.chip-btn.on { background: var(--ok-soft); border-color: var(--green); color: var(--green); }\n\n.kpi-card {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 6px 7px;\n}\n.kpi-title { font-size: 10px; color: var(--muted); font-weight: 600; }\n.kpi-val { font-size: 15px; font-weight: 700; margin-top: 2px; direction: ltr; text-align: right; color: var(--text); }\n.green-txt { color: var(--green); }\n\n.kpi-mini-stack {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 5px 7px; display: flex; flex-direction: column; gap: 3px; font-size: 9.5px;\n}\n.mini-line { display: flex; justify-content: space-between; color: var(--muted); }\n.mini-line strong { color: var(--text); font-weight: 600; }\n\n.arch-pill {\n  background: transparent; border: 1px solid var(--border); border-radius: 8px;\n  padding: 5px 4px; font-size: 9.5px; font-weight: 600; text-align: center; color: var(--green);\n}\n\n.match-result { font-size: 9.5px; font-weight: 600; margin-top: 4px; min-height: 12px; }\n.match-ok { color: var(--green); }\n.match-short { color: var(--danger); }\n.match-extra { color: var(--warn); }\n\n.list-box { display: flex; flex-direction: column; gap: 5px; }\n.rec-item {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 6px 5px; border-right: 3px solid var(--green);\n}\nhtml:not(.themed) .rec-item { border-right-color: var(--accent); }\n.rec-item.kind-dup { background: var(--bad-soft); border-right-color: var(--danger); }\n.rec-item.kind-void { background: var(--void-soft); border-right-color: var(--void); }\n.rec-item.kind-manual { background: var(--man-soft); border-right-color: var(--man); }\n.rec-item.kind-samecar { background: var(--same-soft); border-right-color: var(--same); }\n.rec-item.kind-missing, .rec-item.kind-wrong { background: var(--warn-soft); border-right-color: var(--warn); }\n\n.rec-top { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 9.5px; gap: 3px; }\n.rec-amt { color: var(--green); font-size: 10px; white-space: nowrap; }\n.rec-item.kind-void .rec-amt { color: var(--void); text-decoration: line-through; }\nhtml:not(.themed) .rec-item.kind-void .rec-amt { color: #D7AEFB; }\n.rec-meta { font-size: 9.5px; color: var(--muted); margin-top: 2px; line-height: 1.3; word-break: break-word; }\n.rec-actions { display: flex; flex-direction: column; gap: 3px; margin-top: 5px; }\n.rec-actions button {\n  width: 100%; padding: 4px 4px; font-size: 9.5px; border-radius: 12px; border: 1px solid var(--edge);\n  background: var(--card2); color: var(--text); cursor: pointer; font-weight: 600;\n}\n.rec-actions button:hover { background: var(--surface-hover); border-color: var(--accent); }\n.rec-actions button.btn-v { color: var(--danger); }\n.rec-actions button.btn-r { color: var(--green); }\n\n.denom-stack { display: flex; flex-direction: column; gap: 3px; }\n.denom-item { display: flex; align-items: center; gap: 3px; font-size: 9.5px; }\n.denom-item span { width: 32px; color: var(--muted); font-weight: 600; }\n.denom-item input { flex: 1; text-align: center; padding: 3px 2px; }\n.cash-summary {\n  background: var(--input); border: 1px solid var(--border); border-radius: 6px;\n  padding: 5px; font-size: 9.5px; display: flex; flex-direction: column; gap: 2px;\n}\n\n.toast {\n  position: fixed; bottom: 24px; left: 5px; right: 5px; z-index: 99;\n  background: var(--solid); color: var(--text); border: 1px solid var(--edge);\n  box-shadow: 0 2px 8px rgba(0,0,0,0.45);\n  border-radius: 10px; padding: 6px 6px; font-size: 9.5px; font-weight: 600; text-align: center;\n}\n\n.footer {\n  padding: 4px 5px; background: var(--rail); border-top: 1px solid var(--border);\n  text-align: center; font-size: 9.5px; color: var(--muted); font-weight: 500;\n}\n/* v2.9.22: اسم البرنامج والإصدار في سطر، واسم أحمد في سطر تحته */\n.footer .foot-line { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }\n.footer .foot-app { color: var(--text); font-weight: 600; }\n/* v2.9.22: إطار بيبان مع الكيبورد بس (Tab)، مع الماوس مش بيظهر */\n.btn:focus-visible, .chip-btn:focus-visible, .tab-btn:focus-visible, .icon-btn:focus-visible,\nbutton:focus-visible, select:focus-visible, a:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }\n\n/* تكيف تلقائي عند تكبير عرض الشريط الجانبي بالسحب */\n@media (min-width: 210px) {  /* لوحة كروم الجانبية فقط (body.sp)؛ الشريط الملصوق يكبر بالـzoom */\n  body.sp { font-size: 12px; }\n  body.sp .logo { font-size: 13.5px; }\n  body.sp .badge { font-size: 10px; padding: 2px 7px; }\n  body.sp .tab-btn { font-size: 11px; padding: 6px 4px; }\n  body.sp .kpi-title { font-size: 10.5px; }\n  body.sp .kpi-val { font-size: 19px; }\n  body.sp .btn { font-size: 11.5px; min-height: 36px; padding: 9px 10px; }\n  body.sp .input { font-size: 11.5px; padding: 7px 8px; }\n  body.sp .rec-top { font-size: 11.5px; }\n  body.sp .rec-amt { font-size: 12px; }\n  body.sp .rec-meta { font-size: 10px; }\n  body.sp .rec-actions { flex-direction: row; }\n}\n\n/* v2.8: شريط تقدم الفحص + صف سبب الإلغاء + صف الإعدادات + زر تثبيت الموقع */\n.scan-prog { position: relative; background: var(--input); border: 1px solid var(--border); border-radius: 99px; height: 14px; overflow: hidden; }\n.scan-prog-fill { height: 100%; width: 0%; background: var(--fill); transition: width 0.3s ease; }\n.scan-prog-pct { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 9.5px; font-weight: 700; color: var(--text); direction: ltr; }\n.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: 10px; color: var(--muted); font-weight: 600; padding: 2px 1px; }\n.settings-row select { width: auto; padding: 3px 4px; }\n.icon-btn.pinned { color: var(--accent); border-color: var(--accent-soft); }\n.void-row { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }\n.void-row .void-btns { display: flex; gap: 3px; }\n.void-row .void-btns button { flex: 1; padding: 4px 2px; font-size: 10px; border-radius: 10px; border: 1px solid var(--edge); background: var(--card2); color: var(--text); cursor: pointer; font-weight: 600; }\n.void-row .void-btns button.btn-confirm { color: var(--danger); }\n.void-row .void-btns button:hover { background: var(--surface-hover); border-color: var(--accent); }\n\n/* v91: زر البوابة الكبير (التبويب المثبّت في كروم صغير بطبيعته، فده بديل واضح وسهل الضغط) */\n.btn.portal {\n  background: var(--portal-bg); border-color: var(--portal-bg); color: var(--portal-fg); font-weight: 800;\n  font-size: 13px; min-height: 44px; border-radius: 12px; margin: 5px 5px 0; width: calc(100% - 10px);\n  box-shadow: 0 0 0 2px var(--portal-ring);\n}\n.btn.portal:hover { background: var(--portal-bg-h); border-color: var(--portal-bg-h); }\n.btn.portal:active { transform: scale(0.98); }\n.settings-row { font-size: 10px; }\n.settings-row select { font-size: 10.5px; min-height: 26px; }\n\n/* v2.9.6: الإجمالي وعدد العمليات في نص الخانة */\n.kpi-card { text-align: center; }\n.kpi-val { text-align: center; }\n\n/* v2.9.9: «مُصمت» = من غير زجاج (كروت مصمتة) — نفس الثيم في البرنامج */\nhtml.flat { background-image: none !important; }\n/* v2.9.9: خلفية الثيم على الصفحة كلها (مش على body عشان الـ zoom) */\nhtml {\n  min-height: 100%;\n  background-color: var(--bg);\n  background-image:\n    radial-gradient(130% 55% at 85% 0%, var(--b0), transparent 70%),\n    radial-gradient(120% 50% at 10% 100%, var(--b1), transparent 70%),\n    radial-gradient(90% 40% at 0% 45%, var(--b2), transparent 70%),\n    linear-gradient(160deg, var(--g0), var(--g1) 55%, var(--g2));\n  background-attachment: fixed;\n}\n\n/* v2.9.13: لوحة أرقام المعاملة — بتكبر وتصغر مع عرض الشريط (الشريط كله بيتزوّم حسب عرضه) */\n.kp-toggle { display: flex; align-items: center; justify-content: center; gap: 6px; }\n.kp { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 6px 0 8px; direction: ltr; }\n.kp .key {\n  aspect-ratio: 1.25 / 1; min-height: 30px; border-radius: 9px;\n  border: 1px solid var(--edge); background: var(--card); color: var(--text);\n  font: 700 19px "Segoe UI", Tahoma, Arial, sans-serif;\n  display: flex; align-items: center; justify-content: center; cursor: pointer;\n  user-select: none; -webkit-user-select: none; touch-action: manipulation; padding: 0;\n  transition: background .08s, transform .08s;\n}\n.kp .key:hover { border-color: var(--accent); }\n.kp .key.fn { color: var(--danger); font-size: 16px; }\n.kp .key.enter { grid-column: 1 / -1; aspect-ratio: auto; height: 34px; background: var(--fill); border-color: var(--fill); color: var(--on-fill); }\n.kp .key.on, .kp .key:active { background: var(--accent); border-color: var(--accent); color: var(--bg); transform: scale(.93); }\n.kp .key.enter.on, .kp .key.enter:active { background: var(--fill-h); color: var(--on-fill); }\n.side-sw { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 3px 4px 3px 10px;\n  border: 1px solid var(--fill); background: var(--fill); color: var(--on-fill); font: 700 12px "Segoe UI", Tahoma, sans-serif; cursor: pointer; }\n.side-sw .side-dot { width: 16px; height: 16px; border-radius: 50%; background: var(--on-fill); }\n.side-sw.left { flex-direction: row-reverse; padding: 3px 10px 3px 4px; }\n\n/* v2.9.14: التابات شكل زراير بنفس حجم التابات القديمة */\n.tabs { grid-template-columns: repeat(2, 1fr); }\n.tab-btn { border: 1px solid var(--edge); background: var(--card); color: var(--text); white-space: nowrap; }\n.tab-btn:hover { background: var(--card2); border-color: var(--accent); }\n.tab-btn.active { background: var(--fill); border-color: var(--fill); color: var(--on-fill); }\n/* v2.9.14: نصوص الإعدادات أصغر وفي سطر واحد بس واضحة */\n.settings-row { font-size: 9.5px; color: var(--text); white-space: nowrap; gap: 4px; }\n.settings-row > span { flex: 0 0 auto; }\n.settings-row select { font-size: 9.5px; min-height: 24px; flex: 0 1 auto; min-width: 0; padding: 2px 2px; }\n#archStatus { margin-top: 6px; }\n/* v2.9.21: الأرشفة تحت في آخر الشريط فوق اسم البرنامج */\n#archStatus.arch-bottom { margin: 4px 5px; flex: 0 0 auto; }\n/* v2.9.18: سطر آخر دفعة تحت الأرشفة (للعرض بس) */\n#payLast { margin-top: 4px; cursor: default; }\n\n/* v2.9.17: زرار المعاملة اليدوية + سهم آخر قراءات الدفع */\n.split-row { display: flex; gap: 3px; }\n.split-row .btn.full { flex: 1 1 auto; width: auto; min-width: 0; }\n.split-row .split-arrow { flex: 0 0 22px; padding-left: 0; padding-right: 0; }\n.pay-hint { font-size: 10px; color: var(--accent); cursor: pointer; text-align: center; margin-top: 2px; }\n.pay-hint:hover { text-decoration: underline; }\n.pay-item { display: block; width: 100%; margin-top: 3px; text-align: start; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n\n/* v2.9.20: ⚙ إعدادات + تنبيه اليدوي */\n#btnSettings { margin-top: 2px; }\n#setBox .settings-row { padding: 3px 1px; }\n/* الشريط ضيق: العنوان فوق والاختيار تحته عشان الكلام يبان كامل */\n#setBox .settings-row { flex-direction: column; align-items: stretch; gap: 2px; white-space: normal; }\n#setBox .settings-row > span { text-align: start; }\n#setBox .settings-row select { width: 100%; max-width: none; }\n#setBox .settings-row .side-sw { align-self: stretch; }\n#setBox .set-title { font-size: 10px; font-weight: 700; color: var(--accent); text-align: center; margin-bottom: 2px; }\n#btnSetSave { margin-top: 4px; }\n#btnQuickManual.pay-alert { position: relative; background: var(--warn-soft); border: 2px solid var(--warn); color: var(--warn); }\n#btnQuickManual.pay-alert::after { content: attr(data-count); position: absolute; top: -7px; left: -5px; min-width: 16px; height: 16px;\n  padding: 0 3px; border-radius: 8px; background: #F59E0B; color: #fff; font-size: 10px; font-weight: 800; line-height: 16px; text-align: center; box-sizing: border-box; }\n\n/* v2.9.23: تنبيه القراية + زرار ظبط الإضافة */\n.read-warn { color: var(--warn); border: 1px solid var(--warn); background: var(--warn-soft); cursor: pointer; white-space: normal; line-height: 1.35; }\n#btnFixExt.confirm { border: 1px solid var(--warn); color: var(--warn); }\n/* v2.9.24: ظبط الإضافة بباسورد المشرف + تنبيه الساعة/النسخة */\n.fix-box { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding: 5px; border: 1px solid var(--warn); border-radius: 8px; }\n.fix-box #fixMsg { color: var(--warn); white-space: normal; line-height: 1.35; }\n.fix-box .input { width: 100%; box-sizing: border-box; }\n.fix-chk { display: flex; align-items: center; gap: 4px; font-size: 9.5px; color: var(--text); cursor: pointer; }\n.sys-warn { cursor: default; }\n', 'sidepanel.js': 'const API = "http://127.0.0.1:47221";\n// v2.9.5: كود سري بين الإضافة والبرنامج (البرنامج بيكتبه في config.js لما يفك الإضافة). من غيره البرنامج بيرفض أي طلب.\nconst BRIDGE_TOKEN = (typeof A2R_BRIDGE_TOKEN === "string") ? A2R_BRIDGE_TOKEN : "";\nlet SUP_KEY = "";   // مفتاح المشرف للشريط ده بس (بيخلص لوحده بعد شوية)\nvar EXT_VER = (() => { try { return String(chrome.runtime.getManifest().version || ""); } catch (_) { return ""; } })();   // v2.9.24\nfunction verLess(a, b) {\n  const x = String(a || "").split(".").map(Number), y = String(b || "").split(".").map(Number);\n  for (let i = 0; i < Math.max(x.length, y.length); i++) {\n    const p = x[i] || 0, q = y[i] || 0;\n    if (isNaN(p) || isNaN(q)) return false;\n    if (p !== q) return p < q;\n  }\n  return false;\n}\nfunction bridgeHeaders(extra = {}) {\n  const h = Object.assign({ "X-A2R-Token": BRIDGE_TOKEN, "X-A2R-Ext": EXT_VER }, extra);\n  if (SUP_KEY) h["X-A2R-Sup"] = SUP_KEY;\n  return h;\n}\nconst IS_SLIM = new URLSearchParams(location.search).get("mode") === "slim";\n\nlet state = {\n  connected: false,\n  systemSum: 0,\n  records: [],\n  units: [],\n  terminals: {},\n  isSupervisor: false,\n  metaLoaded: false,\n  initialSynced: false,\n  isProcessing: false,\n};\n\nconst $ = (id) => document.getElementById(id);\n\n// v2.9.6: لغة الشريط بتتبع لغة البرنامج (عربي / English) — البرنامج بيبعتها في /api/status\nconst EN = {\n  "● متصل": "● Connected", "● مغلق": "● Closed",\n  "تشغيل الإضافة تلقائيًا على هذا الموقع": "Auto-run the extension on this site",\n  "الإضافة تعمل دائمًا على بوابة المرور": "The extension always runs on the traffic portal",\n  "الإضافة مثبتة على هذا الموقع — اضغط للإيقاف": "Extension pinned on this site — click to stop",\n  "إظهار البرنامج": "Show program", "مكان الشريط": "Sidebar side", "يمين": "Right", "شمال": "Left", "إغلاق": "Close",\n  "الرئيسية": "Home", "السجلات": "Records", "الأرشيف": "Archive",\n  "إجمالي السيستم": "Total Sum", "عدد العمليات": "Operations",\n  "مطبوع اليوم": "Printed today", "ملغي": "Voided", "مكرر": "Duplicate",\n  "⚡ فحص اليوم": "⚡ Scan Today", "⏳ جاري الفحص...": "⏳ Scanning...",\n  "📄 ملخص الفحص PDF": "📄 PDF Summary", "اختر الوحدة للملخص": "Choose unit for summary",\n  "الماكينة: —": "Terminal: —", "📄 فتح الملخص PDF": "📄 Open Summary PDF",\n  "⏳ جاري الفتح...": "⏳ Opening...",\n  "➕ معاملة يدوية": "➕ Manual", "معاملة يدوية PDF": "Manual Receipt PDF",\n  "المبلغ + Enter *": "Amount + Enter *", "اسم المؤمن له (اختياري)": "Insured Name (Optional)",\n  "رقم اللوحة (اختياري)": "Plate No (Optional)", "وحدة المرور (اختياري)": "Traffic Unit (Optional)",\n  "اختر الوحدة (إجباري)": "Choose unit (required)",\n  "توليد وطباعة (Enter)": "Generate & Print (Enter)", "⏳ جاري التنفيذ...": "⏳ Working...",\n  "🔍 عرض السجل": "🔍 Records Viewer", "عرض السجل": "Records", "🖨️ طباعة الأخير": "🖨️ Reprint Last", "📊 ملخص الفحص": "📊 Inspection summary", "أرقام المعاملة": "Transaction no.", "يمين": "Right", "شمال": "Left", "امسح آخر رقم": "Delete last digit", "امسح الخانة كلها": "Clear the field", "دخول": "Enter", "خانة «رقم المعاملة» مش ظاهرة في الصفحة": "Transaction number field is not on this page",\n  "الرجوع التلقائي": "Auto return", "إيقاف": "Off",\n  "الإيصالات المفتوحة": "Open receipts", "إيقاف الإغلاق": "Don\'t close",\n  // v2.9.20: ⚙ إعدادات\n  "⚙ إعدادات": "⚙ Settings", "⚙ الإعدادات": "⚙ Settings", "الرجوع للبوابة بعد": "Back to portal after",\n  "اقفل الإيصالات بعد": "Close receipts after", "تنبيه اليدوي بعد": "Manual alert after",\n  "مكان الإضافة": "Sidebar side", "حفظ": "Save", "✓ اتحفظت الإعدادات": "✓ Settings saved",\n  // v2.9.23\n  "🔄 ظبط الإضافة (رجّعها زي الأول)": "🔄 Reset extension (back to normal)",\n  "البوابة ترجع 100% والشريط يمين بعرضه التلقائي، وتاب البوابة يتعمل له تحديث. أرقام الدخول واللغة والألوان وبيانات البرنامج مابتتمسحش":\n    "Portal zoom back to 100%, sidebar right with automatic width, and the portal tab reloads. Login numbers, language, colours and program data are kept",\n  "✓ اتحفظت — وقت تنبيه اليدوي محتاج البرنامج يكون شغال": "✓ Saved — the manual alert time needs the program running",\n  "الإيصال مجاش — اعمل يدوي": "No receipt yet — make it manual",\n  "بحث اسم، لوحة، شاسيه، مبلغ...": "Search name, plate, chassis, amount...",\n  "كل الحالات": "All statuses", "سليم": "Valid", "يدوي": "Manual",\n  "بحث في الأرشيف...": "Search archive...", "🔎 بحث": "🔎 Search",\n  "كلمة مرور المشرف": "Supervisor password", "دخول المشرف": "Supervisor login",\n  "آخر 7 أيام (للمشرف: الكل)": "Last 7 days (supervisor: all)",\n  "وضع المشرف — كل الأيام متاحة": "Supervisor mode — all days available",\n  "● الأرشفة جاهزة": "● Archive ready",\n  "استلام إيصالات كروم": "Receive Chrome receipts", "تشغيل": "On", "متوقف": "Off",\n  "📄 فتح": "📄 Open", "🖨️ طباعة": "🖨️ Print", "↩️ استرجاع": "↩️ Restore", "❌ إلغاء": "❌ Void",\n  "تأكيد الإلغاء": "Confirm void", "تراجع": "Cancel", "📄 فتح الإيصال": "📄 Open Receipt",\n  "لا توجد نتائج": "No results", "اضغط (⚡ فحص اليوم)": "Press (⚡ Scan Today)",\n  "لا توجد أيام مؤرشفة": "No archived days",\n  "تعذر الفتح": "Could not open", "✓ أُرسل للطابعة": "✓ Sent to printer", "تعذرت الطباعة": "Could not print",\n  "البرنامج مغلق": "Program is closed", "البرنامج مغلق — شغّل A2R SYSTEM": "Program is closed — start A2R SYSTEM",\n  "✓ تم الاسترجاع": "✓ Restored", "تعذر الاسترجاع": "Could not restore",\n  "✓ تم الإلغاء": "✓ Voided", "تعذر الإلغاء": "Could not void", "تعذر البحث": "Search failed",\n  "✓ تم حفظ إعداد الرجوع التلقائي": "✓ Auto return setting saved",\n  "✓ تم حفظ عدد الإيصالات المفتوحة": "✓ Open receipts limit saved",\n  "لا توجد إيصالات اليوم": "No receipts today", "اختر الوحدة أولاً": "Choose the unit first",\n  "✓ تم فتح ملخص الفحص PDF": "✓ PDF summary opened", "تعذر إنشاء الملخص": "Could not create summary",\n  "أدخل المبلغ أولاً": "Enter the amount first", "مبلغ غير صالح": "Invalid amount",\n  "✓ تمت إعادة طباعة الأخير": "✓ Last receipt reprinted", "لا يوجد إيصال اليوم": "No receipt today",\n  "✓ تم تفعيل المشرف": "✓ Supervisor enabled", "كلمة المرور غير صحيحة": "Incorrect password",\n  // رسايل البرنامج نفسه (بتيجي بالعربي من السيرفر)\n  "مجلد الإيصالات غير موجود": "Receipts directory not found!", "pdftotext.exe غير موجود": "pdftotext.exe not found",\n  "جاري الفحص بالفعل...": "Scan already running...", "لا يوجد إيصال مطبوع اليوم": "No receipt printed today",\n  "الملف غير موجود": "File not found", "المعاملة غير موجودة": "Transaction not found",\n  "ReportLab غير مثبت": "ReportLab is not installed", "الأرشفة تعمل بالفعل": "Archiving already running",\n  "يرجى اختيار الوحدة أولاً": "Please choose the unit first",\n  "لا توجد إيصالات اليوم لعمل الملخص": "No receipts today to build the summary",\n};\nconst EN_RX = [\n  [/^(\\d+) ثانية$/, (m) => `${m[1]} sec`],\n  [/^(\\d+) إيصال(?:ات)?$/, (m) => `${m[1]} receipt${m[1] === "1" ? "" : "s"}`],\n  [/^(\\d+) (?:دقيقة|دقايق)$/, (m) => `${m[1]} min`],\n  [/^لا توجد إيصالات بتاريخ (.+)$/, (m) => `No receipts dated ${m[1]}`],\n  [/^مقفول مؤقتًا \\((\\d+)ث\\)$/, (m) => `Locked for now (${m[1]}s)`],\n];\nlet LANG = "ar";\ntry { if (localStorage.getItem("a2r_lang") === "en") LANG = "en"; } catch (_) {}\nfunction T(ar) {\n  if (LANG !== "en" || ar == null) return ar;\n  const k = String(ar);\n  if (Object.prototype.hasOwnProperty.call(EN, k)) return EN[k];\n  for (const [rx, f] of EN_RX) { const m = k.match(rx); if (m) return f(m); }\n  return k;\n}\nconst L = (ar, en) => (LANG === "en" ? en : ar);\nconst _orig = new WeakMap();\nfunction translateStatic() {\n  const html = document.documentElement;\n  html.lang = LANG;\n  html.dir = LANG === "en" ? "ltr" : "rtl";\n  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);\n  const nodes = [];\n  while (walker.nextNode()) nodes.push(walker.currentNode);\n  for (const n of nodes) {\n    const p = n.parentElement;\n    if (!p || p.closest("[data-dyn]") || p.tagName === "SCRIPT" || p.tagName === "STYLE") continue;\n    if (!_orig.has(n)) {\n      const t = n.nodeValue.trim();\n      if (!t || !/[\\u0600-\\u06FF]/.test(t)) continue;\n      _orig.set(n, n.nodeValue);\n    }\n    const o = _orig.get(n);\n    const t = o.trim();\n    n.nodeValue = o.replace(t, T(t));\n  }\n  document.querySelectorAll("[placeholder],[title]").forEach((el) => {\n    for (const a of ["placeholder", "title"]) {\n      if (!el.hasAttribute(a)) continue;\n      const key = "a2rOrig_" + a;\n      if (el.dataset[key] === undefined) {\n        const v = el.getAttribute(a);\n        if (!/[\\u0600-\\u06FF]/.test(v)) continue;\n        el.dataset[key] = v;\n      }\n      el.setAttribute(a, T(el.dataset[key]));\n    }\n  });\n}\nfunction setLang(lang, force = false) {\n  const l = lang === "en" ? "en" : "ar";\n  if (l === LANG && !force) return;\n  LANG = l;\n  try { localStorage.setItem("a2r_lang", l); } catch (_) {}\n  try { chrome.storage.local.set({ a2r_lang: l }); } catch (_) {}\n  translateStatic();\n  // النصوص اللي بتتكتب بالكود بتتحدّث مع أول تحديث بعد كده\n  state.metaLoaded = false;\n  populateSelects();\n  if (typeof renderRecords === "function") { try { renderRecords(); } catch (_) {} }\n}\n\n// v91: تكبير كل المحتوى (الخطوط والأزرار وخانة الإجمالي) مع عرض الشريط\nconst BASE_W = 132;\nfunction fitScale() {\n  const b = document.body;\n  if (!b) return;\n  if (!IS_SLIM) { b.classList.add("sp"); return; }\n  const z = Math.max(1, Math.min(3.6, window.innerWidth / BASE_W));\n  b.style.zoom = String(z);\n  b.style.height = (window.innerHeight / z) + "px";\n}\nwindow.addEventListener("resize", fitScale);\n\n\nfunction showToast(msg, ms = 2400) {\n  const el = $("toast");\n  el.textContent = T(msg);\n  el.classList.remove("hidden");\n  clearTimeout(el._t);\n  el._t = setTimeout(() => el.classList.add("hidden"), ms);\n}\n\nfunction fmtMoney(n) {\n  return Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });\n}\n\nfunction todayISO() {\n  const d = new Date();\n  const y = d.getFullYear();\n  const m = String(d.getMonth() + 1).padStart(2, "0");\n  const day = String(d.getDate()).padStart(2, "0");\n  return `${y}-${m}-${day}`;\n}\n\nfunction tokenProblem(r) {\n  if (r.status === 401 || r.status === 403) {\n    const extPage = /\\bEdg\\//.test(navigator.userAgent || "") ? "edge://extensions" : "chrome://extensions";\n    showToast(L(`الإضافة محتاجة تتحدّث: افتح البرنامج مرة وبعدين Reload للإضافة من ${extPage}`,\n      `The extension needs updating: open the program once, then Reload the extension in ${extPage}`), 6000);\n    return true;\n  }\n  return false;\n}\n\nasync function apiGet(path) {\n  const r = await fetch(API + path, { cache: "no-store", headers: bridgeHeaders() });\n  if (!r.ok) { tokenProblem(r); throw new Error("HTTP " + r.status); }\n  return await r.json();\n}\n\nasync function apiPost(path, body = {}) {\n  const r = await fetch(API + path, {\n    method: "POST",\n    headers: bridgeHeaders({ "Content-Type": "application/json" }),\n    body: JSON.stringify(body),\n  });\n  if (!r.ok) { tokenProblem(r); throw new Error("HTTP " + r.status); }\n  return await r.json();\n}\n\nfunction setConnected(ok, version = "") {\n  state.connected = ok;\n  const b = $("connBadge");\n  if (ok) {\n    b.textContent = T("● متصل");\n    b.className = "badge online";\n    if (version) $("footVer").textContent = `${APP_LABEL} ${version}`;   // v2.9.22: اسم أحمد في سطر لوحده تحته\n  } else {\n    b.textContent = T("● مغلق");\n    b.className = "badge offline";\n  }\n}\n\nfunction populateSelects() {\n  if (state.metaLoaded) return;\n  const keepM = $("mUnit") ? $("mUnit").value : "", keepS = $("sumUnit") ? $("sumUnit").value : "";\n  const fill = (sel, items, placeholder) => {\n    if (!sel) return;\n    sel.innerHTML = "";\n    const opt0 = document.createElement("option");\n    opt0.value = "";\n    opt0.textContent = placeholder;\n    sel.appendChild(opt0);\n    items.forEach((v) => {\n      const o = document.createElement("option");\n      o.value = v;\n      o.textContent = v;\n      sel.appendChild(o);\n    });\n  };\n  fill($("mUnit"), state.units, T("وحدة المرور (اختياري)"));\n  fill($("sumUnit"), state.units, T("اختر الوحدة (إجباري)"));\n  if (keepM && $("mUnit")) $("mUnit").value = keepM;\n  if (keepS && $("sumUnit")) $("sumUnit").value = keepS;\n  state.metaLoaded = true;\n}\n\n// v2.9.9: الشريط بياخد ألوان البرنامج (البرنامج بيبعت الثيم الحالي في /api/status). البرنامج القديم مش بيبعته\n// → الشريط بيفضل بألوانه القديمة (الافتراضي في sidepanel.css). لو البرنامج اتقفل بيفضل على آخر ألوان وصلت.\nlet APP_LABEL = "A2R SYSTEM";\nlet _themeSig = "";\nconst _THEME_VARS = {\n  "--bg": "bg", "--solid": "solid", "--sub": "sub", "--card": "card", "--card2": "glass2", "--edge": "edge",\n  "--border": "border", "--line": "line", "--text": "text", "--muted": "muted", "--accent": "acc",\n  "--accent-h": "acc_hover", "--on-accent": "on_acc", "--acc2": "acc2", "--accent-soft": "acc_soft",\n  "--acc2-soft": "acc2_soft", "--green": "ok", "--ok-soft": "ok_soft", "--danger": "bad", "--bad-soft": "bad_soft",\n  "--warn": "warn", "--warn-soft": "warn_soft", "--man": "man", "--man-soft": "man_soft", "--void": "void",\n  "--void-soft": "void_soft", "--same": "same", "--same-soft": "same_soft", "--wrong": "wrong", "--input": "input",\n  "--hover": "hover", "--track": "track", "--rail": "rail", "--g0": "g0", "--g1": "g1", "--g2": "g2",\n  "--b0": "b0", "--b1": "b1", "--b2": "b2", "--logo-a0": "logo_a0", "--logo-a1": "logo_a1",\n  "--logo-t0": "logo_t0", "--logo-t1": "logo_t1", "--logo-sh": "logo_sh", "--fill": "acc", "--fill-h": "acc_hover",\n  "--on-fill": "on_acc", "--scroll": "scroll",\n};\nfunction applyTheme(t) {\n  if (!t || typeof t !== "object") return;\n  const sig = JSON.stringify(t);\n  if (sig === _themeSig) return;\n  _themeSig = sig;\n  const vars = {};\n  for (const k in _THEME_VARS) {\n    const v = t[_THEME_VARS[k]];\n    if (typeof v === "string" && v && v.length < 64 && /^[#a-zA-Z0-9(),.\\s%-]+$/.test(v)) vars[k] = v;\n  }\n  vars["--scheme"] = t.mode === "light" ? "light" : "dark";\n  const st = document.documentElement.style;\n  for (const k in vars) if (k !== "--scheme") st.setProperty(k, vars[k]);\n  st.colorScheme = vars["--scheme"];\n  const root = document.documentElement;\n  root.classList.add("themed");\n  root.classList.toggle("light", t.mode === "light");\n  root.classList.toggle("flat", !!t.flat);\n  try { localStorage.setItem("a2r_theme_vars", JSON.stringify(vars)); } catch (_) {}\n  // الإطار اللي حوالين الشريط في الصفحة (content_sidebar.js) بياخد نفس الألوان\n  try {\n    chrome.storage.local.set({ a2r_ui_colors: { bg: vars["--bg"] || "", border: vars["--border"] || "",\n      accent: vars["--accent"] || "", soft: vars["--accent-soft"] || "", grip: vars["--muted"] || "" } });\n  } catch (_) {}\n}\n\nfunction applyStatus(d) {\n  if (d && (d.lang === "en" || d.lang === "ar")) setLang(d.lang);\n  if (d && typeof d.app_name === "string" && d.app_name) APP_LABEL = d.app_name;\n  try { if (d && d.theme) applyTheme(d.theme); } catch (_) {}\n  setConnected(true, d.version || "");\n  if (d.units && d.units.length) {\n    state.units = d.units;\n    state.terminals = d.terminals || {};\n    populateSelects();\n  }\n  try { applyIngestStatus(d); } catch (_) {}\n  const wasSup = state.isSupervisor;\n  state.isSupervisor = !!d.is_supervisor;\n  if (wasSup && !state.isSupervisor) {\n    // v2.9.5: صلاحية المشرف خلصت (بتقفل لوحدها بعد مدة) — نرجّع خانة الباسورد\n    SUP_KEY = "";\n    $("archAuthRow").style.display = "";\n    $("archRoleHint").textContent = T("آخر 7 أيام (للمشرف: الكل)");\n  }\n  $("kpiPrinted").textContent = String(d.printed_today || 0);\n  try {\n    // v2.9.17: دفع من البوابة عدّى عليه دقيقة من غير إيصال\n    const pp = d.pay_pending || {};\n    // v2.9.20: العدد = القراءات اللي عدّى عليها وقت التنبيه (بيتحدد من ⚙) — البرنامج القديم مابيبعتش overdue\n    const od = pp.overdue !== undefined ? Number(pp.overdue || 0) : ((Number(pp.count || 0) > 0 && pp.show === true) ? 1 : 0);\n    $("payHint").classList.toggle("hidden", !(od > 0));\n    const qm = $("btnQuickManual");\n    qm.classList.toggle("pay-alert", od > 0);\n    if (od > 0) qm.dataset.count = String(od); else delete qm.dataset.count;\n    if (d.pay_alert_sec !== undefined) {\n      state.payAlertSec = Number(d.pay_alert_sec) || 60;\n      const sp = $("selPayAlert");\n      if (sp && $("setBox").classList.contains("hidden")) setPayAlertSel(state.payAlertSec);\n    }\n  } catch (_) {}\n\n  const s = d.summary || {};\n  state.systemSum = Number(s.total_sum || 0);\n  $("kpiCount").textContent = String(s.total_count || 0);\n  $("kpiSum").textContent = fmtMoney(state.systemSum);\n  $("kpiVoid").textContent = String(s.void_count || 0);\n  $("kpiDup").textContent = String(s.duplicates || 0);\n\n  const archEl = $("archStatus");\n  if (d.archive_done_today) {\n    archEl.textContent = L("✓ الأرشفة مكتملة", "✓ Archive done") + (d.archive_time ? " (" + d.archive_time + ")" : "");\n    archEl.style.color = "var(--green)";\n  } else {\n    archEl.textContent = T("● الأرشفة جاهزة");\n    archEl.style.color = "var(--muted)";\n  }\n\n  try {\n    // v2.9.18: آخر دفعة من البوابة النهارده — للعرض بس (مابيتداسش عليه ومابيغيّرش أي حاجة)\n    const pl = d.pay_last || null;\n    const plEl = $("payLast");\n    if (plEl) {\n      if (!pl || !pl.time) {\n        plEl.classList.add("hidden");\n      } else {\n        const amt = Number(pl.amount || 0).toFixed(2);\n        const head = L("آخر دفعة ", "Last payment ") + pl.time + "  " + amt;   // v2.9.21: من غير شُرط ومن غير كلام الحالة — العلامة واللون بس\n        let txt, col, tip;\n        if (pl.dup) { txt = "⚠️ " + head; tip = L("مكرر (يدوي + PDF)", "duplicate (manual + PDF)"); col = "var(--danger)"; }\n        else if (pl.state === "pdf") { txt = "✓ " + head; tip = L("الإيصال وصل", "receipt arrived"); col = "var(--green)"; }\n        else if (pl.state === "manual") { txt = "✓ " + head; tip = L("اتعمل يدوي", "done as manual"); col = "var(--text)"; }\n        else { txt = "⏳ " + head; tip = L("مستني الإيصال", "waiting for receipt"); col = "var(--warn)"; }\n        plEl.title = tip;\n        plEl.textContent = txt;\n        plEl.style.color = col;\n        plEl.classList.remove("hidden");\n      }\n    }\n  } catch (_) {}\n\n  try {\n    // v2.9.24: تنبيه عرض بس — ساعة الجهاز عن البوابة / الإضافة أقدم من نسخة البرنامج\n    const msgs = [];\n    if (d.clock_skew && d.clock_skew.text) msgs.push(String(d.clock_skew.text));\n    if (d.ext_expected && EXT_VER && verLess(EXT_VER, d.ext_expected)) {\n      msgs.push(L(`⚠️ الإضافة قديمة (${EXT_VER}) — المفروض ${d.ext_expected}. اعمل ↻ من chrome://extensions أو شيلها وضيفها من فولدر البرنامج`,\n                  `⚠️ Extension is old (${EXT_VER}) — should be ${d.ext_expected}. Press ↻ in chrome://extensions or remove it and load it from the program folder`));\n    }\n    const sw = $("sysWarn");\n    if (sw) {\n      if (msgs.length) { sw.textContent = msgs.join(" • "); sw.classList.remove("hidden"); }\n      else sw.classList.add("hidden");\n    }\n  } catch (_) {}\n\n  if (state.isSupervisor) {\n    $("archAuthRow").style.display = "none";\n    $("archRoleHint").textContent = T("وضع المشرف — كل الأيام متاحة");\n  }\n\n  // شريط تقدم الفحص (v2.8)\n  state.isProcessing = !!d.is_processing;\n  const progEl = $("scanProg");\n  if (progEl) {\n    if (state.isProcessing) {\n      const pct = Math.max(0, Math.min(100, Math.round(Number(d.progress || 0) * 100)));\n      progEl.classList.remove("hidden");\n      $("scanProgFill").style.width = pct + "%";\n      $("scanProgPct").textContent = pct + "%";\n    } else {\n      progEl.classList.add("hidden");\n    }\n  }\n}\n\n// ---------- v2.9.20: ⚙ إعدادات (الرجوع للبوابة + قفل الإيصالات + تنبيه اليدوي + مكان الإضافة) ----------\nconst PAY_ALERT_OPTS = [10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600];\nfunction setPayAlertSel(sec) {\n  const sp = $("selPayAlert");\n  if (!sp) return;\n  const v = Math.max(10, Math.min(600, Math.round(Number(sec) || 60)));\n  if (!PAY_ALERT_OPTS.includes(v) && !sp.querySelector(`option[value="${v}"]`)) {\n    const o = document.createElement("option");\n    o.value = String(v); o.textContent = T(v + " ثانية");\n    sp.appendChild(o);\n  }\n  sp.value = String(v);\n}\nfunction loadSettingsBox() {\n  try {\n    chrome.storage.local.get({ a2r_idle_sec: 30, a2r_receipt_limit: 4, a2r_sidebar_side: "right" }, (res) => {\n      if (chrome.runtime.lastError) return;\n      const v = Number(res.a2r_idle_sec);\n      let vv = isNaN(v) ? 30 : v;\n      if (vv > 60) vv = 60;\n      if (vv > 0 && vv < 5) vv = 5;\n      vv = vv > 0 ? Math.round(vv / 5) * 5 : 0;\n      $("selIdle").value = String(vv);\n      const n = Number(res.a2r_receipt_limit);\n      $("selReceiptLimit").value = String(Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : 4);\n      const ss = $("selSide");\n      if (ss) ss.value = res.a2r_sidebar_side === "left" ? "left" : "right";\n    });\n  } catch (_) {}\n  setPayAlertSel(state.payAlertSec || 60);\n}\nfunction setupSettingsBox() {\n  const btn = $("btnSettings"), box = $("setBox");\n  if (!btn || !box) return;\n  const arr = $("setArr");\n  btn.addEventListener("click", () => {\n    const open = box.classList.contains("hidden");\n    if (open) loadSettingsBox();\n    box.classList.toggle("hidden", !open);\n    if (arr) arr.textContent = open ? "▴" : "▾";\n  });\n  $("btnSetSave").addEventListener("click", async () => {\n    const upd = {\n      a2r_idle_sec: Number($("selIdle").value),\n      a2r_receipt_limit: Number($("selReceiptLimit").value),\n    };\n    if (IS_SLIM && $("selSide")) upd.a2r_sidebar_side = $("selSide").value === "left" ? "left" : "right";\n    try { chrome.storage.local.set(upd); } catch (_) {}\n    let progOk = true;\n    try {\n      const sec = Number($("selPayAlert").value) || 60;\n      const r = await apiPost("/api/pay_alert", { sec });\n      if (r && r.ok && r.sec) state.payAlertSec = Number(r.sec);\n      else progOk = false;\n    } catch (_) { progOk = false; }\n    box.classList.add("hidden");\n    if (arr) arr.textContent = "▾";\n    showToast(progOk ? "✓ اتحفظت الإعدادات" : "✓ اتحفظت — وقت تنبيه اليدوي محتاج البرنامج يكون شغال");\n    try { refreshStatus(); } catch (_) {}\n  });\n}\n\nasync function refreshStatus() {\n  try {\n    const d = await apiGet("/api/status");\n    applyStatus(d);\n    if (!state.initialSynced) {\n      state.initialSynced = true;\n      const cnt = Number((d.summary || {}).total_count || 0);\n      if (cnt === 0 && !d.is_processing) {\n        apiPost("/api/scan", { date: todayISO() })\n          .then(async (res) => {\n            if (res && res.ok) {\n              const d2 = await apiGet("/api/status");\n              applyStatus(d2);\n              await refreshRecords();\n            }\n          })\n          .catch(() => {});\n      }\n    }\n    return true;\n  } catch (_) {\n    setConnected(false);\n    return false;\n  }\n}\n\nasync function refreshRecords() {\n  try {\n    const d = await apiGet("/api/records");\n    state.records = d.records || [];\n    renderRecords();\n  } catch (_) {}\n}\n\nfunction renderRecords() {\n  const q = ($("recSearch").value || "").trim().toLowerCase();\n  const filt = $("recFilter").value;\n  const list = $("recList");\n  list.innerHTML = "";\n\n  let shown = 0;\n  let shownSum = 0;\n  state.records.forEach((r) => {\n    if (filt !== "all" && r.kind !== filt) return;\n    if (q) {\n      const hay = `${r.unit} ${r.plate} ${r.insured} ${r.amount} ${r.chassis} ${r.motor} ${r.file} ${r.status_text}`.toLowerCase();\n      if (!hay.includes(q)) return;\n    }\n    shown++;\n    if (!r.is_void) shownSum += Number(r.amount || 0);\n\n    const card = document.createElement("div");\n    card.className = `rec-item kind-${r.kind || "ok"}` + (r.same_car && !["dup", "void", "missing", "wrong"].includes(r.kind) ? " kind-samecar" : "");\n\n    const top = document.createElement("div");\n    top.className = "rec-top";\n    const title = document.createElement("span");\n    title.textContent = `#${r.idx} ${r.plate !== "-" ? r.plate : r.insured}`;\n    const amt = document.createElement("span");\n    amt.className = "rec-amt";\n    amt.textContent = fmtMoney(r.amount);\n    top.append(title, amt);\n\n    const meta = document.createElement("div");\n    meta.className = "rec-meta";\n    meta.textContent = `${r.insured} | ${r.time} · ${r.status_text}`;\n\n    const acts = document.createElement("div");\n    acts.className = "rec-actions";\n\n    const bOpen = document.createElement("button");\n    bOpen.textContent = T("📄 فتح");\n    bOpen.addEventListener("click", () => apiPost("/api/open_file", { file: r.file }).catch(() => showToast("تعذر الفتح")));\n\n    const bPrint = document.createElement("button");\n    bPrint.textContent = T("🖨️ طباعة");\n    bPrint.addEventListener("click", async () => {\n      try {\n        const res = await apiPost("/api/reprint", { file: r.file });\n        showToast(res.ok ? "✓ أُرسل للطابعة" : "تعذرت الطباعة");\n      } catch (_) { showToast("البرنامج مغلق"); }\n    });\n\n    const bVoid = document.createElement("button");\n    if (r.is_void) {\n      bVoid.className = "btn-r";\n      bVoid.textContent = T("↩️ استرجاع");\n      bVoid.addEventListener("click", async () => {\n        try {\n          await apiPost("/api/unvoid", { file: r.file });\n          showToast("✓ تم الاسترجاع");\n          await refreshStatus();\n          await refreshRecords();\n        } catch (_) { showToast("تعذر الاسترجاع"); }\n      });\n    } else {\n      bVoid.className = "btn-v";\n      bVoid.textContent = T("❌ إلغاء");\n      bVoid.addEventListener("click", () => {\n        const old = card.querySelector(".void-row");\n        if (old) { old.remove(); return; }\n        const row = document.createElement("div");\n        row.className = "void-row";\n        const inp = document.createElement("input");\n        inp.className = "input";\n        inp.placeholder = L(`سبب إلغاء #${r.idx} (${fmtMoney(r.amount)} ج.م)`, `Void reason #${r.idx} (${fmtMoney(r.amount)} EGP)`);\n        const btns = document.createElement("div");\n        btns.className = "void-btns";\n        const bOk = document.createElement("button");\n        bOk.className = "btn-confirm";\n        bOk.textContent = T("تأكيد الإلغاء");\n        const bNo = document.createElement("button");\n        bNo.textContent = T("تراجع");\n        bNo.addEventListener("click", () => row.remove());\n        bOk.addEventListener("click", async () => {\n          bOk.disabled = true;\n          try {\n            await apiPost("/api/void", { file: r.file, reason: inp.value.trim() });\n            showToast("✓ تم الإلغاء");\n            await refreshStatus();\n            await refreshRecords();\n          } catch (_) {\n            showToast("تعذر الإلغاء");\n            bOk.disabled = false;\n          }\n        });\n        btns.append(bOk, bNo);\n        row.append(inp, btns);\n        card.appendChild(row);\n        inp.focus();\n      });\n    }\n\n    acts.append(bOpen, bPrint, bVoid);\n    card.append(top, meta, acts);\n    list.appendChild(card);\n  });\n\n  $("recStats").textContent = L(`${shown} سجل | ${fmtMoney(shownSum)} ج.م`, `${shown} records | ${fmtMoney(shownSum)} EGP`);\n  if (!shown) {\n    const empty = document.createElement("div");\n    empty.className = "hint center mt-4";\n    empty.textContent = T(state.records.length ? "لا توجد نتائج" : "اضغط (⚡ فحص اليوم)");\n    list.appendChild(empty);\n  }\n}\n\nasync function loadArchiveDays() {\n  try {\n    const d = await apiGet("/api/archive/days");\n    const box = $("archResults");\n    box.innerHTML = "";\n    (d.days || []).forEach((item) => {\n      const card = document.createElement("div");\n      card.className = "rec-item" + (item.dup ? " kind-dup" : item.missing ? " kind-missing" : "");\n      const top = document.createElement("div");\n      top.className = "rec-top";\n      top.innerHTML = `<span>📅 ${item.day}</span><span class="rec-amt">${fmtMoney(item.total)}</span>`;\n      const meta = document.createElement("div");\n      meta.className = "rec-meta";\n      meta.textContent = L(`العدد: ${item.ops} | ملغي: ${item.void} | يدوي: ${item.manual}`, `Ops: ${item.ops} | Voided: ${item.void} | Manual: ${item.manual}`);\n      card.append(top, meta);\n      box.appendChild(card);\n    });\n    if (!(d.days || []).length) {\n      box.innerHTML = \'<div class="hint center mt-4">\' + T("لا توجد أيام مؤرشفة") + \'</div>\';\n    }\n  } catch (_) {}\n}\n\nasync function doArchiveSearch() {\n  const q = ($("archQuery").value || "").trim();\n  if (!q) return loadArchiveDays();\n  try {\n    const d = await apiGet(`/api/archive/search?q=${encodeURIComponent(q)}`);\n    const box = $("archResults");\n    box.innerHTML = "";\n    (d.results || []).forEach((r) => {\n      const card = document.createElement("div");\n      card.className = `rec-item ${r.is_void ? "kind-void" : r.is_manual ? "kind-manual" : ""}`;\n      const top = document.createElement("div");\n      top.className = "rec-top";\n      const t1 = document.createElement("span");\n      t1.textContent = `${r.day} ${r.plate !== "-" ? r.plate : ""}`;\n      const t2 = document.createElement("span");\n      t2.className = "rec-amt";\n      t2.textContent = fmtMoney(r.amount);\n      top.append(t1, t2);\n      const meta = document.createElement("div");\n      meta.className = "rec-meta";\n      meta.textContent = `${r.insured} | ${r.time}`;\n      const acts = document.createElement("div");\n      acts.className = "rec-actions";\n      const bOpen = document.createElement("button");\n      bOpen.textContent = T("📄 فتح الإيصال");\n      bOpen.addEventListener("click", () => apiPost("/api/open_file", { path: r.path }).catch(() => showToast("تعذر الفتح")));\n      acts.appendChild(bOpen);\n      card.append(top, meta, acts);\n      box.appendChild(card);\n    });\n    if (!(d.results || []).length) {\n      box.innerHTML = \'<div class="hint center mt-4">\' + T("لا توجد نتائج") + \'</div>\';\n    }\n  } catch (_) {\n    showToast("تعذر البحث");\n  }\n}\n\ndocument.addEventListener("DOMContentLoaded", () => {\n  fitScale();\n  translateStatic();\n  const bp = $("btnPortal");\n  if (bp) bp.addEventListener("click", () => {\n    try { chrome.runtime.sendMessage({ type: "A2R_GOTO_PORTAL" }).catch(() => {}); } catch (_) {}\n  });\n  if (IS_SLIM) {\n    $("btnCloseSlim").classList.remove("hidden");\n    $("btnCloseSlim").addEventListener("click", () => {\n      window.parent.postMessage({ type: "A2R_CLOSE_SIDEBAR" }, "*");\n    });\n    // v2.9.6: مكان الشريط يمين / شمال (الصفحة بتتزق للناحية التانية فمفيش بيانات تستخبى)\n    const selSide = $("selSide");\n    $("rowSide").classList.remove("hidden");\n    try {\n      chrome.storage.local.get({ a2r_sidebar_side: "right" }, (r) => { selSide.value = r && r.a2r_sidebar_side === "left" ? "left" : "right"; });\n      chrome.storage.onChanged.addListener((ch, area) => {\n        if (area === "local" && ch.a2r_sidebar_side) selSide.value = ch.a2r_sidebar_side.newValue === "left" ? "left" : "right";\n      });\n    } catch (_) {}\n    // v2.9.13: زرار تبديل يمين/شمال بدل القايمة\n    const btnSide = $("btnSide");\n    const paintSide = () => {\n      const l = selSide.value === "left";\n      btnSide.classList.toggle("left", l);\n      $("sideTxt").textContent = T(l ? "شمال" : "يمين");\n    };\n    new MutationObserver(paintSide).observe(selSide, { attributes: true });\n    setInterval(paintSide, 1000);\n    btnSide.addEventListener("click", () => {\n      selSide.value = selSide.value === "left" ? "right" : "left";\n      paintSide();   // v2.9.20: بيتطبق لما تدوس «حفظ»\n    });\n    paintSide();\n    const pinBtn = $("btnPinSite");\n    pinBtn.classList.remove("hidden");\n    pinBtn.addEventListener("click", () => {\n      window.parent.postMessage({ type: "A2R_TOGGLE_SITE" }, "*");\n    });\n    window.parent.postMessage({ type: "A2R_QUERY_SITE" }, "*");\n    window.addEventListener("message", (ev) => {\n      if (!ev || ev.source !== window.parent || !ev.data || ev.data.type !== "A2R_SITE_STATE") return;\n      pinBtn.classList.toggle("pinned", !!ev.data.pinned);\n      kpSetPortal(!!ev.data.fixed);\n      const _pt = ev.data.fixed\n        ? "الإضافة تعمل دائمًا على بوابة المرور"\n        : (ev.data.pinned ? "الإضافة مثبتة على هذا الموقع — اضغط للإيقاف" : "تشغيل الإضافة تلقائيًا على هذا الموقع");\n      pinBtn.dataset.a2rOrig_title = _pt;\n      pinBtn.title = T(_pt);\n    });\n  }\n\n  // إعداد الرجوع التلقائي للبوابة (v2.8)\n  const selIdle = $("selIdle");\n  if (selIdle) {\n    try {\n      chrome.storage.local.get({ a2r_idle_sec: 30 }, (res) => {\n        if (chrome.runtime.lastError) return;\n        const v = Number(res.a2r_idle_sec);\n        let vv = isNaN(v) ? 30 : v;\n        if (vv > 60) vv = 60;\n        if (vv > 0 && vv < 5) vv = 5;\n        vv = vv > 0 ? Math.round(vv / 5) * 5 : 0;\n        selIdle.value = String(vv);\n      });\n    } catch (_) {}\n    // v2.9.20: بيتحفظ من زرار «حفظ» في ⚙ إعدادات\n  }\n  const selReceiptLimit = $("selReceiptLimit");\n  if (selReceiptLimit) {\n    const normalizeLimit = value => {\n      const n = Number(value);\n      return Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : 4;\n    };\n    selReceiptLimit.value = "4";\n    try {\n      chrome.storage.local.get({ a2r_receipt_limit: 4 }, res => {\n        if (!chrome.runtime.lastError) selReceiptLimit.value = String(normalizeLimit(res.a2r_receipt_limit));\n      });\n      chrome.storage.onChanged.addListener((changes, area) => {\n        if (area === "local" && changes.a2r_receipt_limit)\n          selReceiptLimit.value = String(normalizeLimit(changes.a2r_receipt_limit.newValue));\n      });\n    } catch (_) {}\n    // v2.9.20: بيتحفظ من زرار «حفظ» في ⚙ إعدادات\n  }\n  setupSettingsBox();\n  setupFixExt();      // v2.9.23\n  setupReadWarn();    // v2.9.23\n  let _lastAct = 0;\n  const _pingAct = () => {\n    const now = Date.now();\n    if (now - _lastAct < 2000) return;\n    _lastAct = now;\n    try { chrome.runtime.sendMessage({ type: "A2R_USER_ACTIVITY" }).catch(() => {}); } catch (_) {}\n    if (IS_SLIM) window.parent.postMessage({ type: "A2R_USER_ACTIVITY" }, "*");\n  };\n  ["mousedown", "keydown", "input", "wheel", "mousemove"].forEach((ev) => {\n    window.addEventListener(ev, _pingAct, { passive: true, capture: true });\n  });\n\n  document.querySelectorAll(".tab-btn").forEach((btn) => {\n    btn.addEventListener("click", () => {\n      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));\n      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));\n      btn.classList.add("active");\n      $("tab-" + btn.dataset.tab).classList.add("active");\n      if (btn.dataset.tab === "records") refreshRecords();\n      if (btn.dataset.tab === "archive") loadArchiveDays();\n    });\n  });\n\n  // 1. فحص اليوم\n  $("btnScan").addEventListener("click", async () => {\n    const b = $("btnScan");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري الفحص...");\n    try {\n      const res = await apiPost("/api/scan", { date: todayISO() });\n      if (res.ok) {\n        await refreshStatus();\n        await refreshRecords();\n        showToast(L(`✓ ${res.total_count} عملية (${fmtMoney(res.total_sum)})`, `✓ ${res.total_count} operations (${fmtMoney(res.total_sum)})`));\n      } else {\n        showToast(res.error || "لا توجد إيصالات اليوم");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق — شغّل A2R SYSTEM");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("⚡ فحص اليوم");\n    }\n  });\n\n  // 2. ملخص الفحص PDF\n  $("btnSummaryPdf").addEventListener("click", () => {\n    $("manualBox").classList.add("hidden");\n    $("summaryBox").classList.toggle("hidden");\n  });\n  $("btnSumCancel").addEventListener("click", () => {\n    $("summaryBox").classList.add("hidden");\n  });\n  $("sumUnit").addEventListener("change", () => {\n    const tid = state.terminals[$("sumUnit").value] || "";\n    $("sumTid").textContent = tid ? L(`الماكينة: ${tid}`, `Terminal: ${tid}`) : T("الماكينة: —");\n  });\n  $("btnSumPrint").addEventListener("click", async () => {\n    const unit = ($("sumUnit").value || "").trim();\n    if (!unit) return showToast("اختر الوحدة أولاً");\n    const b = $("btnSumPrint");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري الفتح...");\n    try {\n      const res = await apiPost("/api/summary_pdf", { unit, print: false });\n      if (res.ok) {\n        $("summaryBox").classList.add("hidden");\n        showToast("✓ تم فتح ملخص الفحص PDF");\n      } else {\n        showToast(res.error || "تعذر إنشاء الملخص");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("📄 فتح الملخص PDF");\n    }\n  });\n\n  // 3. معاملة يدوية (فتح فوري + تنفيذ بـ Enter)\n  // v2.9.17: الموظف ← الزرار بيفتح شاشة البرنامج بآخر قراءة دفع من البوابة (أو «اطلب كود»). المشرف ← الخانة الحرة زي الأول\n  async function openProgramManual(payId) {\n    $("manualMenu").classList.add("hidden");\n    try {\n      const res = await apiPost("/api/open_manual", payId ? { pay_id: payId } : {});\n      showToast(res.ok ? L("✓ اتفتحت في البرنامج", "✓ Opened in the program") : (res.error || L("تعذر الفتح", "Could not open")), res.ok ? 1800 : 4200);\n    } catch (_) { showToast("البرنامج مغلق"); }\n  }\n  $("btnManualMenu").addEventListener("click", async () => {\n    const menu = $("manualMenu");\n    if (!menu.classList.contains("hidden")) { menu.classList.add("hidden"); return; }\n    try {\n      const d = await apiGet("/api/pay_pending");\n      const rows = (d && d.rows) || [];\n      if (!rows.length) return showToast(L("مفيش قراءات دفع مستنية إيصال", "No pending portal payments"));\n      menu.textContent = "";\n      rows.slice(0, 5).forEach((r) => {\n        const b = document.createElement("button");\n        b.className = "chip-btn pay-item";\n        b.textContent = String(r.label || "");\n        b.addEventListener("click", () => openProgramManual(r.id));\n        menu.appendChild(b);\n      });\n      $("summaryBox").classList.add("hidden");\n      $("manualBox").classList.add("hidden");\n      menu.classList.remove("hidden");\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n  $("payHint").addEventListener("click", () => openProgramManual(null));\n  $("btnQuickManual").addEventListener("click", () => {\n    $("summaryBox").classList.add("hidden");\n    $("manualMenu").classList.add("hidden");\n    if (!state.isSupervisor) { openProgramManual(null); return; }\n    const box = $("manualBox");\n    box.classList.toggle("hidden");\n    if (!box.classList.contains("hidden")) {\n      setTimeout(() => { if ($("mAmount")) $("mAmount").focus(); }, 40);\n    }\n  });\n  $("btnManualCancel").addEventListener("click", () => {\n    $("manualBox").classList.add("hidden");\n  });\n\n  async function submitManualReceipt() {\n    const b = $("btnAddManual");\n    if (b.disabled) return;\n    const amount = ($("mAmount").value || "").trim();\n    if (!amount) return showToast("أدخل المبلغ أولاً");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري التنفيذ...");\n    try {\n      const res = await apiPost("/api/manual", {\n        amount,\n        insured: $("mName").value.trim(),\n        plate: $("mPlate").value.trim(),\n        unit: $("mUnit").value.trim(),\n      });\n      if (res.ok) {\n        $("mAmount").value = "";\n        $("mName").value = "";\n        $("mPlate").value = "";\n        showToast(L(`✓ إيصال يدوي (${fmtMoney(res.amount)})`, `✓ Manual receipt (${fmtMoney(res.amount)})`));\n        if (res.pdf_url) {\n          try {\n            chrome.runtime.sendMessage({ type: "A2R_OPEN_TAB", url: res.pdf_url }).catch(() => {\n              window.open(res.pdf_url, "_blank");\n            });\n          } catch (_) {\n            window.open(res.pdf_url, "_blank");\n          }\n        }\n        await refreshStatus();\n        await refreshRecords();\n        $("mAmount").focus();\n      } else {\n        showToast(res.error || "مبلغ غير صالح");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("توليد وطباعة (Enter)");\n    }\n  }\n  $("btnAddManual").addEventListener("click", submitManualReceipt);\n  ["mAmount", "mName", "mPlate", "mUnit"].forEach((id) => {\n    $(id).addEventListener("keydown", (e) => {\n      if (e.key === "Enter") {\n        e.preventDefault();\n        submitManualReceipt();\n      }\n    });\n  });\n\n  // 4. عرض السجل\n  $("btnViewRecords").addEventListener("click", () => {\n    const tabBtn = document.querySelector(\'.tab-btn[data-tab="records"]\');\n    if (tabBtn) tabBtn.click();\n  });\n\n  // 5. طباعة الأخير\n  $("btnReprintLast").addEventListener("click", async () => {\n    try {\n      const res = await apiPost("/api/reprint_last");\n      showToast(res.ok ? "✓ تمت إعادة طباعة الأخير" : (res.error || "لا يوجد إيصال اليوم"));\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n\n  $("btnTopOpenApp").addEventListener("click", () => {\n    apiPost("/api/open_app", { mode: "show" }).catch(() => showToast("البرنامج مغلق"));\n  });\n\n  $("recSearch").addEventListener("input", renderRecords);\n  $("recFilter").addEventListener("change", renderRecords);\n\n  $("btnArchSearch").addEventListener("click", doArchiveSearch);\n  $("archQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") doArchiveSearch(); });\n  $("btnArchUnlock").addEventListener("click", async () => {\n    const pwd = ($("archPwd").value || "").trim();\n    if (!pwd) return;\n    try {\n      const res = await apiPost("/api/auth", { password: pwd });\n      if (res.ok && res.is_supervisor) {\n        SUP_KEY = String(res.sup_key || "");\n        state.isSupervisor = true;\n        $("archPwd").value = "";\n        $("archAuthRow").style.display = "none";\n        $("archRoleHint").textContent = T("وضع المشرف — كل الأيام متاحة");\n        showToast("✓ تم تفعيل المشرف");\n        loadArchiveDays();\n      } else {\n        showToast(res.error || "كلمة المرور غير صحيحة");\n      }\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n\n  // تحديث الحالة: يتوقف وهي مخفية، ويتسارع أثناء الفحص (v2.8)\n  let pollTimer = null;\n  function schedulePoll() {\n    clearTimeout(pollTimer);\n    if (document.hidden) return;\n    pollTimer = setTimeout(pollTick, state.isProcessing ? 1000 : 4000);\n  }\n  async function pollTick() {\n    await refreshStatus();\n    schedulePoll();\n  }\n  document.addEventListener("visibilitychange", () => {\n    if (document.hidden) {\n      clearTimeout(pollTimer);\n    } else {\n      refreshStatus().then((ok) => { if (ok) refreshRecords(); }).finally(schedulePoll);\n    }\n  });\n  refreshStatus().then((ok) => { if (ok) refreshRecords(); }).finally(schedulePoll);\n});\n\n\n// v2.9.7: زر استلام إيصالات كروم (بيظهر للمستخدم A2R بس، والافتراضي متوقف). الحالة بتتحفظ في البرنامج.\nlet _ingestOn = false;\nfunction applyIngestStatus(d) {\n  const row = $("rowIngest"), btn = $("btnIngest");\n  if (!row || !btn) return;\n  const allowed = !!(d && d.ingest_user);\n  row.classList.toggle("hidden", !allowed);\n  _ingestOn = allowed && !!d.ingest_on;\n  btn.textContent = T(_ingestOn ? "تشغيل" : "متوقف");\n  btn.classList.toggle("on", _ingestOn);\n  const last = $("ingestLast");\n  if (last) {\n    if (!allowed) { last.classList.add("hidden"); return; }\n    try {\n      chrome.storage.local.get({ a2r_ingest_last: null }, res => {\n        const x = res && res.a2r_ingest_last;\n        if (!x || !_ingestOn) { last.classList.add("hidden"); return; }\n        const m = LANG === "en"\n          ? { ok: "✓ Saved: ", dup: "= Duplicate (already counted): ", samecar: "⚠ Counted — same car and same amount today: ", old: "⏭ Not today\'s receipt (not counted)", skip: "⏭ Ignored: ", fail: "✕ Failed: " }\n          : { ok: "✓ اتحفظ: ", dup: "= مكرر (اتحسب قبل كده): ", samecar: "⚠ اتحسب — نفس العربية ونفس المبلغ النهارده: ", old: "⏭ إيصال مش بتاع النهارده (ماتحسبش)", skip: "⏭ اتجاهل: ", fail: "✕ فشل: " };\n        last.textContent = (m[x.kind] || "") + (x.kind === "old" ? "" : (x.detail || ""));\n        last.classList.remove("hidden");\n      });\n    } catch (_) {}\n  }\n}\ndocument.addEventListener("DOMContentLoaded", () => {\n  const btn = $("btnIngest");\n  if (!btn) return;\n  btn.addEventListener("click", async () => {\n    try {\n      const r = await apiPost("/api/ingest_toggle", { on: !_ingestOn });\n      if (r && r.ok) { _ingestOn = !!r.ingest_on; btn.textContent = T(_ingestOn ? "تشغيل" : "متوقف"); btn.classList.toggle("on", _ingestOn); }\n    } catch (_) {}\n  });\n});\n\n// v2.9.13: لوحة أرقام المعاملة (البوابة بس). الزرار بيشتغل أول ما يندس (مش لما الصباع يتشال)،\n// والرقم بيتكتب في خانة «رقم المعاملة» في الصفحة نفسها، والكيبورد العادي فاضل شغال عادي.\nfunction kpSetPortal(on) {\n  const w = document.getElementById("kpWrap");\n  if (w) w.classList.toggle("hidden", !(IS_SLIM && on));\n}\n(function a2rKeypad() {\n  if (!IS_SLIM) return;\n  const pad = $("kpPad"), btn = $("btnKp"), arr = $("kpArr");\n  if (!pad || !btn) return;\n  const KEY = "a2r_keypad_open";\n  const paint = (open) => { pad.classList.toggle("hidden", !open); arr.textContent = open ? "▴" : "▾"; };\n  try { chrome.storage.local.get({ [KEY]: false }, (r) => paint(!!(r && r[KEY]))); } catch (_) {}\n  btn.addEventListener("click", () => {\n    const open = pad.classList.contains("hidden");\n    paint(open);\n    try { chrome.storage.local.set({ [KEY]: open }); } catch (_) {}\n  });\n  window.addEventListener("message", (ev) => {\n    if (!ev || ev.source !== window.parent || !ev.data || ev.data.type !== "A2R_KEY_RESULT") return;\n    if (ev.data.ok === false) showToast("خانة «رقم المعاملة» مش ظاهرة في الصفحة");\n  });\n  // v2.9.15: رقم من الكيبورد والشريط هو اللي واخد التركيز (ومش في خانة كتابة) → يروح لخانة «رقم المعاملة»\n  document.addEventListener("keydown", (e) => {\n    if (!/^[0-9]$/.test(e.key) || e.ctrlKey || e.altKey || e.metaKey) return;\n    const a = document.activeElement;\n    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return;\n    if (document.getElementById("kpWrap").classList.contains("hidden")) return;\n    e.preventDefault();\n    window.parent.postMessage({ type: "A2R_KEY", k: e.key, fresh: true }, "*");\n  });\n  pad.querySelectorAll(".key").forEach((k) => {\n    k.addEventListener("pointerdown", (e) => {\n      e.preventDefault();\n      k.classList.add("on");\n      clearTimeout(k._t);\n      k._t = setTimeout(() => k.classList.remove("on"), 140);\n      window.parent.postMessage({ type: "A2R_KEY", k: k.dataset.k }, "*");\n    });\n    k.addEventListener("mousedown", (e) => e.preventDefault());\n    k.addEventListener("click", (e) => e.preventDefault());\n  });\n})();\n\n// ===== v2.9.23: «🔄 ظبط الإضافة» + تنبيه «الإضافة مش قادرة تقرا بيانات العربية» =====\nfunction setupFixExt() {\n  // v2.9.24: «ظبط الإضافة» بقى بباسورد المشرف الأساسي — زي ما تشيل الإضافة وتضيفها. البرنامج هو اللي بيتأكد من الباسورد.\n  const b = $("btnFixExt"), box = $("fixBox"), pwd = $("fixPwd"), ids = $("fixIds"), go = $("btnFixGo"), msg = $("fixMsg");\n  if (!b || !box || !pwd || !go) return;\n  b.textContent = L("🔄 ظبط الإضافة (باسورد المشرف)", "🔄 Reset extension (supervisor password)");\n  if (msg) msg.textContent = L("متأكد؟ البوابة هتعمل تحديث — خلّص المعاملة المفتوحة الأول", "Sure? The portal will reload — finish the open transaction first");\n  pwd.placeholder = L("باسورد المشرف", "Supervisor password");\n  const it = $("fixIdsTxt"); if (it) it.textContent = L("امسح أرقام الدخول كمان", "Also clear the login numbers");\n  go.textContent = L("امسح وابدأ من جديد", "Clear and start fresh");\n  const close = () => { box.classList.add("hidden"); b.classList.remove("confirm"); pwd.value = ""; if (ids) ids.checked = false; };\n  b.addEventListener("click", () => {\n    if (box.classList.contains("hidden")) { box.classList.remove("hidden"); b.classList.add("confirm"); pwd.value = ""; if (ids) ids.checked = false; pwd.focus(); }\n    else close();\n  });\n  const run = () => {\n    const pw = pwd.value;\n    if (!pw.trim()) { showToast(L("اكتب باسورد المشرف", "Type the supervisor password"), 2500); pwd.focus(); return; }\n    pwd.value = "";\n    go.disabled = true;\n    try {\n      chrome.runtime.sendMessage({ type: "A2R_FULL_RESET", password: pw, wipeIds: !!(ids && ids.checked) }).then((r) => {\n        go.disabled = false;\n        if (r && r.ok) {\n          close();\n          showToast(L("✓ اتظبطت — الإضافة بتبدأ من جديد والبوابة بتتحدث", "✓ Done — the extension restarts and the portal reloads"), 4000);\n        } else if (r && r.closed) {\n          showToast(L("افتح البرنامج الأول", "Open the program first"), 3500);\n        } else if (r && r.locked) {\n          showToast(L(`مقفول مؤقتًا (${r.locked}ث)`, `Locked (${r.locked}s)`), 3500);\n        } else {\n          showToast(L("كلمة المرور غير صحيحة", "Wrong password"), 3000);\n          pwd.focus();\n        }\n      }).catch(() => { go.disabled = false; });\n    } catch (_) { go.disabled = false; }\n  };\n  go.addEventListener("click", run);\n  pwd.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } });\n}\nvar READ_WARN_MS = 2 * 60 * 60 * 1000;   // var: الدالة ممكن تتنده قبل السطر ده\nfunction paintReadWarn(w, zoom) {\n  const el = $("readWarn");\n  if (!el) return;\n  if (!w || !w.ts || Date.now() - Number(w.ts) > READ_WARN_MS) { el.classList.add("hidden"); return; }\n  let txt = L("⚠️ الإضافة مش قادرة تقرا بيانات العربية — دوس «ظبط الإضافة»",\n              "⚠️ The extension can\'t read the car details — press «Reset extension»");\n  const z = Number(zoom);\n  if (z > 0 && Math.abs(z - 1) > 0.01) txt += L(" (تكبير البوابة " + Math.round(z * 100) + "%)", " (portal zoom " + Math.round(z * 100) + "%)");\n  el.textContent = txt;\n  el.title = L("دوس هنا تفتح الإعدادات", "Click to open settings");\n  el.classList.remove("hidden");\n}\nfunction setupReadWarn() {\n  const el = $("readWarn");\n  if (!el) return;\n  let w = null, zoom = 1;\n  const paint = () => paintReadWarn(w, zoom);\n  try {\n    chrome.storage.local.get({ a2r_read_warn: null, a2r_portal_zoom: 1 }, (r) => {\n      if (chrome.runtime.lastError) return;\n      w = r.a2r_read_warn; zoom = r.a2r_portal_zoom; paint();\n    });\n    chrome.storage.onChanged.addListener((ch, area) => {\n      if (area !== "local") return;\n      if (ch.a2r_read_warn) w = ch.a2r_read_warn.newValue || null;\n      if (ch.a2r_portal_zoom) zoom = ch.a2r_portal_zoom.newValue || 1;\n      if (ch.a2r_read_warn || ch.a2r_portal_zoom) paint();\n    });\n  } catch (_) {}\n  setInterval(paint, 60000);\n  const openSet = () => {\n    const box = $("setBox"), arr = $("setArr");\n    if (box && box.classList.contains("hidden")) { try { loadSettingsBox(); } catch (_) {} box.classList.remove("hidden"); if (arr) arr.textContent = "▴"; }\n    const b = $("btnFixExt");\n    if (b) { try { b.scrollIntoView({ block: "center" }); } catch (_) {} b.focus(); }\n  };\n  el.addEventListener("click", openSet);\n  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openSet(); } });\n}\n', 'content_sidebar.js': '// A2R Operations Console - Persistent Resizable Slim Sidebar (170px, Push-Layout, Chrome Dark) + Idle Detector\n(() => {\n  const HOST_ID = "a2r-slim-sidebar-host";\n  const PUSH_STYLE_ID = "a2r-slim-sidebar-push-style";\n  const KEY_OPEN = "a2r_sidebar_open";\n  const KEY_WIDTH = "a2r_sidebar_width_v3";\n  const KEY_SITES = "a2r_sidebar_sites";\n  // v2.9.6: مكان الشريط يمين أو شمال (بيتغيّر من زر ⇄ في الشريط) — والصفحة بتتزق للناحية التانية فمفيش حاجة تستخبى\n  const KEY_SIDE = "a2r_sidebar_side";\n  let side = "right";\n  const HANDLE_AR = "اسحب لتكبير أو تصغير العرض (دبل كليك للحجم التلقائي حسب المتصفح)";\n  const HANDLE_EN = "Drag to resize (double-click for automatic width)";\n  let handleLang = "ar", currentHandle = null;\n  const PORTAL_HOST = "192.168.235.50";\n  const DEFAULT_WIDTH = 170;\n  const MIN_WIDTH = 145;\n  const MAX_WIDTH = 480;\n  // v2.9.5: رسايل الشريط بنقبلها من إطار الإضافة نفسه بس (مش من أي صفحة)\n  let EXT_ORIGIN = "";\n  try { EXT_ORIGIN = new URL(chrome.runtime.getURL("/")).origin; } catch (_) {}\n  let sidebarFrame = null;\n\n  // v91: العرض الافتراضي نسبة من عرض نافذة المتصفح (12%) بحد أدنى 150 وأقصى 300\n  function autoWidth() {\n    return Math.max(150, Math.min(300, Math.round(window.innerWidth * 0.12)));\n  }\n  let currentWidth = autoWidth();\n\n  function clampWidth(w) {\n    const n = Math.round(Number(w) || DEFAULT_WIDTH);\n    return Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, n));\n  }\n\n  function applyPagePush(w) {\n    let st = document.getElementById(PUSH_STYLE_ID);\n    if (!st) {\n      st = document.createElement("style");\n      st.id = PUSH_STYLE_ID;\n      (document.head || document.documentElement).appendChild(st);\n    }\n    st.textContent = `\n      html {\n        width: calc(100% - ${w}px) !important;\n        max-width: calc(100% - ${w}px) !important;\n        margin-${side}: ${w}px !important;\n        box-sizing: border-box !important;\n      }\n      body {\n        max-width: 100% !important;\n        box-sizing: border-box !important;\n      }\n    `;\n  }\n\n\n  // v94: إصلاح العناصر التي تتجاهل تصغير الصفحة (fixed / absolute / عرض بوحدات vw) حتى لا تختفي تحت الشريط.\n  // يعمل مرة عند الفتح ومرة بعد ثانية وعند تغيير الحجم فقط، بدون مراقبين مستمرين.\n  const FIX_PROPS = ["right", "left", "max-width", "box-sizing"];\n  const fixedOrig = new Map();\n  let fixTimer = 0;\n\n  function restoreFixups() {\n    fixedOrig.forEach((orig, el) => {\n      try {\n        FIX_PROPS.forEach((pr) => {\n          if (orig[pr] && orig[pr][0]) el.style.setProperty(pr, orig[pr][0], orig[pr][1]);\n          else el.style.removeProperty(pr);\n        });\n      } catch (_) {}\n    });\n    fixedOrig.clear();\n  }\n\n  function remember(el) {\n    if (fixedOrig.has(el)) return;\n    const o = {};\n    FIX_PROPS.forEach((pr) => { o[pr] = [el.style.getPropertyValue(pr), el.style.getPropertyPriority(pr)]; });\n    fixedOrig.set(el, o);\n  }\n\n  function runFixups() {\n    try {\n      const host = document.getElementById(HOST_ID);\n      const body = document.body;\n      if (!host || !body) return;\n      restoreFixups();\n      const vw = window.innerWidth;\n      const limit = vw - currentWidth;\n      const list = [];\n      const add = (el) => { if (el && el !== host && el.nodeType === 1 && list.length < 160) list.push(el); };\n      Array.from(body.children).forEach((el) => {\n        add(el);\n        Array.from(el.children).forEach(add);\n      });\n      const reads = [];\n      for (const el of list) {\n        if (el.id === PUSH_STYLE_ID || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;\n        const cs = getComputedStyle(el);\n        if (cs.display === "none" || cs.visibility === "hidden") continue;\n        const r = el.getBoundingClientRect();\n        if (r.width < 40 || r.height < 4) continue;\n        if (side === "left") {\n          if (r.left >= currentWidth - 2 || r.right <= currentWidth) continue;\n          reads.push([el, cs.position, r, Math.abs(r.left) <= 3]);\n          continue;\n        }\n        if (r.right <= limit + 2 || r.left >= limit) continue;\n        reads.push([el, cs.position, r, Math.abs(vw - r.right) <= 3]);\n      }\n      for (const [el, pos, r, edgeAnchored] of reads) {\n        remember(el);\n        if (side === "left") {\n          // الشريط على الشمال: العناصر الثابتة اللي لازقة في الشمال تتزق جنبه\n          if (pos === "fixed" || pos === "absolute") {\n            if (edgeAnchored) el.style.setProperty("left", currentWidth + "px", "important");\n            el.style.setProperty("box-sizing", "border-box", "important");\n            el.style.setProperty("max-width", Math.max(60, Math.floor(vw - currentWidth)) + "px", "important");\n          }\n          continue;\n        }\n        if ((pos === "fixed" || pos === "absolute") && edgeAnchored) {\n          el.style.setProperty("right", currentWidth + "px", "important");\n        } else if (r.width >= limit * 0.85 || pos === "fixed" || pos === "absolute") {\n          el.style.setProperty("box-sizing", "border-box", "important");\n          el.style.setProperty("max-width", Math.max(60, Math.floor(limit - r.left)) + "px", "important");\n        }\n      }\n    } catch (_) {}\n  }\n\n  function scheduleFixups(delay) {\n    clearTimeout(fixTimer);\n    fixTimer = setTimeout(runFixups, delay);\n  }\n\n  window.addEventListener("resize", () => { if (document.getElementById(HOST_ID)) scheduleFixups(200); });\n  window.addEventListener("load", () => { if (document.getElementById(HOST_ID)) scheduleFixups(50); });\n\n  function removePagePush() {\n    const st = document.getElementById(PUSH_STYLE_ID);\n    if (st) st.remove();\n  }\n\n  function applyWidth(w) {\n    currentWidth = clampWidth(w);\n    const host = document.getElementById(HOST_ID);\n    if (host) {\n      host.style.setProperty("width", `${currentWidth}px`, "important");\n      applyPagePush(currentWidth);\n      scheduleFixups(250);\n    }\n  }\n\n  function closeSidebar() {\n    const el = document.getElementById(HOST_ID);\n    if (el) el.remove();\n    sidebarFrame = null;\n    removePagePush();\n    restoreFixups();\n  }\n\n  // v2.9.9: ألوان الإطار من البرنامج (الشريط بيحفظها في a2r_ui_colors). القديم = الألوان الافتراضية دي\n  const UI = { bg: "#202124", border: "#3C4043", grip: "rgba(154,160,166,0.45)", accent: "#8AB4F8",\n               soft: "rgba(138, 180, 248, 0.25)", soft2: "rgba(138, 180, 248, 0.45)" };\n  const _okCol = (v) => typeof v === "string" && v.length < 64 && /^[#a-zA-Z0-9(),.\\s%-]+$/.test(v);\n  function setUiColors(x) {\n    if (!x || typeof x !== "object") return;\n    if (_okCol(x.bg) && x.bg) UI.bg = x.bg;\n    if (_okCol(x.border) && x.border) UI.border = x.border;\n    if (_okCol(x.accent) && x.accent) UI.accent = x.accent;\n    if (_okCol(x.soft) && x.soft) { UI.soft = x.soft; UI.soft2 = x.soft; }\n    const host = document.getElementById(HOST_ID);\n    if (host) {\n      host.style.setProperty("background", UI.bg, "important");\n      host.style.setProperty(side === "left" ? "border-right" : "border-left", "1px solid " + UI.border, "important");\n    }\n    if (sidebarFrame) sidebarFrame.style.setProperty("background", UI.bg, "important");\n  }\n\n  function setSide(next) {\n    const n = next === "left" ? "left" : "right";\n    if (n === side) return;\n    side = n;\n    const host = document.getElementById(HOST_ID);\n    if (!host) return;\n    // نفس الإطار بيتنقل من غير ما يتعمل له إعادة تحميل\n    const L = n === "left";\n    host.style.setProperty(L ? "left" : "right", "0", "important");\n    host.style.removeProperty(L ? "right" : "left");\n    host.style.setProperty("box-shadow", L ? "1px 0 8px rgba(0,0,0,0.35)" : "-1px 0 8px rgba(0,0,0,0.35)", "important");\n    host.style.setProperty(L ? "border-right" : "border-left", "1px solid " + UI.border, "important");\n    host.style.removeProperty(L ? "border-left" : "border-right");\n    if (currentHandle) {\n      currentHandle.style.setProperty(L ? "right" : "left", "0", "important");\n      currentHandle.style.removeProperty(L ? "left" : "right");\n    }\n    restoreFixups();\n    applyPagePush(currentWidth);\n    scheduleFixups(60);\n  }\n\n  function openSidebar(widthPx = currentWidth) {\n    currentWidth = clampWidth(widthPx);\n    const existing = document.getElementById(HOST_ID);\n    if (existing) {\n      existing.style.setProperty("width", `${currentWidth}px`, "important");\n      applyPagePush(currentWidth);\n      return;\n    }\n\n    applyPagePush(currentWidth);\n\n    const host = document.createElement("div");\n    host.id = HOST_ID;\n    host.style.cssText = [\n      "position:fixed",\n      "top:0",\n      `${side}:0`,\n      `width:${currentWidth}px`,\n      "height:100vh",\n      "z-index:2147483647",\n      side === "left" ? "box-shadow:1px 0 8px rgba(0,0,0,0.35)" : "box-shadow:-1px 0 8px rgba(0,0,0,0.35)",\n      side === "left" ? "border-right:1px solid " + UI.border : "border-left:1px solid " + UI.border,\n      "background:" + UI.bg,\n      "margin:0",\n      "padding:0",\n      "overflow:hidden",\n      "box-sizing:border-box"\n    ].join(" !important;") + " !important;";\n\n    // Easy-to-grab 8px left-edge drag handle with subtle center grip pill\n    const handle = document.createElement("div");\n    handle.title = "اسحب لتكبير أو تصغير العرض (دبل كليك للحجم التلقائي حسب المتصفح)";\n    // v2.9.6: نفس لغة البرنامج\n    if (handleLang === "en") handle.title = HANDLE_EN;\n    currentHandle = handle;\n    handle.style.cssText = [\n      "position:absolute",\n      "top:0",\n      side === "left" ? "right:0" : "left:0",\n      "width:8px",\n      "height:100%",\n      "cursor:ew-resize",\n      "z-index:10",\n      "background:transparent",\n      "display:flex",\n      "align-items:center",\n      "justify-content:center",\n      "transition:background 0.15s ease"\n    ].join(" !important;") + " !important;";\n\n    const grip = document.createElement("div");\n    grip.style.cssText = [\n      "width:3px",\n      "height:38px",\n      "border-radius:3px",\n      "background:" + UI.grip,\n      "pointer-events:none"\n    ].join(" !important;") + " !important;";\n    handle.appendChild(grip);\n\n    handle.addEventListener("mouseenter", () => {\n      handle.style.setProperty("background", UI.soft, "important");\n      grip.style.setProperty("background", UI.accent, "important");\n    });\n    handle.addEventListener("mouseleave", () => {\n      if (!handle.dataset.dragging) {\n        handle.style.setProperty("background", "transparent", "important");\n        grip.style.setProperty("background", UI.grip, "important");\n      }\n    });\n\n    handle.addEventListener("dblclick", (ev) => {\n      ev.preventDefault();\n      ev.stopPropagation();\n      applyWidth(autoWidth());\n      try { chrome.storage.local.set({ [KEY_WIDTH]: currentWidth }); } catch (_) {}\n    });\n\n    handle.addEventListener("mousedown", (ev) => {\n      ev.preventDefault();\n      ev.stopPropagation();\n      handle.dataset.dragging = "1";\n      handle.style.setProperty("background", UI.soft2, "important");\n      grip.style.setProperty("background", UI.accent, "important");\n\n      const shield = document.createElement("div");\n      shield.style.cssText = "position:fixed !important;inset:0 !important;z-index:2147483647 !important;cursor:ew-resize !important;background:transparent !important;";\n      (document.documentElement || document.body).appendChild(shield);\n\n      const onMove = (mEv) => {\n        const w = clampWidth(side === "left" ? mEv.clientX : window.innerWidth - mEv.clientX);\n        applyWidth(w);\n        notifyActivity();\n      };\n\n      const onUp = () => {\n        delete handle.dataset.dragging;\n        handle.style.setProperty("background", "transparent", "important");\n        grip.style.setProperty("background", UI.grip, "important");\n        window.removeEventListener("mousemove", onMove, true);\n        window.removeEventListener("mouseup", onUp, true);\n        shield.remove();\n        try { chrome.storage.local.set({ [KEY_WIDTH]: currentWidth }); } catch (_) {}\n      };\n\n      window.addEventListener("mousemove", onMove, true);\n      window.addEventListener("mouseup", onUp, true);\n    });\n\n    const iframe = document.createElement("iframe");\n    iframe.src = chrome.runtime.getURL("sidepanel.html?mode=slim");\n    iframe.style.cssText = "width:100% !important;height:100% !important;border:0 !important;display:block !important;background:" + UI.bg + " !important;";\n    iframe.allow = "clipboard-write";\n    sidebarFrame = iframe;\n\n    host.appendChild(handle);\n    host.appendChild(iframe);\n    (document.documentElement || document.body).appendChild(host);\n    scheduleFixups(60);\n    setTimeout(() => { if (document.getElementById(HOST_ID)) runFixups(); }, 1000);\n  }\n\n  function setSidebarOpen(open, persist = false) {\n    if (open) openSidebar(currentWidth);\n    else closeSidebar();\n    if (persist) {\n      try { chrome.storage.local.set({ [KEY_OPEN]: !!open }); } catch (_) {}\n    }\n    return { open: !!open };\n  }\n\n  function toggleSidebar() {\n    const next = !document.getElementById(HOST_ID);\n    return setSidebarOpen(next, true);\n  }\n\n  window.__a2rToggleSidebar = toggleSidebar;\n\n  if (window.__a2rSlimSidebarLoaded) return;\n  window.__a2rSlimSidebarLoaded = true;\n\n  let lastPing = 0;\n  function notifyActivity() {\n    const now = Date.now();\n    if (now - lastPing < 2000) return;\n    lastPing = now;\n    try {\n      chrome.runtime.sendMessage({ type: "A2R_USER_ACTIVITY" }).catch(() => {});\n    } catch (_) {}\n  }\n\n  ["mousedown", "pointerdown", "click", "keydown", "input", "wheel", "scroll", "mousemove", "touchstart"].forEach((evName) => {\n    window.addEventListener(evName, notifyActivity, { passive: true, capture: true });\n  });\n\n  // v2.9.5: عدّاد الرجوع للبوابة بقى هنا في الصفحة نفسها (كروم 115 بيوقف خلفية الإضافة بعد ~30 ثانية فكانت بتنسى العد).\n  // التاب الظاهر بس هو اللي بيعدّ، ولما الوقت يخلص يبلّغ الخلفية وهي تتأكد من آخر نشاط محفوظ قبل ما ترجّع للبوابة.\n  let localLastAct = Date.now();\n  let idleDueSent = false;\n  let idleSecSetting = 30;\n  function markLocalActivity() { localLastAct = Date.now(); idleDueSent = false; }\n  ["mousedown", "pointerdown", "keydown", "input", "wheel", "scroll", "mousemove", "touchstart"].forEach((evName) => {\n    window.addEventListener(evName, markLocalActivity, { passive: true, capture: true });\n  });\n  document.addEventListener("visibilitychange", () => { if (!document.hidden) markLocalActivity(); });\n  try {\n    chrome.storage.local.get({ a2r_idle_sec: 30 }, (res) => {\n      if (chrome.runtime.lastError) return;\n      const v = Number(res.a2r_idle_sec);\n      idleSecSetting = isNaN(v) ? 30 : v;\n    });\n  } catch (_) {}\n  setInterval(() => {\n    try {\n      if (document.hidden || !idleSecSetting || idleDueSent) return;\n      if (location.hostname === PORTAL_HOST) return;\n      if (Date.now() - localLastAct < idleSecSetting * 1000) return;\n      idleDueSent = true;\n      chrome.runtime.sendMessage({ type: "A2R_IDLE_DUE" }).catch(() => {});\n    } catch (_) {}\n  }, 1000);\n\n  // الفتح التلقائي: على بوابة المرور + المواقع المثبتة فقط (بدل كل المواقع)\n  let lastOpenEnabled = true;\n  let pinnedSites = {};\n  function siteAllowed() {\n    const host = location.hostname;\n    return host === PORTAL_HOST || !!pinnedSites[host];\n  }\n  try {\n    chrome.storage.local.get({ [KEY_OPEN]: true, [KEY_WIDTH]: 0, [KEY_SITES]: {}, [KEY_SIDE]: "right", a2r_lang: "ar", a2r_ui_colors: null }, (res) => {\n      try { setUiColors(res && res.a2r_ui_colors); } catch (_) {}\n      side = res[KEY_SIDE] === "left" ? "left" : "right";\n      handleLang = res.a2r_lang === "en" ? "en" : "ar";\n      if (chrome.runtime.lastError) return;\n      currentWidth = Number(res[KEY_WIDTH]) > 0 ? clampWidth(res[KEY_WIDTH]) : autoWidth();\n      lastOpenEnabled = res[KEY_OPEN] !== false;\n      pinnedSites = res[KEY_SITES] || {};\n      if (lastOpenEnabled && siteAllowed()) {\n        openSidebar(currentWidth);\n      }\n    });\n  } catch (_) {}\n\n  // Live sync open/close state and resized width across ALL open tabs simultaneously\n  try {\n    chrome.storage.onChanged.addListener((changes, area) => {\n      if (area !== "local") return;\n      if (changes[KEY_SIDE]) setSide(changes[KEY_SIDE].newValue);\n      if (changes.a2r_ui_colors) { try { setUiColors(changes.a2r_ui_colors.newValue); } catch (_) {} }\n      if (changes.a2r_lang) {\n        handleLang = changes.a2r_lang.newValue === "en" ? "en" : "ar";\n        if (currentHandle) currentHandle.title = handleLang === "en" ? HANDLE_EN : HANDLE_AR;\n      }\n      if (changes[KEY_WIDTH] && changes[KEY_WIDTH].newValue !== undefined) {\n        applyWidth(changes[KEY_WIDTH].newValue);\n      }\n      if (changes[KEY_OPEN] && changes[KEY_OPEN].newValue !== undefined) {\n        lastOpenEnabled = changes[KEY_OPEN].newValue !== false;\n        if (changes[KEY_OPEN].newValue) openSidebar(currentWidth);\n        else closeSidebar();\n      }\n      if (changes.a2r_idle_sec) {\n        const v = Number(changes.a2r_idle_sec.newValue);\n        idleSecSetting = isNaN(v) ? 40 : v;\n      }\n      if (changes[KEY_SITES]) {\n        pinnedSites = changes[KEY_SITES].newValue || {};\n        if (!siteAllowed()) closeSidebar();\n        else if (lastOpenEnabled) openSidebar(currentWidth);\n      }\n    });\n  } catch (_) {}\n\n  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {\n    if (!msg) return;\n    if (msg.type === "A2R_TOGGLE_SIDEBAR") {\n      sendResponse(toggleSidebar());\n      return true;\n    }\n    if (msg.type === "A2R_SET_SIDEBAR") {\n      if (Number(msg.width) > 0) currentWidth = clampWidth(msg.width);\n      sendResponse(setSidebarOpen(!!msg.open, false));\n      return true;\n    }\n  });\n\n  window.addEventListener("message", (ev) => {\n    if (!ev || !ev.data) return;\n    // v2.9.5: أي رسالة مش جاية من إطار الشريط بتاع الإضافة بتتجاهل (صفحة غريبة ماتقدرش تقفل الشريط أو تثبّت مواقع)\n    if (!sidebarFrame || ev.source !== sidebarFrame.contentWindow || (EXT_ORIGIN && ev.origin !== EXT_ORIGIN)) return;\n    if (ev.data.type === "A2R_TOGGLE_SITE") {\n      const host = location.hostname;\n      try {\n        chrome.storage.local.get({ [KEY_SITES]: {} }, (res) => {\n          const sites = res[KEY_SITES] || {};\n          const fixed = host === PORTAL_HOST;\n          if (!fixed) {\n            if (sites[host]) { delete sites[host]; closeSidebar(); }\n            else sites[host] = true;\n            pinnedSites = sites;\n            chrome.storage.local.set({ [KEY_SITES]: sites });\n          }\n          if (ev.source) ev.source.postMessage({ type: "A2R_SITE_STATE", pinned: fixed || !!sites[host], fixed }, EXT_ORIGIN || "*");\n        });\n      } catch (_) {}\n      return;\n    }\n    if (ev.data.type === "A2R_QUERY_SITE") {\n      const host = location.hostname;\n      try {\n        chrome.storage.local.get({ [KEY_SITES]: {} }, (res) => {\n          const sites = res[KEY_SITES] || {};\n          if (ev.source) ev.source.postMessage({ type: "A2R_SITE_STATE", pinned: host === PORTAL_HOST || !!sites[host], fixed: host === PORTAL_HOST }, EXT_ORIGIN || "*");\n        });\n      } catch (_) {}\n      return;\n    }\n    if (ev.data.type === "A2R_KEY") {\n      if (ev.data.fresh) txnFresh = true;\n      const ok = keypadPress(String(ev.data.k || ""));\n      try { if (ev.source) ev.source.postMessage({ type: "A2R_KEY_RESULT", ok }, EXT_ORIGIN || "*"); } catch (_) {}\n      markLocalActivity();\n      notifyActivity();\n      return;\n    }\n    if (ev.data.type === "A2R_CLOSE_SIDEBAR") {\n      setSidebarOpen(false, true);\n    } else if (ev.data.type === "A2R_USER_ACTIVITY") {\n      markLocalActivity();\n      notifyActivity();\n    }\n  });\n  // v2.9.10: بعد الرجوع للبوابة خانة «رقم المعاملة» بتبقى جاهزة للكتابة على طول، والرقم القديم متحدد كله\n  // (أول حرف يتكتب بيمسحه). بيشتغل على البوابة بس، ولو الخانة مش ظاهرة في الصفحة مبيعملش حاجة.\n  const TXN_RX = /رقم\\s*المعاملة/;\n  function txnOk(el) {\n    return !!el && el.tagName === "INPUT" && !el.disabled && !el.readOnly &&\n      /^(text|search|number|tel|)$/i.test(el.getAttribute("type") || "") && el.getClientRects().length > 0;\n  }\n  function findTxnInput() {\n    const inputs = Array.from(document.querySelectorAll("input"));\n    for (const el of inputs) {\n      const t = [el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("title")].join(" ");\n      if (TXN_RX.test(t) && txnOk(el)) return el;\n    }\n    const labs = Array.from(document.querySelectorAll("label,span,div,p,td,th,legend,mat-label,h1,h2,h3,h4,h5,h6")).filter((e) => {\n      const t = (e.textContent || "").trim();\n      if (!t || t.length > 30 || !TXN_RX.test(t)) return false;\n      for (const k of e.children) if (TXN_RX.test(k.textContent || "")) return false; // أعمق عنصر بس\n      return true;\n    });\n    for (const lab of labs) {\n      if (lab.tagName === "LABEL" && lab.htmlFor) {\n        const el = document.getElementById(lab.htmlFor);\n        if (txnOk(el)) return el;\n      }\n      let box = lab.parentElement;\n      for (let up = 0; box && up < 5; up++, box = box.parentElement) {\n        const hit = Array.from(box.querySelectorAll("input")).find((el) =>\n          txnOk(el) && (lab.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));\n        if (hit) return hit;\n      }\n    }\n    return null;\n  }\n  function focusTxn(force) {\n    const el = findTxnInput();\n    if (!el) return false;\n    const a = document.activeElement;\n    if (!force && a && a !== el && a !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;\n    try { el.focus(); } catch (_) {}\n    try { el.select(); } catch (_) {}\n    txnFresh = true;\n    return true;\n  }\n  // v2.9.13: لوحة أرقام المعاملة في الشريط. أول رقم بعد الرجوع للبوابة بيمسح الرقم القديم،\n  // ⌫ يمسح آخر رقم، 🗑 يحدد الخانة كلها ويمسحها، ↵ = Enter. الخانة بتفضل جاهزة للكيبورد العادي.\n  let txnFresh = false;\n  // v2.9.15: أي رقم من الكيبورد وانت مش في خانة كتابة → بيروح لخانة «رقم المعاملة» على طول (والرقم القديم بيتمسح)\n  function isTypingEl(a) {\n    return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));\n  }\n  document.addEventListener("keydown", (e) => {\n    if (!e.isTrusted) return;\n    if (location.hostname === PORTAL_HOST && /^[0-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey &&\n        !isTypingEl(document.activeElement) && findTxnInput()) {\n      e.preventDefault();\n      e.stopPropagation();\n      txnFresh = true;\n      keypadPress(e.key);\n      return;\n    }\n    txnFresh = false;\n  }, true);\n  document.addEventListener("mousedown", (e) => { if (e.isTrusted) txnFresh = false; }, true);\n  function txnSet(el, v, caret) {\n    try {\n      const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");\n      if (d && d.set) d.set.call(el, v); else el.value = v;\n    } catch (_) { el.value = v; }\n    try { el.setSelectionRange(caret, caret); } catch (_) {}\n    el.dispatchEvent(new Event("input", { bubbles: true }));\n    el.dispatchEvent(new Event("change", { bubbles: true }));\n  }\n  function keypadPress(k) {\n    if (location.hostname !== PORTAL_HOST) return false;\n    const el = findTxnInput();\n    if (!el) return false;\n    try { window.focus(); } catch (_) {}\n    try { el.focus(); } catch (_) {}\n    const v = String(el.value || "");\n    let a = v.length, b = v.length;\n    try { if (typeof el.selectionStart === "number") { a = el.selectionStart; b = el.selectionEnd; } } catch (_) {}\n    const all = v.length > 0 && a === 0 && b === v.length;\n    if (/^[0-9]$/.test(k)) {\n      if (txnFresh || all) txnSet(el, k, 1);\n      else txnSet(el, v.slice(0, a) + k + v.slice(b), a + 1);\n    } else if (k === "back") {\n      if (txnFresh || all) txnSet(el, "", 0);\n      else if (a !== b) txnSet(el, v.slice(0, a) + v.slice(b), a);\n      else if (a > 0) txnSet(el, v.slice(0, a - 1) + v.slice(a), a - 1);\n    } else if (k === "clear") {\n      try { el.select(); } catch (_) {}\n      txnSet(el, "", 0);\n    } else if (k === "enter") {\n      const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };\n      const e1 = new KeyboardEvent("keydown", o);\n      el.dispatchEvent(e1);\n      const e2 = new KeyboardEvent("keypress", o);\n      el.dispatchEvent(e2);\n      const e3 = new KeyboardEvent("keyup", o);\n      el.dispatchEvent(e3);\n      if (!e1.defaultPrevented && !e2.defaultPrevented && !e3.defaultPrevented && el.form) {\n        try { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); } catch (_) {}\n      }\n    } else return false;\n    txnFresh = false;\n    return true;\n  }\n  let txnTimer = null;\n  function focusTxnSoon(force) {\n    if (location.hostname !== PORTAL_HOST) return;\n    if (txnTimer) clearInterval(txnTimer);\n    let n = 0;\n    const tick = () => {\n      if (document.hidden || focusTxn(force) || ++n >= 24) { clearInterval(txnTimer); txnTimer = null; }\n    };\n    txnTimer = setInterval(tick, 250);\n    tick();\n  }\n  if (location.hostname === PORTAL_HOST) {\n    document.addEventListener("visibilitychange", () => { if (!document.hidden) focusTxnSoon(true); });\n    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => focusTxnSoon(false));\n    else focusTxnSoon(false);\n  }\n  // A2R v2.9.12: لستة أرقام الدخول اتنقلت لملف login_ids.js (بيشتغل في كل إطارات البوابة).\n})();\n', 'theme_boot.js': '// v2.9.9: ألوان البرنامج المحفوظة من آخر مرة بتتحط قبل ما الشريط يترسم (عشان مايظهرش بالألوان القديمة لحظة)\n(function () {\n  try {\n    const raw = localStorage.getItem("a2r_theme_vars");\n    if (!raw) return;\n    const v = JSON.parse(raw);\n    const st = document.documentElement.style;\n    for (const k in v) if (/^--[a-z0-9-]+$/.test(k)) st.setProperty(k, String(v[k]));\n    if (v["--scheme"]) document.documentElement.style.colorScheme = v["--scheme"];\n    document.documentElement.classList.add("themed");\n  } catch (_) {}\n})();\n', 'login_ids.js': '// A2R SYSTEM v2.9.12: لستة أرقام الدخول للبوابة (بدل قايمة كروم اللي مش بتحفظ الجديد).\n// بتشتغل في كل إطارات صفحة البوابة (لو الدخول جوه iframe)، وبتلاقي خانة الدخول حتى لو\n// خانة الباسورد مش type=password أو الكلام مكتوب جوه الخانة نفسها، وزرار الدخول ممكن يكون أي عنصر.\n// الرقم بيتحفظ لوحده بعد ما الدخول ينجح بس (خانات الدخول تختفي). بتتحفظ على نفس الجهاز بس.\n(function a2rLoginIds() {\n  const PORTAL_HOST = "192.168.235.50";\n  if (location.hostname !== PORTAL_HOST) return;\n  if (window.__a2rLoginIdsLoaded) return;\n  window.__a2rLoginIdsLoaded = true;\n  const KEY_IDS = "a2r_login_ids";\n  const KEY_PEND = "a2r_login_pending";\n  const MAX_IDS = 60;\n  const PEND_MS = 90000;\n  let lang = "ar";\n  let ids = [];\n  let box = null, field = null, hi = -1, shown = [];\n  const L = (ar, en) => (lang === "en" ? en : ar);\n  const PASS_RE = /pass|pwd|كلمة|الس[رّ]|المرور/i;\n  const USER_RE = /user|login|uname|usr|account|المستخدم|اسم|الدخول|رقم/i;\n  const LABEL_RE = /^\\s*(اسم المستخدم|كلمة (ال)?(مرور|سر)|user ?name|password|login)\\s*$/i;\n\n  // مسار الإطار من فوق (عشان الحفظ بعد التحميل يحصل من نفس الإطار اللي كان فيه الدخول بس)\n  function framePath() {\n    try {\n      const p = [];\n      let w = window;\n      while (w !== w.parent) {\n        const par = w.parent;\n        let idx = -1;\n        for (let i = 0; i < par.frames.length; i++) if (par.frames[i] === w) { idx = i; break; }\n        p.unshift(idx);\n        w = par;\n      }\n      return p.join(".");\n    } catch (_) { return "?"; }\n  }\n  const FP = framePath();\n\n  function load(cb) {\n    try {\n      chrome.storage.local.get({ [KEY_IDS]: [], a2r_lang: "ar" }, (res) => {\n        if (!chrome.runtime.lastError && res) {\n          if (Array.isArray(res[KEY_IDS])) ids = res[KEY_IDS].map(String);\n          lang = res.a2r_lang === "en" ? "en" : "ar";\n        }\n        if (cb) cb();\n      });\n    } catch (_) { if (cb) cb(); }\n  }\n  function save() { try { chrome.storage.local.set({ [KEY_IDS]: ids.slice(0, MAX_IDS) }); } catch (_) {} }\n  try {\n    chrome.storage.onChanged.addListener((ch, area) => {\n      if (area !== "local") return;\n      if (ch.a2r_lang) lang = ch.a2r_lang.newValue === "en" ? "en" : "ar";\n      if (ch[KEY_IDS]) { ids = (ch[KEY_IDS].newValue || []).map(String); if (box && box.style.display !== "none") render(); }\n    });\n  } catch (_) {}\n  function cleanVal(v) {\n    v = String(v || "").trim();\n    return LABEL_RE.test(v) ? "" : v;\n  }\n  function addId(v) {\n    v = cleanVal(v);\n    if (!v || v.length < 3 || v.length > 40) return;\n    ids = [v].concat(ids.filter((x) => x !== v)).slice(0, MAX_IDS);\n    save();\n  }\n  function removeId(v) { ids = ids.filter((x) => x !== v); save(); }\n\n  function vis(el) { return !!el && !el.disabled && el.getClientRects().length > 0; }\n  function attrs(el) {\n    return [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"),\n      el.getAttribute("autocomplete"), el.getAttribute("title"), el.className,\n      el.defaultValue].filter(Boolean).join(" ");\n  }\n  function textLike(el) { return /^(text|number|tel|email|)$/i.test(el.getAttribute("type") || ""); }\n  function inputs() { return Array.from(document.querySelectorAll("input")).filter(vis); }\n  function findPass() {\n    const all = inputs();\n    return all.find((el) => (el.type || "").toLowerCase() === "password") ||\n      all.find((el) => textLike(el) && PASS_RE.test(attrs(el))) || null;\n  }\n  function findUser() {\n    const all = inputs().filter(textLike);\n    const pw = findPass();\n    const cand = all.filter((el) => el !== pw);\n    if (pw) {\n      let best = null;\n      for (const el of cand) if (el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) best = el;\n      if (best) return best;\n    }\n    return cand.find((el) => USER_RE.test(attrs(el)) && !PASS_RE.test(attrs(el))) || null;\n  }\n  function loginShown() { return !!findPass(); }\n\n  function setVal(el, v) {\n    try {\n      const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");\n      if (d && d.set) d.set.call(el, v); else el.value = v;\n    } catch (_) { el.value = v; }\n    el.dispatchEvent(new Event("input", { bubbles: true }));\n    el.dispatchEvent(new Event("change", { bubbles: true }));\n  }\n  function ensureBox() {\n    if (box) return;\n    const host = document.createElement("div");\n    host.id = "a2r-login-ids-host";\n    host.style.cssText = "position:fixed;z-index:2147483646;left:0;top:0;width:0;height:0;";\n    const sh = host.attachShadow({ mode: "open" });\n    sh.innerHTML = \'<style>\' +\n      \'.b{position:fixed;display:none;min-width:200px;max-height:300px;overflow:auto;background:#1f2328;color:#fff;\' +\n      \'border:1px solid #444;border-radius:8px;box-shadow:0 6px 22px rgba(0,0,0,.45);font:15px Segoe UI,Tahoma,Arial,sans-serif;direction:rtl}\' +\n      \'.r{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}\' +\n      \'.r.h,.r:hover{background:#2f6feb}\' +\n      \'.t{flex:1;direction:ltr;text-align:right}\' +\n      \'.x{border:0;background:transparent;color:#bbb;font-size:15px;cursor:pointer;padding:0 4px}\' +\n      \'.x:hover{color:#ff6b6b}\' +\n      \'.a{color:#7ee787;border-top:1px solid #333}\' +\n      \'.e{color:#999;padding:8px 12px;font-size:13px}\' +\n      \'</style><div class="b"></div>\';\n    (document.body || document.documentElement).appendChild(host);\n    box = sh.querySelector(".b");\n    box.addEventListener("mousedown", (e) => { e.preventDefault(); e.stopPropagation(); });\n  }\n  function place() {\n    if (!field || !box) return;\n    const r = field.getBoundingClientRect();\n    box.style.top = Math.round(r.bottom + 4) + "px";\n    box.style.left = Math.round(r.left) + "px";\n    box.style.width = Math.max(200, Math.round(r.width)) + "px";\n  }\n  function render() {\n    ensureBox();\n    const q = cleanVal(field && field.value);\n    shown = ids.filter((x) => !q || x.indexOf(q) !== -1);\n    if (hi >= shown.length) hi = shown.length - 1;\n    box.innerHTML = "";\n    shown.forEach((v, i) => {\n      const r = document.createElement("div");\n      r.className = "r" + (i === hi ? " h" : "");\n      const t = document.createElement("span"); t.className = "t"; t.textContent = v;\n      const x = document.createElement("button"); x.className = "x"; x.textContent = "✕";\n      x.title = L("امسح الرقم ده من اللستة", "Remove this number");\n      x.addEventListener("click", (e) => { e.stopPropagation(); removeId(v); render(); });\n      r.appendChild(t); r.appendChild(x);\n      r.addEventListener("click", () => pick(v));\n      box.appendChild(r);\n    });\n    if (q.length >= 3 && ids.indexOf(q) === -1) {\n      const a = document.createElement("div");\n      a.className = "r a";\n      a.textContent = L("＋ احفظ الرقم ده: ", "＋ Save this number: ") + q;\n      a.addEventListener("click", () => { addId(q); render(); });\n      box.appendChild(a);\n    }\n    if (!box.children.length) {\n      if (!ids.length) {\n        const e = document.createElement("div"); e.className = "e";\n        e.textContent = L("مفيش أرقام محفوظة — اكتب الرقم وادخل وهيتحفظ لوحده", "No saved numbers yet — type one and log in");\n        box.appendChild(e);\n      } else { hide(); return; }\n    }\n    place();\n    box.style.display = "block";\n  }\n  function hide() { if (box) box.style.display = "none"; hi = -1; }\n  function pick(v) {\n    if (!field) return;\n    setVal(field, v);\n    hide();\n    const pw = findPass();\n    if (pw) { try { pw.focus(); } catch (_) {} }\n  }\n\n  let pollT = null;\n  function commitIfIn(onlyThisFrame) {\n    try {\n      chrome.storage.local.get({ [KEY_PEND]: null }, (res) => {\n        const p = res && res[KEY_PEND];\n        if (!p || !p.v) return;\n        if (onlyThisFrame && p.f !== FP) return;\n        if (Date.now() - (p.t || 0) > PEND_MS) { chrome.storage.local.remove(KEY_PEND); return; }\n        if (!loginShown()) { chrome.storage.local.remove(KEY_PEND); load(() => addId(p.v)); }\n      });\n    } catch (_) {}\n  }\n  function remember() {\n    const u = findUser();\n    const v = cleanVal(u && u.value);\n    if (!v) return;\n    try { chrome.storage.local.set({ [KEY_PEND]: { v, t: Date.now(), f: FP } }); } catch (_) {}\n    if (pollT) clearInterval(pollT);\n    const t0 = Date.now();\n    pollT = setInterval(() => {\n      if (Date.now() - t0 > PEND_MS) { clearInterval(pollT); pollT = null; return; }\n      if (!loginShown()) { clearInterval(pollT); pollT = null; commitIfIn(false); }\n    }, 500);\n  }\n  function bind(el) {\n    if (!el || el.__a2rIds) return;\n    el.__a2rIds = true;\n    try { el.setAttribute("autocomplete", "off"); } catch (_) {}\n    const open = () => { field = el; hi = -1; render(); };\n    el.addEventListener("focus", open);\n    el.addEventListener("click", open);\n    el.addEventListener("input", open);\n    el.addEventListener("blur", () => setTimeout(hide, 150));\n    el.addEventListener("keydown", (e) => {\n      const isOpen = box && box.style.display !== "none";\n      if (e.key === "ArrowDown" && isOpen && shown.length) { hi = (hi + 1) % shown.length; render(); e.preventDefault(); }\n      else if (e.key === "ArrowUp" && isOpen && shown.length) { hi = hi <= 0 ? shown.length - 1 : hi - 1; render(); e.preventDefault(); }\n      else if (e.key === "Enter" && isOpen && hi >= 0 && shown[hi]) { pick(shown[hi]); e.preventDefault(); e.stopImmediatePropagation(); }\n      else if (e.key === "Escape") hide();\n    }, true);\n  }\n  // وقت الدخول: Enter، أو ضغط على أي حاجة غير الخانات نفسها (زرار الدخول ممكن يكون div أو صورة)\n  document.addEventListener("keydown", (e) => { if (e.key === "Enter" && loginShown()) remember(); }, true);\n  document.addEventListener("mousedown", (e) => {\n    const t = e.target;\n    if (!t || (t.tagName === "INPUT" && textLike(t)) || t.id === "a2r-login-ids-host") return;\n    if (loginShown()) remember();\n  }, true);\n  document.addEventListener("submit", () => remember(), true);\n  window.addEventListener("scroll", () => place(), true);\n  window.addEventListener("resize", () => place());\n\n  function start() {\n    load(() => {\n      // صفحة جديدة في نفس الإطار: لو مفيهاش خانات دخول يبقى الدخول نجح → احفظ.\n      // لو صفحة الدخول رجعت → الدخول فشل → امسح الرقم المستني.\n      setTimeout(() => {\n        try {\n          chrome.storage.local.get({ [KEY_PEND]: null }, (res) => {\n            const p = res && res[KEY_PEND];\n            if (!p || p.f !== FP) return;\n            if (loginShown()) chrome.storage.local.remove(KEY_PEND);\n            else commitIfIn(true);\n          });\n        } catch (_) {}\n      }, 1500);\n      const scan = () => { const u = findUser(); if (u) bind(u); };\n      scan();\n      let t = null;\n      try { new MutationObserver(() => { if (!t) t = setTimeout(() => { t = null; scan(); }, 400); }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class"] }); } catch (_) {}\n      setInterval(scan, 2000);\n    });\n  }\n  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);\n  else start();\n})();\n', 'txn_rows.js': '// A2R — رقم المعاملة من جدول نتايج البوابة\n// بيقرا الكلام بس من الجدول اللي البوابة عارضاه (اللوحة / الشاسيه / موتور / الحالة) وبيبعته للبرنامج في الخلفية.\n// مابيغيّرش أي حاجة في الصفحة ومابيوقفهاش، ولو أي حاجة فشلت بيسكت.\n// v2.9.23 — قراية جدول البوابة بتتحمل التكبير/التصغير وضيق الصفحة (طلب أحمد 2026-12-09):\n// العمود بيتعرف بمكانه الحقيقي (colspan / عناوين مستخبية / عنوان في جدول منفصل فوق جدول الصفوف)،\n// الخانة المستخبية بتتقرا عادي، ولو خانة طلعت فاضية بندور عليها في الصف الصغير اللي بيتفتح تحت العربية\n// (child row) أو في «العنوان: القيمة» جوه نفس الصف. مابنخترعش أي قيمة، ومابنقراش «رقم الدفع الالكتروني» خالص.\n(() => {\n  "use strict";\n  if (location.hostname !== "192.168.235.50") return;\n  if (window.__a2rTbl) return;\n  const toLatin = (s) => String(s || "").replace(/[٠-٩۰-۹]/g, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  // نفس ترتيب ومعنى الإصدارات اللي فاتت\n  const KEYS = [\n    ["chassis", /الشاسي/], ["motor", /موتور/], ["plate", /اللوح/], ["status", /الحال[ةه]/],\n    ["name", /الاسم|المالك|المؤمن/], ["make", /مارك/], ["model", /طراز/],\n  ];\n  const BAD_LABEL = /الدفع\\s*الال?كترون/;   // عمره ما يتقرا\n  function keyOfLabel(t, taken) {\n    t = clean(t);\n    if (!t || t.length > 40 || BAD_LABEL.test(t)) return null;\n    for (const [k, rx] of KEYS) if (!(taken && taken[k] !== undefined) && rx.test(t)) return k;\n    return null;\n  }\n  const span = (c) => Math.max(1, Math.min(50, Number(c && c.colSpan) || 1));\n\n  function labelHits(tr) {\n    let n = 0;\n    for (const c of tr.cells) if (keyOfLabel(c.textContent)) n++;\n    return n;\n  }\n  function headerRows(table) {\n    if (!table) return [];\n    if (table.tHead && table.tHead.rows.length) return Array.from(table.tHead.rows);\n    const r0 = table.rows && table.rows[0];\n    if (r0 && (r0.querySelector("th") || labelHits(r0) >= 2)) return [r0];\n    return [];\n  }\n  // عنوان كل عمود بمكانه الحقيقي (آخر صف عناوين بيكسب)\n  function colLabels(rows) {\n    const grid = [];\n    rows.forEach((tr, r) => {\n      grid[r] = grid[r] || [];\n      let c = 0;\n      for (const cell of tr.cells) {\n        while (grid[r][c] !== undefined) c++;\n        const cs = span(cell), rs = Math.max(1, Math.min(10, Number(cell.rowSpan) || 1));\n        const t = clean(cell.textContent);\n        for (let i = 0; i < rs; i++) {\n          grid[r + i] = grid[r + i] || [];\n          for (let j = 0; j < cs; j++) grid[r + i][c + j] = j === 0 ? t : "";\n        }\n        c += cs;\n      }\n    });\n    const last = grid[rows.length - 1] || [];\n    const out = [];\n    for (let c = 0; c < last.length; c++) {\n      let t = "";\n      for (let r = rows.length - 1; r >= 0 && !t; r--) t = (grid[r] && grid[r][c]) || "";\n      out.push(t);\n    }\n    return out;\n  }\n  function mapLabels(labels) {\n    const idx = {};\n    for (let i = 0; i < labels.length; i++) {\n      const k = keyOfLabel(labels[i], idx);\n      if (k) idx[k] = i;\n    }\n    return idx;\n  }\n  // جدول الصفوف من غير عناوين (scroll): العناوين في جدول تاني فوقه\n  function externalHeader(table) {\n    try {\n      const sc = table.closest(".dataTables_scroll, .dt-scroll, .dataTables_wrapper, .dt-container");\n      if (sc) {\n        for (const t of sc.querySelectorAll("table")) {\n          if (t === table) continue;\n          const hr = headerRows(t);\n          if (hr.length) { const idx = mapLabels(colLabels(hr)); if (idx.chassis !== undefined && idx.motor !== undefined) return { rows: hr, idx }; }\n        }\n      }\n      let n = table;\n      for (let up = 0; n && up < 3; up++, n = n.parentElement) {\n        let p = n.previousElementSibling;\n        for (let k = 0; p && k < 3; k++, p = p.previousElementSibling) {\n          const t = p.tagName === "TABLE" ? p : p.querySelector && p.querySelector("table");\n          if (!t || t === table) continue;\n          const hr = headerRows(t);\n          if (!hr.length) continue;\n          const idx = mapLabels(colLabels(hr));\n          if (idx.chassis !== undefined && idx.motor !== undefined) return { rows: hr, idx };\n        }\n      }\n    } catch (_) {}\n    return null;\n  }\n  const _hdrCache = new WeakMap();\n  // { idx, width, own } أو null\n  function headerFor(table) {\n    if (!table) return null;\n    const hit = _hdrCache.get(table);\n    if (hit && Date.now() - hit.t < 1500) return hit.h;\n    let h = null, weak = null;\n    const hr = headerRows(table);\n    if (hr.length) {\n      const labels = colLabels(hr);\n      const idx = mapLabels(labels);\n      if (idx.chassis !== undefined && idx.motor !== undefined) h = { idx, width: labels.length, own: hr };\n      else if (Object.keys(idx).length >= 2) weak = { idx, width: labels.length, own: hr, weak: true };\n    }\n    if (!h) {\n      const ex = externalHeader(table);\n      if (ex) h = { idx: ex.idx, width: colLabels(ex.rows).length, own: [] };\n    }\n    // عمودين الشاسيه والموتور اتشالوا من العناوين (الصفحة ضيقة): الجدول بيتحسب بس لو صفوفه\n    // فيها الشاسيه أو الموتور في الصف الصغير اللي تحتها أو «العنوان: القيمة»\n    if (!h && weak) h = weak;\n    _hdrCache.set(table, { t: Date.now(), h });\n    return h;\n  }\n  function isChildRow(tr) {\n    if (!tr || !tr.cells) return false;\n    if (tr.classList && (tr.classList.contains("child") || tr.classList.contains("detail-view") || tr.classList.contains("footable-detail-row"))) return true;\n    if (tr.querySelector(".dtr-details, .dtr-title")) return true;\n    return tr.cells.length === 1 && span(tr.cells[0]) >= 3;\n  }\n  function parentRow(tr) {\n    let p = tr;\n    for (let i = 0; p && i < 3 && isChildRow(p); i++) p = p.previousElementSibling;\n    return p && !isChildRow(p) ? p : tr;\n  }\n  function childOf(tr) {\n    const n = tr && tr.nextElementSibling;\n    return n && isChildRow(n) ? n : null;\n  }\n  function dataRows(table, h) {\n    const own = new Set((h && h.own) || []);\n    const out = [];\n    const bodies = table.tBodies && table.tBodies.length ? Array.from(table.tBodies) : [table];\n    for (const b of bodies) {\n      for (const r of b.rows) {\n        if (own.has(r)) continue;\n        if (r.parentElement && r.parentElement.tagName === "THEAD") continue;\n        if (!r.cells || r.cells.length < 3 || r.querySelector("th") || isChildRow(r)) continue;\n        if (h && h.weak) { const c = readRow(r, h); if (!c.chassis && !c.motor) continue; }\n        out.push(r);\n      }\n    }\n    return out;\n  }\n  function cellText(cell) {\n    if (!cell) return "";\n    let t = clean(cell.textContent);\n    if (!t) {\n      const inp = cell.querySelector && cell.querySelector("input, select, textarea");\n      if (inp && inp.type !== "hidden" && inp.type !== "password") t = clean(inp.value);\n    }\n    // نص متقصوص «…» والكامل في title\n    if (/(…|\\.\\.\\.)$/.test(t)) {\n      const full = clean(cell.getAttribute("title") || cell.getAttribute("data-original-title") || "");\n      if (full && full.length > t.length - 1) t = full;\n    }\n    return t;\n  }\n  function positions(tr) {\n    const out = [];\n    let c = 0;\n    for (const cell of tr.cells) { out[c] = cell; c += span(cell); }\n    return { cells: out, width: c };\n  }\n  const VALID = {\n    chassis: (v) => /^(?=.*\\d)[A-Z0-9]{5,}$/.test(clean(v).toUpperCase().replace(/[^0-9A-Z]/g, "")),\n    motor: (v) => /^(?=.*\\d)[A-Z0-9]{3,}$/.test(clean(v).toUpperCase().replace(/[^0-9A-Z]/g, "")),\n  };\n  // عنوان/قيمة جوه عنصر (الصف الصغير اللي تحت العربية، أو كارت)\n  function pairsIn(el, out) {\n    if (!el || !el.querySelectorAll) return out;\n    const put = (lab, val) => {\n      const k = keyOfLabel(lab);\n      const v = clean(val);\n      if (k && v && out[k] === undefined && !BAD_LABEL.test(v)) out[k] = v;\n    };\n    for (const t of el.querySelectorAll(".dtr-title, .title, dt, [data-label], [data-title], [data-th]")) {\n      if (t.hasAttribute && (t.hasAttribute("data-label") || t.hasAttribute("data-title") || t.hasAttribute("data-th"))) {\n        put(t.getAttribute("data-label") || t.getAttribute("data-title") || t.getAttribute("data-th"), cellText(t));\n        continue;\n      }\n      let v = t.nextElementSibling;\n      if (t.classList && t.classList.contains("dtr-title")) {\n        const li = t.parentElement;\n        v = (li && li.querySelector(".dtr-data")) || v;\n      }\n      if (v) put(t.textContent, v.textContent);\n    }\n    // صفوف جدول جوه الصف الصغير: <th>العنوان</th><td>القيمة</td>\n    for (const tr of el.querySelectorAll("tr")) {\n      if (tr.cells && tr.cells.length === 2) put(tr.cells[0].textContent, tr.cells[1].textContent);\n    }\n    return out;\n  }\n  // «الشاسيه: XXXX» في نص عادي — للشاسيه والموتور واللوحة بس، ولازم تبقى قيمة واحدة بس\n  const TXT_RX = {\n    chassis: /الشاسي[هة]?\\s*[:：]\\s*([A-Za-z0-9][A-Za-z0-9\\- ]{3,30}[A-Za-z0-9])/g,\n    motor: /موتور\\s*[:：]\\s*([A-Za-z0-9][A-Za-z0-9\\-\\/ ]{1,30}[A-Za-z0-9])/g,\n    plate: /اللوح[ةه]\\s*[:：]\\s*([\\u0621-\\u064A](?:[\\u0621-\\u064A ]{0,10})\\s*[-–]?\\s*\\d{1,5})/g,\n  };\n  function textFill(car, el) {\n    if (!el) return car;\n    const s = clean(el.textContent || "");\n    if (!s || s.length > 8000) return car;\n    for (const k of Object.keys(TXT_RX)) {\n      if (car[k]) continue;\n      const vals = new Set();\n      TXT_RX[k].lastIndex = 0;\n      let m;\n      while ((m = TXT_RX[k].exec(s)) && vals.size < 3) vals.add(clean(m[1]));\n      if (vals.size === 1) {\n        const v = Array.from(vals)[0];\n        if (k === "plate" || VALID[k](v)) car[k] = v.slice(0, 60);\n      }\n    }\n    return car;\n  }\n  const LIM = { plate: 60, name: 80, chassis: 60, motor: 60, make: 60, model: 60, status: 2000 };\n  // كل بيانات الصف — الفاضي بيفضل فاضي\n  function readRow(tr, h) {\n    const car = { plate: "", name: "", chassis: "", motor: "", make: "", model: "", status: "" };\n    if (!tr || !h) return car;\n    tr = parentRow(tr);\n    const idx = h.idx;\n    const pos = positions(tr);\n    // 1) data-label على الخانة نفسها (مستقل عن المكان)\n    const lab = {};\n    for (const cell of tr.cells) {\n      const a = cell.getAttribute && (cell.getAttribute("data-label") || cell.getAttribute("data-title") || cell.getAttribute("data-th"));\n      const k = a && keyOfLabel(a, lab);\n      if (k) lab[k] = cellText(cell);\n    }\n    // 2) المكان الحقيقي للعمود؛ لو عدد الأعمدة مختلف بنجرب إزاحة صغيرة وناخد اللي الشاسيه والموتور فيها سليمين\n    let off = 0, posOk = true;\n    if (pos.width !== h.width) {\n      posOk = false;\n      const d = pos.width - h.width;\n      for (const o of Array.from(new Set([0, d, -d])).filter((x) => Math.abs(x) <= 2)) {\n        const c = pos.cells[idx.chassis + o], m = pos.cells[idx.motor + o];\n        if (c && m && VALID.chassis(cellText(c)) && VALID.motor(cellText(m))) { off = o; posOk = true; break; }\n      }\n    }\n    for (const k of Object.keys(car)) {\n      let v = lab[k] || "";\n      if (!v && posOk && idx[k] !== undefined) v = cellText(pos.cells[idx[k] + off]);\n      car[k] = v;\n    }\n    // 3) الصف الصغير اللي بيتفتح تحت العربية + «عنوان/قيمة» جوه الصف\n    const ch = childOf(tr);\n    const pr = {};\n    if (ch) pairsIn(ch, pr);\n    pairsIn(tr, pr);\n    for (const k of Object.keys(car)) if (!car[k] && pr[k]) car[k] = pr[k];\n    // 4) «الشاسيه: …» نص عادي في الصف أو الصف الصغير\n    textFill(car, tr);\n    if (ch) textFill(car, ch);\n    for (const k of Object.keys(car)) car[k] = String(car[k] || "").slice(0, LIM[k]);\n    return car;\n  }\n  function fullText(tr) {\n    tr = parentRow(tr);\n    const ch = childOf(tr);\n    return (tr.textContent || "") + " " + ((ch && ch.textContent) || "");\n  }\n  window.__a2rTbl = { toLatin, clean, headerFor, dataRows, readRow, parentRow, childOf, isChildRow, fullText, textFill, VALID };\n})();\n\n(() => {\n  "use strict";\n  const PORTAL_HOST = "192.168.235.50";\n  if (location.hostname !== PORTAL_HOST) return;\n  if (window.__a2rTxnRows) return;\n  window.__a2rTxnRows = true;\n\n  const TXN_RX = /رقم\\s*المعامل[ةه]\\s*[:：]?\\s*\\(?\\s*(\\d{5,15})/;\n  const AR_DIGITS = /[٠-٩۰-۹]/g;\n  const toLatin = (s) => String(s || "").replace(AR_DIGITS, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  const sent = new Set();\n\n  // v2.9.23: القراية من __a2rTbl (بتتحمل التكبير/التصغير). الصف اللي فيه «رقم المعاملة» بس اللي بيتبعت.\n  let emptyNoted = 0;\n  function scan() {\n    const TB = window.__a2rTbl;\n    if (!TB) return;\n    const out = [];\n    let empty = 0;\n    let tables;\n    try { tables = document.querySelectorAll("table"); } catch (_) { return; }\n    for (const table of tables) {\n      const h = TB.headerFor(table);\n      if (!h) continue;\n      for (const row of TB.dataRows(table, h)) {\n        const car = TB.readRow(row, h);\n        const m = (car.status && TXN_RX.exec(toLatin(car.status).replace(/\\s+/g, " "))) ||\n            TXN_RX.exec(toLatin(TB.fullText(row)).replace(/\\s+/g, " "));\n        if (!m) continue;\n        const rec = { txn: m[1], chassis: car.chassis.slice(0, 60), motor: car.motor.slice(0, 60), plate: car.plate.slice(0, 60) };\n        if (!rec.chassis && !rec.motor) { empty++; continue; }\n        const key = rec.txn + "|" + rec.chassis + "|" + rec.motor;\n        if (sent.has(key)) continue;\n        sent.add(key);\n        out.push(rec);\n        if (out.length >= 50) break;\n      }\n    }\n    // v2.9.23: لقينا رقم معاملة بس الشاسيه والموتور فاضيين ← تنبيه صغير في الشريط (مابيوقفش حاجة)\n    if (empty && Date.now() - emptyNoted > 60000) {\n      emptyNoted = Date.now();\n      try { chrome.runtime.sendMessage({ type: "A2R_READ_WARN", kind: "txn" }).catch(() => {}); } catch (_) {}\n    }\n    if (!out.length) return;\n    try { chrome.runtime.sendMessage({ type: "A2R_TXN_ROWS", rows: out }).catch(() => {}); } catch (_) {}\n  }\n\n  let timer = null;\n  const later = () => {\n    if (timer) return;\n    timer = setTimeout(() => {\n      timer = null;\n      if (window.requestIdleCallback) requestIdleCallback(() => { try { scan(); } catch (_) {} }, { timeout: 1500 });\n      else { try { scan(); } catch (_) {} }\n    }, 700);\n  };\n  const start = () => {\n    later();\n    try { new MutationObserver(later).observe(document.documentElement, { childList: true, subtree: true }); } catch (_) {}\n  };\n  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);\n  else start();\n})();\n\n// v2.9.17 — شاشة «دفع قسط التأمين»: لما الموظف يدوس «دفع» بنقرا المبلغ + بيانات العربية من الجدول اللي ورا الشاشة\n// + الوحدة من راس الصفحة، ونبعتهم للبرنامج (عشان لو الإيصال ماجاش المعاملة اليدوية تتملي لوحدها).\n// مابنقراش «رقم الدفع الالكتروني» خالص، ومابنغيّرش حاجة في الصفحة، ومابنوقفش الضغطة، ولو أي حاجة فشلت بنسكت.\n(() => {\n  "use strict";\n  if (location.hostname !== "192.168.235.50") return;\n  if (window.__a2rPayPending) return;\n  window.__a2rPayPending = true;\n\n  const toLatin = (s) => String(s || "").replace(/[٠-٩۰-۹]/g, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  const AMT_RX = /قسط\\s*الت[أا]م[يى]ن\\s*[:：]?\\s*([0-9][0-9,]*(?:[.٫][0-9]{1,2})?)/;\n  let lastRow = null;\n  let lastSent = { k: "", t: 0 };\n\n  // v2.9.23: نفس القراية المشتركة (__a2rTbl) — بتتحمل التكبير/التصغير وضيق الصفحة\n  const TB = () => window.__a2rTbl;\n  const EMPTY_CAR = () => ({ plate: "", name: "", chassis: "", motor: "", make: "", model: "" });\n  const carOf = (c) => ({ plate: c.plate, name: c.name, chassis: c.chassis, motor: c.motor, make: c.make, model: c.model });\n\n  function pickCar(dlg) {\n    // الصف اللي الموظف داس عليه آخر مرة، وإلا الصف الوحيد في جدول النتايج\n    let car = null;\n    try {\n      const tb = TB();\n      if (tb && lastRow && lastRow.isConnected) {\n        const r = tb.parentRow(lastRow);\n        const h = tb.headerFor(r.closest("table"));\n        if (h) car = carOf(tb.readRow(r, h));\n      }\n      if (tb && !car) {\n        let only = null, n = 0;\n        for (const t of document.querySelectorAll("table")) {\n          const h = tb.headerFor(t);\n          if (!h) continue;\n          const rs = tb.dataRows(t, h);\n          n += rs.length;\n          if (rs.length === 1) only = carOf(tb.readRow(rs[0], h));\n        }\n        if (n === 1 && only) car = only;\n      }\n      // لو الشاسيه/الموتور/اللوحة لسه فاضيين: «العنوان: القيمة» في شاشة الدفع نفسها (قيمة واحدة بس)\n      if (tb && dlg) car = tb.textFill(car || EMPTY_CAR(), dlg);\n    } catch (_) {}\n    return car || EMPTY_CAR();\n  }\n\n  function unitText() {\n    try {\n      const m = /وحد[ةه]\\s*مرور\\s*[^\\n\\r|،,\\d:]{2,30}(?:\\s*\\d)?/.exec((document.body && document.body.innerText) || "");\n      return m ? clean(m[0]).slice(0, 60) : "";\n    } catch (_) { return ""; }\n  }\n\n  function isPayButton(el) {\n    if (!el) return null;\n    const b = el.closest && el.closest("button, input[type=button], input[type=submit], a, [role=button]");\n    if (!b) return null;\n    const t = clean(b.tagName === "INPUT" ? b.value : b.textContent);\n    return t === "دفع" ? b : null;\n  }\n\n  function dialogOf(b) {\n    let n = b;\n    for (let i = 0; n && i < 12; i++, n = n.parentElement) {\n      const t = n.textContent || "";\n      if (t.length > 6000) return null;\n      if (/قسط\\s*الت[أا]م[يى]ن/.test(t)) return n;\n    }\n    return null;\n  }\n\n  document.addEventListener("mousedown", (e) => {\n    try {\n      const r = e.target && e.target.closest && e.target.closest("tr");\n      if (r && r.closest("table") && !(r.parentElement && r.parentElement.tagName === "THEAD")) {\n        const t = r.closest("table");\n        const tb = TB();\n        if (tb && tb.headerFor(t)) lastRow = tb.parentRow(r);   // v2.9.23: الصف الصغير اللي تحت العربية ← العربية نفسها\n      }\n    } catch (_) {}\n  }, true);\n\n  document.addEventListener("click", (e) => {\n    try {\n      const b = isPayButton(e.target);\n      if (!b) return;\n      const dlg = dialogOf(b);\n      if (!dlg) return;\n      const m = AMT_RX.exec(toLatin(dlg.textContent).replace(/\\s+/g, " "));\n      if (!m) return;\n      const amount = m[1].replace(/,/g, "").replace("٫", ".");\n      const car = pickCar(dlg);\n      // v2.9.19: المدة التأمينية لو مكتوبة في نفس الشاشة (من - إلى) — لو مش مكتوبة بتفضل فاضية\n      const pm = /المد[ةه]\\s*(?:التأمين[يى][ةه]|التامين[يى][ةه])?\\s*[:：]?\\s*(\\d{4}-\\d{2}-\\d{2}|\\d{2}[-/]\\d{2}[-/]\\d{4})\\s*(?:-|–|إلى|الى|حتى)\\s*(\\d{4}-\\d{2}-\\d{2}|\\d{2}[-/]\\d{2}[-/]\\d{4})/.exec(toLatin(dlg.textContent).replace(/\\s+/g, " "));\n      const period = pm ? pm[1] + " - " + pm[2] : "";\n      const msg = { type: "A2R_PAY_PENDING", amount, plate: car.plate, name: car.name, chassis: car.chassis,\n                    motor: car.motor, make: car.make || "", model: car.model || "", period, unit: unitText(), ts: Date.now() };\n      const k = [amount, car.plate, car.chassis, car.motor].join("|");\n      if (k === lastSent.k && Date.now() - lastSent.t < 3000) return;\n      lastSent = { k, t: Date.now() };\n      chrome.runtime.sendMessage(msg).catch(() => {});\n      // v2.9.23: الشاسيه والموتور فاضيين ← تنبيه صغير في الشريط (القراية نفسها اتبعتت عادي)\n      if (!car.chassis && !car.motor) chrome.runtime.sendMessage({ type: "A2R_READ_WARN", kind: "pay" }).catch(() => {});\n    } catch (_) {}\n  }, true);\n})();\n'}
+_CHROME_EXT_TEXT_FILES = {'manifest.json': '{\n  "manifest_version": 3,\n  "name": "A2R SYSTEM",\n  "version": "2.9.25",\n  "description": "A2R SYSTEM - Persistent Slim Resizable Sidebar (170px) & Offline Traffic Portal Manager",\n  "permissions": [\n    "tabs",\n    "alarms",\n    "sidePanel",\n    "activeTab",\n    "scripting",\n    "storage",\n    "webRequest"\n  ],\n  "host_permissions": [\n    "http://127.0.0.1:47221/*",\n    "http://*/*",\n    "https://*/*"\n  ],\n  "action": {\n    "default_title": "A2R SYSTEM",\n    "default_icon": {\n      "16": "icons/icon16.png",\n      "48": "icons/icon48.png",\n      "128": "icons/icon128.png"\n    }\n  },\n  "side_panel": {\n    "default_path": "sidepanel.html"\n  },\n  "content_scripts": [\n    {\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ],\n      "js": [\n        "content_sidebar.js"\n      ],\n      "run_at": "document_start"\n    },\n    {\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ],\n      "js": [\n        "login_ids.js"\n      ],\n      "all_frames": true,\n      "run_at": "document_idle"\n    },\n    {\n      "matches": [\n        "http://192.168.235.50/*"\n      ],\n      "js": [\n        "txn_rows.js"\n      ],\n      "all_frames": true,\n      "run_at": "document_idle"\n    }\n  ],\n  "web_accessible_resources": [\n    {\n      "resources": [\n        "sidepanel.html",\n        "sidepanel.css",\n        "sidepanel.js",\n        "theme_boot.js",\n        "icons/*"\n      ],\n      "matches": [\n        "http://*/*",\n        "https://*/*"\n      ]\n    }\n  ],\n  "background": {\n    "service_worker": "background.js"\n  },\n  "icons": {\n    "16": "icons/icon16.png",\n    "48": "icons/icon48.png",\n    "128": "icons/icon128.png"\n  }\n}\n', 'background.js': '// A2R SYSTEM - Chrome Extension v2.9.9 (100% Offline)\n// v2.9.9: الشريط بياخد ألوان وشكل البرنامج (A2R SYSTEM v100) + اسم الإضافة A2R SYSTEM. الشغل نفسه زي 2.9.8 بالظبط.\n// v2.9.8: استلام كروم: أي PDF بيتفتح (من غير اعتماد على الاسم أو الرابط) + البرنامج بيرفض المكرر والقديم\n// v2.9.6: لغة الشريط بتتبع لغة البرنامج + أرقام الإجمالي والعمليات في النص\n// v2.9.5: آخر نشاط محفوظ في التخزين (كروم 115 بيقفل الخلفية بعد ~30 ثانية فكان العد بيتمسح)،\n//          تابات إيصالات البوابة (PDF) بتتقفل فعلاً لما تزيد عن الحد، وصفحات البوابة نفسها عمرها ما بتتقفل.\n// 1) Persistent resizable slim sidebar (132px) across ALL web tabs (state & width saved in chrome.storage.local)\n// 2) Auto-pin Traffic Portal tab & keep last 4 PDF receipt tabs\n// 3) 40-second IDLE auto-return to Traffic Portal (192.168.235.50)\n\nconst PORTAL_HOST = "192.168.235.50";\nconst DEFAULT_RECEIPT_LIMIT = 4;\nfunction receiptLimit(value) {\n  const n = Number(value);\n  return Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : DEFAULT_RECEIPT_LIMIT;\n}\nlet maxReceiptTabs = DEFAULT_RECEIPT_LIMIT;\nconst receiptLimitReady = new Promise(resolve => {\n  try {\n    chrome.storage.local.get({ a2r_receipt_limit: DEFAULT_RECEIPT_LIMIT }, res => {\n      maxReceiptTabs = receiptLimit(res.a2r_receipt_limit);\n      resolve();\n    });\n  } catch (_) { resolve(); }\n});\nchrome.storage.onChanged.addListener((changes, area) => {\n  if (area !== "local" || !changes.a2r_receipt_limit) return;\n  maxReceiptTabs = receiptLimit(changes.a2r_receipt_limit.newValue);\n  // Apply a changed cap to each window, preserving the existing exclusions.\n  chrome.tabs.query({}).then(tabs => {\n    for (const id of new Set(tabs.map(t => t.windowId))) maintainPinAndReceipts(id);\n  }).catch(() => {});\n});\nconst DEFAULT_IDLE_SEC = 30;   // v2.9.20: طلب أحمد 2026-12-08 — الافتراضي 30 ثانية (كان 40)\nlet idleReturnSec = DEFAULT_IDLE_SEC;\n// v2.9.20: مرة واحدة: لو الرجوع التلقائي لسه على الافتراضي القديم (40 أو مش متسجّل) ← يبقى 30\ntry {\n  chrome.storage.local.get({ a2r_idle_sec: null, a2r_idle_mig30: false }, (res) => {\n    if (chrome.runtime.lastError || res.a2r_idle_mig30) return;\n    const upd = { a2r_idle_mig30: true };\n    if (res.a2r_idle_sec === null || Number(res.a2r_idle_sec) === 40) upd.a2r_idle_sec = DEFAULT_IDLE_SEC;\n    chrome.storage.local.set(upd);\n  });\n} catch (_) {}\ntry {\n  chrome.storage.local.get({ a2r_idle_sec: DEFAULT_IDLE_SEC }, (res) => {\n    idleReturnSec = Number(res.a2r_idle_sec);\n    if (isNaN(idleReturnSec)) idleReturnSec = DEFAULT_IDLE_SEC;\n  });\n  chrome.storage.onChanged.addListener((changes, area) => {\n    if (area === "local" && changes.a2r_idle_sec) {\n      idleReturnSec = Number(changes.a2r_idle_sec.newValue);\n      if (isNaN(idleReturnSec)) idleReturnSec = DEFAULT_IDLE_SEC;\n    }\n  });\n} catch (_) {}\nconst KEY_OPEN = "a2r_sidebar_open";\nconst KEY_WIDTH = "a2r_sidebar_width_v3";\n\nlet lastActivityTs = Date.now();\nlet returnedForCurrentIdle = false;\nlet activitySinceStart = false;\nconst KEY_LAST_ACT = "a2r_last_activity_ts";\nconst KEY_RETURNED = "a2r_idle_returned";\n// قراية آخر نشاط محفوظ (بدل ما يتصفّر كل ما الخلفية تصحى من جديد)\nconst idleStateReady = new Promise(resolve => {\n  try {\n    chrome.storage.local.get({ [KEY_LAST_ACT]: 0, [KEY_RETURNED]: false }, res => {\n      const ts = Number(res[KEY_LAST_ACT]) || 0;\n      if (!activitySinceStart) {\n        if (ts > 0 && ts <= Date.now()) lastActivityTs = ts;\n        returnedForCurrentIdle = !!res[KEY_RETURNED];\n      }\n      resolve();\n    });\n  } catch (_) { resolve(); }\n});\nlet lastSavedAct = 0;\nfunction saveIdleState(force = false) {\n  try {\n    const now = Date.now();\n    if (!force && now - lastSavedAct < 1500) return;\n    lastSavedAct = now;\n    chrome.storage.local.set({ [KEY_LAST_ACT]: lastActivityTs, [KEY_RETURNED]: returnedForCurrentIdle });\n  } catch (_) {}\n}\n// v2.9.5: تاب الـ PDF بيرجع للبوابة بنفس الثواني المختارة (زي النسخة القديمة)\nfunction isPdfLikeTab(tab) {\n  const u = getTabUrl(tab);\n  return u.endsWith(".pdf") || u.includes(".pdf?") || u.includes(".pdf#") || u.includes("quote_receipt") ||\n    u.includes("127.0.0.1:47221/api/pdf") || u.startsWith("blob:") || u.startsWith("data:application/pdf");\n}\n\ntry {\n  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {\n    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});\n  }\n} catch (_) {}\n\n// v2.9.6: نفس الإضافة شغالة على Edge كمان. لو Edge مافيهوش اللوحة الجانبية، الشريط بيفتح في شباك صغير\nconst IS_EDGE = /\\bEdg\\//.test(navigator.userAgent || "");\nfunction openSidePanel(windowId) {\n  try {\n    if (chrome.sidePanel && chrome.sidePanel.open && windowId !== undefined) {\n      chrome.sidePanel.open({ windowId }).catch(() => {});\n      return;\n    }\n    if (IS_EDGE && chrome.windows && chrome.windows.create) {\n      chrome.windows.create({ url: chrome.runtime.getURL("sidepanel.html"), type: "popup", width: 240, height: 720 }).catch(() => {});\n    }\n  } catch (_) {}\n}\n\nfunction getTabUrl(tab) {\n  return ((tab && (tab.url || tab.pendingUrl)) || "").toLowerCase();\n}\n\nfunction canInjectSlimSidebar(tab) {\n  const u = getTabUrl(tab);\n  if (!u.startsWith("http://") && !u.startsWith("https://")) return false;\n  if (u.startsWith("https://chrome.google.com/webstore") || u.startsWith("https://chromewebstore.google.com")) return false;\n  if (u.startsWith("https://microsoftedge.microsoft.com/addons")) return false;\n  if (u.endsWith(".pdf") || u.includes("quote_receipt") || u.includes("127.0.0.1:47221/api/pdf")) return false;\n  return true;\n}\n\nchrome.action.onClicked.addListener((tab) => {\n  if (!tab || tab.id === undefined) return;\n  markUserActive();\n\n  if (!canInjectSlimSidebar(tab)) {\n    openSidePanel(tab.windowId);\n    return;\n  }\n\n  chrome.storage.local.get({ [KEY_OPEN]: true, [KEY_WIDTH]: 0 }, (res) => {\n    // v92: الضغط على أيقونة الإضافة يفتح الشريط دائمًا (الإغلاق من زر ✕ فقط)\n    const nextOpen = true;\n    const savedWidth = res[KEY_WIDTH] || 0;\n    chrome.storage.local.set({ [KEY_OPEN]: nextOpen });\n\n    chrome.tabs.sendMessage(tab.id, { type: "A2R_SET_SIDEBAR", open: nextOpen, width: savedWidth }).catch(async () => {\n      try {\n        await chrome.scripting.executeScript({\n          target: { tabId: tab.id },\n          files: ["content_sidebar.js"],\n        });\n        await chrome.tabs.sendMessage(tab.id, { type: "A2R_SET_SIDEBAR", open: nextOpen, width: savedWidth });\n      } catch (_) {\n        openSidePanel(tab.windowId);\n      }\n    });\n  });\n});\n\nfunction isPortalTab(tab) {\n  const u = getTabUrl(tab);\n  if (!u.includes(PORTAL_HOST)) return false;\n  if (u.includes("quote_receipt") || u.includes(".pdf") || u.startsWith("blob:") || u.includes("receipt")) {\n    return false;\n  }\n  return true;\n}\n\nfunction isProtectedChromePage(tab) {\n  const u = getTabUrl(tab);\n  return u.startsWith("chrome://extensions") || u.startsWith("chrome://settings") ||\n    u.startsWith("edge://extensions") || u.startsWith("edge://settings");\n}\n\nfunction isReceiptPdfTab(tab, portalTabIds) {\n  if (!tab || tab.pinned) return false;\n  const u = getTabUrl(tab);\n  if (!u) return false;\n  if (isPortalTab(tab)) return false;\n  // v2.9.5: قبل كده أي رابط فيه 192.168 كان بيتساب، فإيصالات البوابة عمرها ما اتقفلت والحد ماكانش بيشتغل.\n  // دلوقتي: صفحات البوابة (أي حاجة مش PDF) عمرها ما بتتقفل، وإيصالات الـ PDF بس هي اللي بتتقفل لما تزيد عن الحد.\n  const isPdf = isPdfLikeTab(tab);\n  if (u.includes("192.168") && !isPdf) return false;\n\n  if (u.includes("quote_receipt") || u.includes("127.0.0.1:47221/api/pdf")) return true;\n  if (u.includes(PORTAL_HOST) && isPdf) {\n    return true;\n  }\n  if (\n    tab.openerTabId &&\n    portalTabIds.has(tab.openerTabId) &&\n    (u.includes(".pdf") || u.startsWith("blob:") || u.startsWith("data:application/pdf"))\n  ) {\n    return true;\n  }\n  return false;\n}\n\nfunction markUserActive() {\n  activitySinceStart = true;\n  lastActivityTs = Date.now();\n  const wasReturned = returnedForCurrentIdle;\n  returnedForCurrentIdle = false;\n  saveIdleState(wasReturned);\n}\n\nasync function maintainPinAndReceipts(windowId) {\n  try {\n    await receiptLimitReady;\n    if (maxReceiptTabs === 0) return;\n    const tabs = await chrome.tabs.query({ windowId });\n    const portalTabs = tabs.filter(isPortalTab);\n    const portalTabIds = new Set(portalTabs.map((t) => t.id));\n    // v93: لا يتم تثبيت تبويب البوابة بعد الآن\n    const receiptTabs = tabs\n      .filter((t) => isReceiptPdfTab(t, portalTabIds))\n      .sort((a, b) => a.id - b.id);\n    if (receiptTabs.length > maxReceiptTabs) {\n      const toClose = receiptTabs.slice(0, receiptTabs.length - maxReceiptTabs);\n      for (const oldTab of toClose) {\n        chrome.tabs.remove(oldTab.id).catch(() => {});\n      }\n    }\n  } catch (_) {}\n}\n\nlet idleSettingReady = null;\nasync function checkIdleAndReturnToPortal() {\n  try {\n    await idleStateReady;\n    if (!idleSettingReady) {\n      idleSettingReady = new Promise(resolve => {\n        try {\n          chrome.storage.local.get({ a2r_idle_sec: DEFAULT_IDLE_SEC }, res => {\n            const v = Number(res.a2r_idle_sec);\n            idleReturnSec = isNaN(v) ? DEFAULT_IDLE_SEC : v;\n            resolve();\n          });\n        } catch (_) { resolve(); }\n      });\n    }\n    await idleSettingReady;\n    if (returnedForCurrentIdle) return;\n    if (!idleReturnSec) return;\n    const idleSec = (Date.now() - lastActivityTs) / 1000;\n    if (idleSec < idleReturnSec) { scheduleAlarmAt(lastActivityTs + idleReturnSec * 1000); return; }\n\n    let activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });\n    if (!activeTabs || !activeTabs.length) {\n      activeTabs = await chrome.tabs.query({ active: true });\n    }\n    if (!activeTabs || !activeTabs.length) return;\n\n    const curTab = activeTabs[0];\n    if (!curTab || isPortalTab(curTab) || isProtectedChromePage(curTab)) return;\n\n    let winTabs = await chrome.tabs.query({ windowId: curTab.windowId });\n    let portal = winTabs.find(isPortalTab);\n\n    if (portal) {\n      if (!portal.active) {\n        returnedForCurrentIdle = true;\n        saveIdleState(true);\n        await chrome.tabs.update(portal.id, { active: true });\n      }\n      return;\n    }\n\n    const allTabs = await chrome.tabs.query({});\n    portal = allTabs.find(isPortalTab);\n    if (portal && portal.id !== curTab.id) {\n      returnedForCurrentIdle = true;\n      saveIdleState(true);\n      if (portal.windowId !== undefined) {\n        await chrome.windows.update(portal.windowId, { focused: true }).catch(() => {});\n      }\n      await chrome.tabs.update(portal.id, { active: true }).catch(() => {});\n    }\n  } catch (_) {}\n}\n\nsetInterval(checkIdleAndReturnToPortal, 2000);\n\nfunction scheduleAlarmAt(whenMs) {\n  try {\n    chrome.alarms.create("a2r_idle_check", { when: Math.max(Date.now() + 1000, whenMs + 300) });\n  } catch (_) {}\n}\n\nfunction scheduleAlarmFallback() {\n  try {\n    if (!idleReturnSec) return;\n    scheduleAlarmAt(Date.now() + idleReturnSec * 1000);\n  } catch (_) {}\n}\n\n// شبكة أمان: منبّه كل دقيقة يصحّي الخلفية ويراجع (لو المنبّه القصير اتأخر)\ntry { chrome.alarms.create("a2r_idle_tick", { periodInMinutes: 1 }); } catch (_) {}\n\nchrome.alarms.onAlarm.addListener((alarm) => {\n  if (alarm && (alarm.name === "a2r_idle_check" || alarm.name === "a2r_idle_tick")) {\n    checkIdleAndReturnToPortal();\n  }\n});\n\nconst EXT_ORIGIN = (() => { try { return new URL(chrome.runtime.getURL("/")).origin; } catch (_) { return ""; } })();\nfunction fromExtensionPage(sender) {\n  return !!(sender && sender.url && EXT_ORIGIN && sender.url.startsWith(EXT_ORIGIN));\n}\n\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg) return;\n  if (msg.type === "A2R_USER_ACTIVITY") {\n    markUserActive();\n    scheduleAlarmFallback();\n  } else if (msg.type === "A2R_IDLE_DUE") {\n    checkIdleAndReturnToPortal();\n  } else if (msg.type === "A2R_GOTO_PORTAL") {\n    (async () => {\n      try {\n        const all = await chrome.tabs.query({});\n        const portal = all.find(isPortalTab);\n        if (portal) {\n          if (portal.windowId !== undefined) await chrome.windows.update(portal.windowId, { focused: true }).catch(() => {});\n          await chrome.tabs.update(portal.id, { active: true }).catch(() => {});\n        } else {\n          await chrome.tabs.create({ url: "http://" + PORTAL_HOST + "/" }).catch(() => {});\n        }\n      } catch (_) {}\n    })();\n  } else if (msg.type === "A2R_OPEN_TAB" && msg.url) {\n    // v2.9.5: بنفتح بس روابط إيصالات البرنامج، وبطلب من الشريط نفسه\n    const u = String(msg.url);\n    if (fromExtensionPage(sender) && u.startsWith("http://127.0.0.1:47221/api/pdf?")) {\n      chrome.tabs.create({ url: u }).catch(() => {});\n    }\n  }\n});\n\nchrome.tabs.onCreated.addListener((tab) => {\n  if (!tab) return;\n  markUserActive();\n  scheduleAlarmFallback();\n  if (tab.windowId !== undefined) maintainPinAndReceipts(tab.windowId);\n});\n\nchrome.tabs.onActivated.addListener((activeInfo) => {\n  if (!activeInfo) return;\n  markUserActive();\n  scheduleAlarmFallback();\n  if (activeInfo.windowId !== undefined) maintainPinAndReceipts(activeInfo.windowId);\n});\n\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab) return;\n  if (changeInfo.status === "complete" || changeInfo.url) {\n    if (tab.windowId !== undefined) maintainPinAndReceipts(tab.windowId);\n  }\n});\n\n// ===== v2.9.8: إرسال نسخة أي PDF بيتفتح في كروم للبرنامج (للمستخدم A2R بس، والافتراضي متوقف) =====\n// v2.9.8: مفيش اعتماد على اسم الملف أو الرابط: أي رد نوعه PDF (من أي موقع http/https) بيتلقط من الهيدر\n//         (webRequest للمراقبة بس، مش بيوقف ولا بيغيّر أي طلب). البرنامج هو اللي بيقرا الإيصال ويرفض المكرر والقديم.\n//         الملفات اللي بتتنزّل (attachment) مش بتتبعت: دي بتنزل في Downloads والبرنامج بيعدّها لوحده.\ntry { importScripts("config.js"); } catch (_) {}\nconst A2R_API = "http://127.0.0.1:47221";\nconst KEY_INGEST_SENT = "a2r_ingest_sent";     // رابط -> وقت الإرسال (محفوظ عشان كروم 115 بيقفل الخلفية بعد ~30 ثانية)\nconst INGEST_KEEP_MS = 24 * 3600 * 1000;\nconst INGEST_MAX_SENT = 500;\nconst _ingestBusy = new Map();     // رابط -> وقت (منع إرسال نفس الفتحة مرتين من حدثين مختلفين)\nconst _pdfFromHeaders = new Map(); // رابط -> وقت: الهيدر قال إنه PDF\nfunction _extVer() {   // v2.9.24: البرنامج بيعرف نسخة الإضافة اللي شغالة فعلاً في كروم\n  try { return String(chrome.runtime.getManifest().version || ""); } catch (_) { return ""; }\n}\nfunction _ingestHeaders(extra) {\n  return Object.assign({ "X-A2R-Ext": _extVer(), "X-A2R-Token": (typeof A2R_BRIDGE_TOKEN === "string") ? A2R_BRIDGE_TOKEN : "" }, extra || {});\n}\nfunction _ingestUrlOk(url) {\n  const low = String(url || "").toLowerCase();\n  if (!(low.startsWith("http://") || low.startsWith("https://"))) return false;\n  if (low.startsWith("http://127.0.0.1:47221") || low.startsWith("http://localhost:47221")) return false;  // إيصالات البرنامج نفسه\n  return true;\n}\nfunction _trimMap(m, max) {\n  if (m.size > max) { for (const k of [...m.keys()].slice(0, m.size - Math.floor(max / 2))) m.delete(k); }\n}\nfunction _sentGet() {\n  return new Promise(resolve => {\n    try { chrome.storage.local.get({ [KEY_INGEST_SENT]: {} }, res => resolve((res && res[KEY_INGEST_SENT]) || {})); }\n    catch (_) { resolve({}); }\n  });\n}\nasync function _sentMark(url) {\n  const m = await _sentGet();\n  const now = Date.now();\n  m[url] = now;\n  let keys = Object.keys(m).filter(k => now - Number(m[k] || 0) < INGEST_KEEP_MS);\n  if (keys.length > INGEST_MAX_SENT) keys = keys.sort((x, y) => m[y] - m[x]).slice(0, INGEST_MAX_SENT);\n  const out = {};\n  for (const k of keys) out[k] = m[k];\n  try { chrome.storage.local.set({ [KEY_INGEST_SENT]: out }); } catch (_) {}\n}\n// fresh = true: الهيدر لسه واصل من الشبكة (فتحة جديدة حتى لو نفس الرابط) — false: تاب اتحدّث من غير ما نشوف الهيدر\nasync function ingestPdfUrl(url, fresh) {\n  try {\n    if (!_ingestUrlOk(url)) return;\n    const now = Date.now();\n    if (now - (_ingestBusy.get(url) || 0) < 15000) return;\n    _ingestBusy.set(url, now);\n    _trimMap(_ingestBusy, 200);\n    if (!fresh) {\n      const sent = await _sentGet();\n      if (now - Number(sent[url] || 0) < INGEST_KEEP_MS) return;   // تاب قديم اترجع: اتبعت قبل كده\n    }\n    const st = await fetch(A2R_API + "/api/status", { cache: "no-store", headers: _ingestHeaders() });\n    if (!st.ok) return;\n    const sj = await st.json();\n    if (!sj || !sj.ingest_user || !sj.ingest_on) return;   // متوقف أو مش المستخدم المصرّح\n    const r = await fetch(url, { credentials: "include", cache: "no-store" });\n    if (!r.ok) { _ingestNote("fail", "HTTP " + r.status); return; }\n    const buf = await r.arrayBuffer();\n    const head = new Uint8Array(buf.slice(0, 1024));\n    let sig = "";\n    for (let i = 0; i < head.length; i++) sig += String.fromCharCode(head[i]);\n    if (sig.indexOf("%PDF-") < 0) { if (fresh) _ingestNote("fail", "not pdf"); return; }\n    await _sentMark(url);\n    const up = await fetch(A2R_API + "/api/ingest", { method: "POST", headers: _ingestHeaders({ "Content-Type": "application/pdf" }), body: buf });\n    const uj = await up.json().catch(() => ({}));\n    if (uj && uj.ok) _ingestNote(uj.duplicate ? "dup" : (uj.same_car ? "samecar" : "ok"), uj.file || "");\n    else if (uj && uj.error === "old") _ingestNote("old", uj.file || "");\n    else if (uj && uj.error === "not_receipt") _ingestNote("skip", "مش إيصال");\n    else _ingestNote("fail", (uj && uj.error) || "error");\n  } catch (e) { _ingestNote("fail", String((e && e.message) || e)); }\n}\nfunction _ingestNote(kind, detail) {\n  try { chrome.storage.local.set({ a2r_ingest_last: { kind, detail, ts: Date.now() } }); } catch (_) {}\n}\nfunction _hdr(details, name) {\n  const h = (details.responseHeaders || []).find(x => x && String(x.name || "").toLowerCase() === name);\n  return h ? String(h.value || "").toLowerCase() : "";\n}\n// 1) الطريقة الأساسية: نوع الرد من الهيدر (أي موقع، أي اسم، أي رابط)\ntry {\n  chrome.webRequest.onHeadersReceived.addListener((details) => {\n    try {\n      if (!details || details.tabId < 0) return;                                  // طلبات الإضافة نفسها (مش من تاب)\n      if (details.initiator && String(details.initiator).startsWith("chrome-extension://")) return;\n      if (details.statusCode && details.statusCode !== 200) return;                // 206 = جزء من الملف (عارض كروم)، مش فتحة جديدة\n      if (!_ingestUrlOk(details.url)) return;\n      const ct = _hdr(details, "content-type");\n      const cd = _hdr(details, "content-disposition");\n      if (cd.startsWith("attachment")) return;                                     // تنزيل: البرنامج بيعدّه من Downloads\n      const isPdf = ct.includes("application/pdf") || ct.includes("application/x-pdf") ||\n        ((ct.includes("octet-stream") || ct.includes("binary") || !ct) && cd.includes(".pdf"));\n      if (!isPdf) return;\n      if (details.method && details.method !== "GET") {                             // POST مينفعش يتعاد من غير ما يكرر العملية\n        _ingestNote("fail", "PDF اتفتح بـ POST: نزّله تنزيل عادي");\n        return;\n      }\n      _pdfFromHeaders.set(details.url, Date.now());\n      _trimMap(_pdfFromHeaders, 200);\n      ingestPdfUrl(details.url, true);\n    } catch (_) {}\n  }, { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame", "object", "xmlhttprequest", "other"] }, ["responseHeaders"]);\n} catch (_) {}\n// 2) احتياطي: تاب شكله PDF والهيدر ماوصلناش (مثلاً تاب اترجع بعد قفل كروم) — بيتأكد إنه PDF فعلاً قبل الإرسال\nfunction _looksLikePdfTab(tab) {\n  const low = String(tab.url || "").toLowerCase();\n  const title = String(tab.title || "").toLowerCase();\n  return low.includes(".pdf") || low.includes("quote_receipt") || title.endsWith(".pdf");\n}\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab || !tab.url || !changeInfo || changeInfo.status !== "complete") return;\n  if (Date.now() - (_pdfFromHeaders.get(tab.url) || 0) < 60000) return;   // اتلقط من الهيدر خلاص\n  if (_looksLikePdfTab(tab)) ingestPdfUrl(tab.url, false);\n});\n\n// ===== v2.9.16: رقم المعاملة — صفوف جدول نتايج البوابة بتتبعت للبرنامج في الخلفية (لو البرنامج مقفول بتسكت) =====\nfunction _txnCleanVal(v, n) { return String(v == null ? "" : v).replace(/[\\u0000-\\u001f]/g, " ").trim().slice(0, n); }\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg || msg.type !== "A2R_TXN_ROWS" || !Array.isArray(msg.rows)) return;\n  let host = "";\n  try { host = new URL((sender && sender.url) || "").hostname; } catch (_) {}\n  if (host !== PORTAL_HOST) return;\n  const rows = msg.rows.slice(0, 50).map((r) => ({\n    txn: _txnCleanVal(r && r.txn, 15), chassis: _txnCleanVal(r && r.chassis, 60),\n    motor: _txnCleanVal(r && r.motor, 60), plate: _txnCleanVal(r && r.plate, 60),\n  })).filter((r) => /^\\d{5,15}$/.test(r.txn));\n  if (!rows.length) return;\n  try {\n    fetch(A2R_API + "/api/txn_seen", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify({ rows }),\n    }).catch(() => {});\n  } catch (_) {}\n});\n\n// v2.9.17: قراءة شاشة «دفع قسط التأمين» (من البوابة بس) → البرنامج. من غير رقم الدفع الالكتروني.\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg || msg.type !== "A2R_PAY_PENDING") return;\n  let host = "";\n  try { host = new URL((sender && sender.url) || "").hostname; } catch (_) {}\n  if (host !== PORTAL_HOST) return;\n  const amount = _txnCleanVal(msg.amount, 20);\n  if (!/^\\d{1,7}(\\.\\d{1,2})?$/.test(amount)) return;\n  const body = {\n    amount, plate: _txnCleanVal(msg.plate, 60), name: _txnCleanVal(msg.name, 80),\n    chassis: _txnCleanVal(msg.chassis, 60), motor: _txnCleanVal(msg.motor, 60), unit: _txnCleanVal(msg.unit, 60),\n    make: _txnCleanVal(msg.make, 60), model: _txnCleanVal(msg.model, 60), period: _txnCleanVal(msg.period, 40),\n  };\n  try {\n    fetch(A2R_API + "/api/pay_pending", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify(body),\n    }).catch(() => {});\n  } catch (_) {}\n});\n\n// ===== v2.9.23: تنبيه «الإضافة مش قادرة تقرا بيانات العربية» + زرار «ظبط الإضافة» =====\n// التنبيه سطر صغير في الشريط بس — عمره ما بيوقف أي حاجة. بيختفي أول ما قراية سليمة توصل.\nconst KEY_READ_WARN = "a2r_read_warn";       // { kind: "pay" | "txn", ts }\nconst KEY_TXN_WATCH = "a2r_txn_watch";       // { pdfs, lastTxn }\nconst KEY_PORTAL_ZOOM = "a2r_portal_zoom";   // تكبير تاب البوابة (1 = 100%)\nconst TXN_QUIET_MS = 20 * 60 * 1000;\nfunction _readWarn(kind) {\n  try { chrome.storage.local.set({ [KEY_READ_WARN]: { kind: String(kind || ""), ts: Date.now() } }); } catch (_) {}\n}\nfunction _readOk(kind) {\n  try {\n    chrome.storage.local.get({ [KEY_READ_WARN]: null }, (r) => {\n      const w = r && r[KEY_READ_WARN];\n      if (w && (!kind || w.kind === kind)) chrome.storage.local.remove(KEY_READ_WARN);\n    });\n  } catch (_) {}\n}\nfunction _fromPortal(sender) {\n  try { return new URL((sender && sender.url) || "").hostname === PORTAL_HOST; } catch (_) { return false; }\n}\nchrome.runtime.onMessage.addListener((msg, sender) => {\n  if (!msg) return;\n  if (msg.type === "A2R_READ_WARN" && _fromPortal(sender)) {\n    _readWarn(msg.kind === "pay" ? "pay" : "txn");\n  } else if (msg.type === "A2R_TXN_ROWS" && _fromPortal(sender) && Array.isArray(msg.rows) &&\n             msg.rows.some((r) => r && (r.chassis || r.motor))) {\n    try { chrome.storage.local.set({ [KEY_TXN_WATCH]: { pdfs: 0, lastTxn: Date.now() } }); } catch (_) {}\n    _readOk("txn");\n  } else if (msg.type === "A2R_PAY_PENDING" && _fromPortal(sender) && (msg.chassis || msg.motor)) {\n    _readOk("pay");\n  }\n});\n// إيصالات بتتفتح وبقالنا 20 دقيقة مفيش ولا صف رقم معاملة اتقرا ← غالبًا الجدول مش بيتقرا\nconst _txnPdfSeen = new Set();\nfunction _notePortalPdf(url) {\n  if (!url || _txnPdfSeen.has(url)) return;\n  _txnPdfSeen.add(url);\n  if (_txnPdfSeen.size > 300) _txnPdfSeen.clear();\n  try {\n    chrome.storage.local.get({ [KEY_TXN_WATCH]: { pdfs: 0, lastTxn: 0 } }, (r) => {\n      const w = (r && r[KEY_TXN_WATCH]) || { pdfs: 0, lastTxn: 0 };\n      if (Date.now() - Number(w.lastTxn || 0) < TXN_QUIET_MS) return;\n      const pdfs = Number(w.pdfs || 0) + 1;\n      chrome.storage.local.set({ [KEY_TXN_WATCH]: { pdfs, lastTxn: Number(w.lastTxn || 0) } });\n      if (pdfs >= 3) _readWarn("txn");\n    });\n  } catch (_) {}\n}\nfunction _noteZoom(tabId) {\n  try {\n    chrome.tabs.getZoom(tabId).then((z) => {\n      if (typeof z === "number" && z > 0) chrome.storage.local.set({ [KEY_PORTAL_ZOOM]: Math.round(z * 100) / 100 });\n    }).catch(() => {});\n  } catch (_) {}\n}\nchrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {\n  if (!tab || !tab.url || !changeInfo || changeInfo.status !== "complete") return;\n  if (isPortalTab(tab)) { _noteZoom(tabId); return; }\n  if (_looksLikePdfTab(tab) || _pdfFromHeaders.has(tab.url)) {\n    const low = String(tab.url).toLowerCase();\n    if (low.includes("quote_receipt") || low.includes(PORTAL_HOST)) _notePortalPdf(tab.url);\n  }\n});\ntry {\n  chrome.tabs.onZoomChange.addListener((info) => {\n    if (!info || !info.tabId) return;\n    chrome.tabs.get(info.tabId).then((tab) => {\n      if (tab && isPortalTab(tab)) chrome.storage.local.set({ [KEY_PORTAL_ZOOM]: Math.round(info.newZoomFactor * 100) / 100 });\n    }).catch(() => {});\n  });\n} catch (_) {}\n\n// v2.9.24 «🔄 ظبط الإضافة» (باسورد المشرف): زي ما تشيل الإضافة وتضيفها من جديد.\n// البرنامج هو اللي بيتأكد من الباسورد (المشرف الأساسي بس) — الإضافة مابتحفظوش ولا بتكتبه في أي حتة.\n// بيتمسح كل اللي الإضافة حافظاه، ماعدا: سجل الـ PDF اللي اتبعتت (عشان القديم مايتبعتش تاني)، وأرقام الدخول (إلا لو اتعلّم «امسحها كمان»).\n// بعدين: البوابة 100%، والإضافة نفسها بتعمل إعادة تشغيل، وتابات البوابة بتتحدث عشان الإضافة الجديدة تشتغل فيها.\nconst KEY_RESET_RELOAD = "a2r_reset_reload";\nasync function fullReset(password, wipeIds) {\n  let res;\n  try {\n    const r = await fetch(A2R_API + "/api/ext_reset", {\n      method: "POST", cache: "no-store",\n      headers: _ingestHeaders({ "Content-Type": "application/json" }),\n      body: JSON.stringify({ password: String(password || "") }),\n    });\n    res = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));\n  } catch (_) {\n    return { ok: false, closed: true };\n  }\n  password = "";\n  if (!res || res.ok !== true) return { ok: false, error: (res && res.error) || "", locked: Number((res && res.locked) || 0) };\n  const out = { ok: true, tabs: 0, zoom: 0, idsKept: false };\n  try {\n    const all = await chrome.storage.local.get(null);\n    const keep = {};\n    if (all && all[KEY_INGEST_SENT]) keep[KEY_INGEST_SENT] = all[KEY_INGEST_SENT];\n    if (!wipeIds && all && Array.isArray(all.a2r_login_ids)) { keep.a2r_login_ids = all.a2r_login_ids; out.idsKept = true; }\n    keep[KEY_RESET_RELOAD] = Date.now();\n    await chrome.storage.local.clear();\n    await chrome.storage.local.set(keep);\n  } catch (_) { out.ok = false; }\n  try { if (chrome.storage.session && chrome.storage.session.clear) await chrome.storage.session.clear(); } catch (_) {}\n  let portals = [];\n  try { portals = (await chrome.tabs.query({})).filter(isPortalTab); } catch (_) {}\n  for (const t of portals) {\n    try { await chrome.tabs.setZoomSettings(t.id, { mode: "automatic", scope: "per-origin" }); } catch (_) {}\n    try { await chrome.tabs.setZoom(t.id, 1); out.zoom++; } catch (_) {}\n  }\n  out.tabs = portals.length;\n  // بعد شوية عشان الرد يوصل للشريط الأول\n  setTimeout(() => {\n    try {\n      if (chrome.runtime.reload) { chrome.runtime.reload(); return; }\n    } catch (_) {}\n    for (const t of portals) { try { chrome.tabs.reload(t.id).catch(() => {}); } catch (_) {} }\n    try { chrome.storage.local.remove(KEY_RESET_RELOAD); } catch (_) {}\n  }, 700);\n  return out;\n}\n// بعد إعادة التشغيل: تابات البوابة تتحدث عشان الإضافة الجديدة تتحط فيها (مرة واحدة، خلال دقيقة من الظبط)\ntry {\n  chrome.storage.local.get({ [KEY_RESET_RELOAD]: 0 }, (r) => {\n    const t = Number((r && r[KEY_RESET_RELOAD]) || 0);\n    if (!t) return;\n    chrome.storage.local.remove(KEY_RESET_RELOAD);\n    if (Date.now() - t > 60000) return;\n    chrome.tabs.query({}).then((tabs) => {\n      for (const tab of tabs.filter(isPortalTab)) { try { chrome.tabs.reload(tab.id).catch(() => {}); } catch (_) {} }\n    }).catch(() => {});\n  });\n} catch (_) {}\n// v2.9.25: للموظف من غير باسورد — البوابة 100% + تحديث تابات البوابة بس (مابيمسحش أي حاجة محفوظة)\nasync function zoomReload() {\n  let portals = [];\n  try { portals = (await chrome.tabs.query({})).filter(isPortalTab); } catch (_) {}\n  for (const t of portals) {\n    try { await chrome.tabs.setZoom(t.id, 1); } catch (_) {}\n    try { await chrome.tabs.reload(t.id); } catch (_) {}\n  }\n  try { await chrome.storage.local.remove("a2r_read_warn"); } catch (_) {}   // لو المشكلة لسه موجودة التنبيه بيرجع لوحده\n  return { ok: true, tabs: portals.length };\n}\nchrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {\n  if (!msg || msg.type !== "A2R_ZOOM_RELOAD" || !fromExtensionPage(sender)) return;\n  zoomReload().then(sendResponse).catch(() => sendResponse({ ok: false }));\n  return true;\n});\nchrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {\n  if (!msg || msg.type !== "A2R_FULL_RESET" || !fromExtensionPage(sender)) return;\n  const pw = String(msg.password || "");\n  msg.password = "";\n  fullReset(pw, !!msg.wipeIds).then(sendResponse).catch(() => sendResponse({ ok: false }));\n  return true;\n});\n', 'sidepanel.html': '<!DOCTYPE html>\n<html lang="ar" dir="rtl">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n  <title>A2R SYSTEM</title>\n  <link rel="stylesheet" href="sidepanel.css">\n  <script src="theme_boot.js"></script>\n</head>\n<body>\n  <header class="topbar">\n    <div class="brand">\n      <span class="logo" title="A2R SYSTEM"><b class="lm">A</b><b class="lt">2</b><b class="lm">R</b></span>\n      <span id="connBadge" class="badge offline">● مغلق</span>\n    </div>\n    <div class="top-actions">\n      <button id="btnPinSite" class="icon-btn hidden" title="تشغيل الإضافة تلقائيًا على هذا الموقع">📍</button>\n      <button id="btnTopOpenApp" class="icon-btn" title="إظهار البرنامج">🖥️</button>\n      <button id="btnCloseSlim" class="icon-btn close-btn hidden" title="إغلاق">✕</button>\n    </div>\n  </header>\n\n  <nav class="tabs">\n    <button class="tab-btn active" data-tab="home">الرئيسية</button>\n    <button class="tab-btn" data-tab="records">عرض السجل</button>\n    <button class="tab-btn hidden" data-tab="archive">الأرشيف</button>\n  </nav>\n\n  <div id="toast" class="toast hidden"></div>\n\n  <main class="content">\n    <!-- TAB 1: HOME -->\n    <section id="tab-home" class="tab-pane active">\n      <div class="stack">\n        <div class="kpi-card green">\n          <div class="kpi-title">إجمالي السيستم</div>\n          <div id="kpiSum" class="kpi-val green-txt">0.00</div>\n        </div>\n\n        <div class="kpi-card blue">\n          <div class="kpi-title">عدد العمليات</div>\n          <div id="kpiCount" class="kpi-val">0</div>\n        </div>\n\n        <div class="kpi-mini-stack hidden" aria-hidden="true">\n          <div class="mini-line"><span>مطبوع اليوم</span><strong id="kpiPrinted">0</strong></div>\n          <div class="mini-line"><span>ملغي</span><strong id="kpiVoid">0</strong></div>\n          <div class="mini-line"><span>مكرر</span><strong id="kpiDup">0</strong></div>\n        </div>\n\n        <!-- الأزرار بالترتيب المطلوب -->\n        <button id="btnScan" class="btn primary full hidden">⚡ فحص اليوم</button>\n        <div id="scanProg" class="scan-prog hidden"><div id="scanProgFill" class="scan-prog-fill"></div><span id="scanProgPct" class="scan-prog-pct">0%</span></div>\n\n        <button id="btnSummaryPdf" class="btn neutral full">📊 ملخص الفحص</button>\n        <div id="summaryBox" class="card compact hidden">\n          <div class="row-between">\n            <span class="card-title">اختر الوحدة للملخص</span>\n            <button id="btnSumCancel" class="chip-btn">✕</button>\n          </div>\n          <select id="sumUnit" class="input full mt-4"></select>\n          <div id="sumTid" class="hint mt-4">الماكينة: —</div>\n          <button id="btnSumPrint" class="btn primary full mt-4">📄 فتح الملخص PDF</button>\n        </div>\n\n        <div class="split-row"><button id="btnQuickManual" class="btn neutral full">➕ معاملة يدوية</button><button id="btnManualMenu" class="btn neutral split-arrow" type="button" title="آخر قراءات الدفع من البوابة">▾</button></div>\n        <div id="payHint" class="pay-hint hidden">الإيصال مجاش — اعمل يدوي</div>\n        <div id="manualMenu" class="card compact hidden"></div>\n        <div id="manualBox" class="card compact hidden">\n          <div class="row-between">\n            <span class="card-title">معاملة يدوية PDF</span>\n            <button id="btnManualCancel" class="chip-btn">✕</button>\n          </div>\n          <input id="mAmount" type="number" step="0.01" placeholder="المبلغ + Enter *" class="input full mt-4">\n          <input id="mName" type="text" placeholder="اسم المؤمن له (اختياري)" class="input full mt-4">\n          <input id="mPlate" type="text" placeholder="رقم اللوحة (اختياري)" class="input full mt-4">\n          <select id="mUnit" class="input full mt-4"></select>\n          <button id="btnAddManual" class="btn primary full mt-4">توليد وطباعة (Enter)</button>\n        </div>\n\n        <button id="btnViewRecords" class="btn neutral full hidden">عرض السجل</button>\n\n        <button id="btnReprintLast" class="btn neutral full">🖨️ طباعة الأخير</button>\n\n        <div id="kpWrap" class="hidden">\n          <button id="btnKp" class="btn primary full kp-toggle" type="button">أرقام المعاملة <span id="kpArr">▾</span></button>\n          <div id="kpPad" class="kp hidden">\n            <button class="key" data-k="7">7</button><button class="key" data-k="8">8</button><button class="key" data-k="9">9</button>\n            <button class="key" data-k="4">4</button><button class="key" data-k="5">5</button><button class="key" data-k="6">6</button>\n            <button class="key" data-k="1">1</button><button class="key" data-k="2">2</button><button class="key" data-k="3">3</button>\n            <button class="key fn" data-k="back" title="امسح آخر رقم">⌫</button><button class="key" data-k="0">0</button>\n            <button class="key fn" data-k="clear" title="امسح الخانة كلها"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg></button>\n            <button class="key enter" data-k="enter" title="دخول">↵</button>\n          </div>\n        </div>\n\n\n        <button id="btnSettings" class="btn neutral full" type="button">⚙ إعدادات <span id="setArr">▾</span></button>\n        <div id="setBox" class="card compact hidden">\n          <div class="set-title">⚙ الإعدادات</div>\n        <div class="settings-row">\n          <span>الرجوع للبوابة بعد</span>\n          <select id="selIdle" class="input">\n            <option value="0">إيقاف</option>\n            <option value="5">5 ثانية</option>\n            <option value="10">10 ثانية</option>\n            <option value="15">15 ثانية</option>\n            <option value="20">20 ثانية</option>\n            <option value="25">25 ثانية</option>\n            <option value="30">30 ثانية</option>\n            <option value="35">35 ثانية</option>\n            <option value="40">40 ثانية</option>\n            <option value="45">45 ثانية</option>\n            <option value="50">50 ثانية</option>\n            <option value="55">55 ثانية</option>\n            <option value="60">60 ثانية</option>\n          </select>\n        </div>\n        <div class="settings-row">\n          <span>اقفل الإيصالات بعد</span>\n          <select id="selReceiptLimit" class="input"><option value="0">إيقاف الإغلاق</option><option value="1">1 إيصال</option><option value="2">2 إيصال</option><option value="3">3 إيصالات</option><option value="4">4 إيصالات</option><option value="5">5 إيصالات</option><option value="6">6 إيصالات</option><option value="8">8 إيصالات</option><option value="10">10 إيصالات</option></select>\n        </div>\n        <div class="settings-row">\n          <span>تنبيه اليدوي بعد</span>\n          <select id="selPayAlert" class="input">\n            <option value="10">10 ثانية</option><option value="15">15 ثانية</option><option value="20">20 ثانية</option>\n            <option value="30">30 ثانية</option><option value="45">45 ثانية</option><option value="60">60 ثانية</option>\n            <option value="90">90 ثانية</option><option value="120">2 دقيقة</option><option value="180">3 دقايق</option>\n            <option value="300">5 دقايق</option><option value="600">10 دقايق</option>\n          </select>\n        </div>\n        <div id="rowSide" class="settings-row hidden">\n          <span>مكان الإضافة</span>\n          <button id="btnSide" class="side-sw" type="button"><span id="sideTxt">يمين</span><span class="side-dot"></span></button><select id="selSide" class="input hidden"><option value="right">يمين</option><option value="left">شمال</option></select>\n        </div>\n          <button id="btnSetSave" class="btn primary full" type="button">حفظ</button>\n          <button id="btnFixExt" class="btn neutral full mt-4" type="button" title="زي ما تشيل الإضافة وتضيفها من جديد (باسورد المشرف). بيانات البرنامج مابتتمسحش">🔄 ظبط الإضافة (باسورد المشرف)</button>\n          <div id="fixBox" class="fix-box hidden">\n            <div id="fixMsg" class="hint">متأكد؟ البوابة هتعمل تحديث — خلّص المعاملة المفتوحة الأول</div>\n            <input id="fixPwd" class="input" type="password" autocomplete="off" placeholder="باسورد المشرف">\n            <label class="fix-chk"><input id="fixIds" type="checkbox"> <span id="fixIdsTxt">امسح أرقام الدخول كمان</span></label>\n            <button id="btnFixGo" class="btn neutral full" type="button">امسح وابدأ من جديد</button>\n          </div>\n        </div>\n        <div class="settings-row hidden" id="rowIngest">\n          <span>استلام إيصالات كروم</span>\n          <button id="btnIngest" class="chip-btn">متوقف</button>\n        </div>\n        <div id="ingestLast" class="hint hidden"></div>\n        <div id="payLast" class="arch-pill hidden"></div>\n        <div id="readWarn" class="arch-pill read-warn hidden" role="button" tabindex="0"></div>\n        <div id="sysWarn" class="arch-pill read-warn sys-warn hidden"></div>\n      </div>\n    </section>\n\n    <!-- TAB 2: RECORDS -->\n    <section id="tab-records" class="tab-pane">\n      <div class="card compact">\n        <input id="recSearch" type="text" placeholder="بحث اسم، لوحة، شاسيه، مبلغ..." class="input full">\n        <select id="recFilter" class="input full mt-4">\n          <option value="all">كل الحالات</option>\n          <option value="ok">سليم</option>\n          <option value="manual">يدوي</option>\n          <option value="dup">مكرر</option>\n          <option value="void">ملغي</option>\n        </select>\n        <div id="recStats" class="hint mt-4">0 سجل</div>\n      </div>\n      <div id="recList" class="list-box"></div>\n    </section>\n\n    <!-- TAB 3: ARCHIVE -->\n    <section id="tab-archive" class="tab-pane">\n      <div class="card compact">\n        <input id="archQuery" type="text" placeholder="بحث في الأرشيف..." class="input full">\n        <button id="btnArchSearch" class="btn primary full mt-4">🔎 بحث</button>\n        <div id="archAuthRow" class="mt-4">\n          <input id="archPwd" type="password" placeholder="كلمة مرور المشرف" class="input full">\n          <button id="btnArchUnlock" class="btn neutral full mt-4">دخول المشرف</button>\n        </div>\n        <div id="archRoleHint" class="hint mt-4">آخر 7 أيام (للمشرف: الكل)</div>\n      </div>\n      <div id="archResults" class="list-box"></div>\n    </section>\n  </main>\n\n  <div id="archStatus" class="arch-pill arch-bottom">—</div>   <!-- v2.9.21: الأرشفة تحت خالص -->\n  <footer class="footer">\n    <span id="footVer" class="foot-line foot-app">A2R SYSTEM</span>\n    <span class="foot-line">Ahmed Ramadan</span>\n  </footer>\n\n  <script src="config.js"></script>\n  <script src="sidepanel.js"></script>\n</body>\n</html>\n', 'sidepanel.css': '* { box-sizing: border-box; margin: 0; padding: 0; }\n:root {\n  /* الألوان الافتراضية (البرنامج القديم / لسه ماتصلش). البرنامج الجديد بيغيّرها كلها من /api/status */\n  --bg: #202124;\n  --surface: #292A2D;\n  --surface-hover: #35363A;\n  --input: #171717;\n  --border: #3C4043;\n  --text: #E8EAED;\n  --muted: #9AA0A6;\n  --accent: #8AB4F8;\n  --accent-bg: #1A73E8;\n  --accent-bg-h: #1B66C9;\n  --green: #81C995;\n  --warn: #FDD663;\n  --danger: #F28B82;\n  /* v2.9.9 */\n  --card: var(--surface);\n  --card2: var(--surface-hover);\n  --edge: var(--border);\n  --solid: #303134;\n  --hover: var(--surface-hover);\n  --fill: var(--accent-bg);\n  --fill-h: var(--accent-bg-h);\n  --on-fill: #FFFFFF;\n  --accent-soft: rgba(138, 180, 248, 0.16);\n  --acc2: #81C995;\n  --man: var(--accent);\n  --man-soft: rgba(138, 180, 248, 0.1);\n  --void: #C58AF9;\n  --void-soft: rgba(197, 138, 249, 0.12);\n  --same: #2DD4BF;\n  --same-soft: rgba(45, 212, 191, 0.12);\n  --bad-soft: rgba(242, 139, 130, 0.12);\n  --ok-soft: rgba(129, 201, 149, 0.14);\n  --warn-soft: rgba(253, 214, 99, 0.1);\n  --rail: var(--bg);\n  --scroll: #4A4D51;\n  --g0: var(--bg); --g1: var(--bg); --g2: var(--bg);\n  --b0: transparent; --b1: transparent; --b2: transparent;\n  --logo-a0: var(--text); --logo-a1: var(--text); --logo-t0: var(--text); --logo-t1: var(--text);\n  --logo-sh: transparent;\n  --portal-bg: #F9AB00; --portal-bg-h: #FBBC04; --portal-fg: #202124; --portal-ring: rgba(249,171,0,0.25);\n}\n/* v2.9.9: بعد ما الشريط ياخد ثيم البرنامج: الزرار الأساسي والبوابة بلون البرنامج */\nhtml.themed {\n  --portal-bg: var(--accent); --portal-bg-h: var(--accent-h); --portal-fg: var(--on-accent); --portal-ring: var(--accent-soft);\n  --surface: var(--card); --surface-hover: var(--hover);\n}\nbody {\n  font-family: "Segoe UI", Roboto, Tahoma, sans-serif;\n  background: transparent;\n  color: var(--text);\n  font-size: 11px;\n  display: flex;\n  flex-direction: column;\n  height: 100vh;\n  overflow: hidden;\n  -webkit-font-smoothing: antialiased;\n}\n.topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 6px 6px 5px;\n  background: var(--rail);\n  border-bottom: 1px solid var(--border);\n}\n.brand { display: flex; align-items: center; gap: 5px; }\n.logo { font-size: 12px; font-weight: 700; color: var(--text); letter-spacing: 0.4px; }\n/* v2.9.9: نفس شعار البرنامج: A و R بتدرّج من لون الثيم، و2 باللون التاني، وشَرطة بلونين تحت */\n.logo { position: relative; display: inline-flex; direction: ltr; unicode-bidi: isolate; align-items: baseline; padding: 0 0 3px; font-weight: 900; font-size: 12px;\n        letter-spacing: 0.4px; line-height: 1; filter: drop-shadow(0.6px 1px 0 var(--logo-sh)); }\n.logo b { font-weight: 900; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }\n.logo .lm { background-image: linear-gradient(180deg, var(--logo-a0), var(--logo-a1)); }\n.logo .lt { background-image: linear-gradient(180deg, var(--logo-t0), var(--logo-t1)); }\n.logo::after { content: ""; position: absolute; left: 12%; right: 12%; bottom: 0; height: 2px; border-radius: 2px;\n               background: linear-gradient(90deg, var(--accent) 62%, var(--acc2) 64%); }\nhtml:not(.themed) .logo::after { display: none; }\n.badge { font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 99px; }\n.badge.online { background: rgba(129, 201, 149, 0.14); color: var(--green); }\n.badge.offline { background: rgba(242, 139, 130, 0.14); color: var(--danger); }\n.top-actions { display: flex; gap: 3px; }\n.icon-btn {\n  background: transparent; color: var(--muted); border: 1px solid transparent;\n  border-radius: 50%; width: 22px; height: 22px; cursor: pointer; font-size: 10.5px;\n  display: flex; align-items: center; justify-content: center; transition: background 0.15s;\n}\n.icon-btn:hover { background: var(--surface-hover); color: var(--text); }\n.icon-btn.close-btn:hover { background: rgba(242, 139, 130, 0.18); color: var(--danger); }\n\n.tabs {\n  display: grid;\n  grid-template-columns: repeat(3, 1fr);\n  gap: 3px;\n  padding: 5px 5px;\n  background: var(--rail);\n  border-bottom: 1px solid var(--border);\n}\n.tab-btn {\n  background: transparent; color: var(--muted); border: 1px solid transparent;\n  border-radius: 14px; padding: 5px 2px; font-weight: 600; font-size: 10px; cursor: pointer;\n  transition: background 0.15s, color 0.15s;\n}\n.tab-btn:hover { background: var(--surface); color: var(--text); }\n.tab-btn.active {\n  background: var(--accent-soft);\n  color: var(--accent);\n  border-color: var(--accent-soft);\n}\n\n.content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 6px 5px; }\n.content::-webkit-scrollbar { width: 4px; }\n.content::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 4px; }\n.tab-pane { display: none; }\n.tab-pane.active { display: block; }\n\n.stack { display: flex; flex-direction: column; gap: 6px; }\n.hidden { display: none !important; }\n\n.card {\n  background: var(--card); border: 1px solid var(--edge);\n  border-radius: 10px; padding: 7px 6px; margin-bottom: 6px;\n}\n.card.compact { padding: 6px; }\n.card-title { font-size: 10px; font-weight: 600; color: var(--accent); }\n.hint { font-size: 9.5px; color: var(--muted); }\n.center { text-align: center; }\n\n.row-between { display: flex; align-items: center; justify-content: space-between; }\n.full { width: 100%; }\n.mt-4 { margin-top: 5px; }\n\n.input {\n  background: var(--input); color: var(--text); border: 1px solid var(--border);\n  border-radius: 6px; padding: 6px 6px; font-size: 10px; outline: none; width: 100%;\n  transition: border-color 0.15s;\n}\n.input:focus { border-color: var(--accent); }\n.input::placeholder { color: var(--muted); opacity: 0.85; }\n/* v2.9.10: قايمة الاختيارات (select) كانت بتفتح أبيض والكلام أبيض فمش باين غير المختار.\n   خلفية الخانة شفافة (زجاج) وكروم مش بيرسم قايمة شفافة → لون مصمت للقايمة نفسها. */\nselect.input option, select.input optgroup { background-color: var(--solid); color: var(--text); }\nselect.input option:disabled { color: var(--muted); }\n\n/* أزرار بنمط جوجل كروم الداكن */\n.btn {\n  border: 1px solid var(--border); border-radius: 18px; padding: 8px 6px; min-height: 34px;\n  color: var(--text); font-weight: 600; font-size: 10.5px; line-height: 1.25;\n  cursor: pointer; text-align: center; display: flex; align-items: center;\n  justify-content: center; gap: 4px; word-break: break-word;\n  transition: background 0.15s, border-color 0.15s;\n}\n.btn.primary {\n  background: var(--fill); border-color: var(--fill); color: var(--on-fill);\n}\n.btn.primary:hover { background: var(--fill-h); border-color: var(--fill-h); }\n.btn.neutral { background: var(--card); border-color: var(--edge); color: var(--text); }\n.btn.neutral:hover { background: var(--card2); border-color: var(--accent); }\n.btn:disabled { opacity: 0.5; cursor: not-allowed; }\n\n.chip-btn {\n  background: var(--surface-hover); color: var(--text); border: 1px solid var(--border);\n  border-radius: 12px; padding: 1px 6px; font-size: 10px; font-weight: 600; cursor: pointer;\n}\n.chip-btn:hover { border-color: var(--accent); color: var(--accent); }\n.chip-btn.on { background: var(--ok-soft); border-color: var(--green); color: var(--green); }\n\n.kpi-card {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 6px 7px;\n}\n.kpi-title { font-size: 10px; color: var(--muted); font-weight: 600; }\n.kpi-val { font-size: 15px; font-weight: 700; margin-top: 2px; direction: ltr; text-align: right; color: var(--text); }\n.green-txt { color: var(--green); }\n\n.kpi-mini-stack {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 5px 7px; display: flex; flex-direction: column; gap: 3px; font-size: 9.5px;\n}\n.mini-line { display: flex; justify-content: space-between; color: var(--muted); }\n.mini-line strong { color: var(--text); font-weight: 600; }\n\n.arch-pill {\n  background: transparent; border: 1px solid var(--border); border-radius: 8px;\n  padding: 5px 4px; font-size: 9.5px; font-weight: 600; text-align: center; color: var(--green);\n}\n\n.match-result { font-size: 9.5px; font-weight: 600; margin-top: 4px; min-height: 12px; }\n.match-ok { color: var(--green); }\n.match-short { color: var(--danger); }\n.match-extra { color: var(--warn); }\n\n.list-box { display: flex; flex-direction: column; gap: 5px; }\n.rec-item {\n  background: var(--card); border: 1px solid var(--edge); border-radius: 10px;\n  padding: 6px 5px; border-right: 3px solid var(--green);\n}\nhtml:not(.themed) .rec-item { border-right-color: var(--accent); }\n.rec-item.kind-dup { background: var(--bad-soft); border-right-color: var(--danger); }\n.rec-item.kind-void { background: var(--void-soft); border-right-color: var(--void); }\n.rec-item.kind-manual { background: var(--man-soft); border-right-color: var(--man); }\n.rec-item.kind-samecar { background: var(--same-soft); border-right-color: var(--same); }\n.rec-item.kind-missing, .rec-item.kind-wrong { background: var(--warn-soft); border-right-color: var(--warn); }\n\n.rec-top { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 9.5px; gap: 3px; }\n.rec-amt { color: var(--green); font-size: 10px; white-space: nowrap; }\n.rec-item.kind-void .rec-amt { color: var(--void); text-decoration: line-through; }\nhtml:not(.themed) .rec-item.kind-void .rec-amt { color: #D7AEFB; }\n.rec-meta { font-size: 9.5px; color: var(--muted); margin-top: 2px; line-height: 1.3; word-break: break-word; }\n.rec-actions { display: flex; flex-direction: column; gap: 3px; margin-top: 5px; }\n.rec-actions button {\n  width: 100%; padding: 4px 4px; font-size: 9.5px; border-radius: 12px; border: 1px solid var(--edge);\n  background: var(--card2); color: var(--text); cursor: pointer; font-weight: 600;\n}\n.rec-actions button:hover { background: var(--surface-hover); border-color: var(--accent); }\n.rec-actions button.btn-v { color: var(--danger); }\n.rec-actions button.btn-r { color: var(--green); }\n\n.denom-stack { display: flex; flex-direction: column; gap: 3px; }\n.denom-item { display: flex; align-items: center; gap: 3px; font-size: 9.5px; }\n.denom-item span { width: 32px; color: var(--muted); font-weight: 600; }\n.denom-item input { flex: 1; text-align: center; padding: 3px 2px; }\n.cash-summary {\n  background: var(--input); border: 1px solid var(--border); border-radius: 6px;\n  padding: 5px; font-size: 9.5px; display: flex; flex-direction: column; gap: 2px;\n}\n\n.toast {\n  position: fixed; bottom: 24px; left: 5px; right: 5px; z-index: 99;\n  background: var(--solid); color: var(--text); border: 1px solid var(--edge);\n  box-shadow: 0 2px 8px rgba(0,0,0,0.45);\n  border-radius: 10px; padding: 6px 6px; font-size: 9.5px; font-weight: 600; text-align: center;\n}\n\n.footer {\n  padding: 4px 5px; background: var(--rail); border-top: 1px solid var(--border);\n  text-align: center; font-size: 9.5px; color: var(--muted); font-weight: 500;\n}\n/* v2.9.22: اسم البرنامج والإصدار في سطر، واسم أحمد في سطر تحته */\n.footer .foot-line { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }\n.footer .foot-app { color: var(--text); font-weight: 600; }\n/* v2.9.22: إطار بيبان مع الكيبورد بس (Tab)، مع الماوس مش بيظهر */\n.btn:focus-visible, .chip-btn:focus-visible, .tab-btn:focus-visible, .icon-btn:focus-visible,\nbutton:focus-visible, select:focus-visible, a:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }\n\n/* تكيف تلقائي عند تكبير عرض الشريط الجانبي بالسحب */\n@media (min-width: 210px) {  /* لوحة كروم الجانبية فقط (body.sp)؛ الشريط الملصوق يكبر بالـzoom */\n  body.sp { font-size: 12px; }\n  body.sp .logo { font-size: 13.5px; }\n  body.sp .badge { font-size: 10px; padding: 2px 7px; }\n  body.sp .tab-btn { font-size: 11px; padding: 6px 4px; }\n  body.sp .kpi-title { font-size: 10.5px; }\n  body.sp .kpi-val { font-size: 19px; }\n  body.sp .btn { font-size: 11.5px; min-height: 36px; padding: 9px 10px; }\n  body.sp .input { font-size: 11.5px; padding: 7px 8px; }\n  body.sp .rec-top { font-size: 11.5px; }\n  body.sp .rec-amt { font-size: 12px; }\n  body.sp .rec-meta { font-size: 10px; }\n  body.sp .rec-actions { flex-direction: row; }\n}\n\n/* v2.8: شريط تقدم الفحص + صف سبب الإلغاء + صف الإعدادات + زر تثبيت الموقع */\n.scan-prog { position: relative; background: var(--input); border: 1px solid var(--border); border-radius: 99px; height: 14px; overflow: hidden; }\n.scan-prog-fill { height: 100%; width: 0%; background: var(--fill); transition: width 0.3s ease; }\n.scan-prog-pct { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 9.5px; font-weight: 700; color: var(--text); direction: ltr; }\n.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: 10px; color: var(--muted); font-weight: 600; padding: 2px 1px; }\n.settings-row select { width: auto; padding: 3px 4px; }\n.icon-btn.pinned { color: var(--accent); border-color: var(--accent-soft); }\n.void-row { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }\n.void-row .void-btns { display: flex; gap: 3px; }\n.void-row .void-btns button { flex: 1; padding: 4px 2px; font-size: 10px; border-radius: 10px; border: 1px solid var(--edge); background: var(--card2); color: var(--text); cursor: pointer; font-weight: 600; }\n.void-row .void-btns button.btn-confirm { color: var(--danger); }\n.void-row .void-btns button:hover { background: var(--surface-hover); border-color: var(--accent); }\n\n/* v91: زر البوابة الكبير (التبويب المثبّت في كروم صغير بطبيعته، فده بديل واضح وسهل الضغط) */\n.btn.portal {\n  background: var(--portal-bg); border-color: var(--portal-bg); color: var(--portal-fg); font-weight: 800;\n  font-size: 13px; min-height: 44px; border-radius: 12px; margin: 5px 5px 0; width: calc(100% - 10px);\n  box-shadow: 0 0 0 2px var(--portal-ring);\n}\n.btn.portal:hover { background: var(--portal-bg-h); border-color: var(--portal-bg-h); }\n.btn.portal:active { transform: scale(0.98); }\n.settings-row { font-size: 10px; }\n.settings-row select { font-size: 10.5px; min-height: 26px; }\n\n/* v2.9.6: الإجمالي وعدد العمليات في نص الخانة */\n.kpi-card { text-align: center; }\n.kpi-val { text-align: center; }\n\n/* v2.9.9: «مُصمت» = من غير زجاج (كروت مصمتة) — نفس الثيم في البرنامج */\nhtml.flat { background-image: none !important; }\n/* v2.9.9: خلفية الثيم على الصفحة كلها (مش على body عشان الـ zoom) */\nhtml {\n  min-height: 100%;\n  background-color: var(--bg);\n  background-image:\n    radial-gradient(130% 55% at 85% 0%, var(--b0), transparent 70%),\n    radial-gradient(120% 50% at 10% 100%, var(--b1), transparent 70%),\n    radial-gradient(90% 40% at 0% 45%, var(--b2), transparent 70%),\n    linear-gradient(160deg, var(--g0), var(--g1) 55%, var(--g2));\n  background-attachment: fixed;\n}\n\n/* v2.9.13: لوحة أرقام المعاملة — بتكبر وتصغر مع عرض الشريط (الشريط كله بيتزوّم حسب عرضه) */\n.kp-toggle { display: flex; align-items: center; justify-content: center; gap: 6px; }\n.kp { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 6px 0 8px; direction: ltr; }\n.kp .key {\n  aspect-ratio: 1.25 / 1; min-height: 30px; border-radius: 9px;\n  border: 1px solid var(--edge); background: var(--card); color: var(--text);\n  font: 700 19px "Segoe UI", Tahoma, Arial, sans-serif;\n  display: flex; align-items: center; justify-content: center; cursor: pointer;\n  user-select: none; -webkit-user-select: none; touch-action: manipulation; padding: 0;\n  transition: background .08s, transform .08s;\n}\n.kp .key:hover { border-color: var(--accent); }\n.kp .key.fn { color: var(--danger); font-size: 16px; }\n.kp .key.enter { grid-column: 1 / -1; aspect-ratio: auto; height: 34px; background: var(--fill); border-color: var(--fill); color: var(--on-fill); }\n.kp .key.on, .kp .key:active { background: var(--accent); border-color: var(--accent); color: var(--bg); transform: scale(.93); }\n.kp .key.enter.on, .kp .key.enter:active { background: var(--fill-h); color: var(--on-fill); }\n.side-sw { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 3px 4px 3px 10px;\n  border: 1px solid var(--fill); background: var(--fill); color: var(--on-fill); font: 700 12px "Segoe UI", Tahoma, sans-serif; cursor: pointer; }\n.side-sw .side-dot { width: 16px; height: 16px; border-radius: 50%; background: var(--on-fill); }\n.side-sw.left { flex-direction: row-reverse; padding: 3px 10px 3px 4px; }\n\n/* v2.9.14: التابات شكل زراير بنفس حجم التابات القديمة */\n.tabs { grid-template-columns: repeat(2, 1fr); }\n.tab-btn { border: 1px solid var(--edge); background: var(--card); color: var(--text); white-space: nowrap; }\n.tab-btn:hover { background: var(--card2); border-color: var(--accent); }\n.tab-btn.active { background: var(--fill); border-color: var(--fill); color: var(--on-fill); }\n/* v2.9.14: نصوص الإعدادات أصغر وفي سطر واحد بس واضحة */\n.settings-row { font-size: 9.5px; color: var(--text); white-space: nowrap; gap: 4px; }\n.settings-row > span { flex: 0 0 auto; }\n.settings-row select { font-size: 9.5px; min-height: 24px; flex: 0 1 auto; min-width: 0; padding: 2px 2px; }\n#archStatus { margin-top: 6px; }\n/* v2.9.21: الأرشفة تحت في آخر الشريط فوق اسم البرنامج */\n#archStatus.arch-bottom { margin: 4px 5px; flex: 0 0 auto; }\n/* v2.9.18: سطر آخر دفعة تحت الأرشفة (للعرض بس) */\n#payLast { margin-top: 4px; cursor: default; }\n\n/* v2.9.17: زرار المعاملة اليدوية + سهم آخر قراءات الدفع */\n.split-row { display: flex; gap: 3px; }\n.split-row .btn.full { flex: 1 1 auto; width: auto; min-width: 0; }\n.split-row .split-arrow { flex: 0 0 22px; padding-left: 0; padding-right: 0; }\n.pay-hint { font-size: 10px; color: var(--accent); cursor: pointer; text-align: center; margin-top: 2px; }\n.pay-hint:hover { text-decoration: underline; }\n.pay-item { display: block; width: 100%; margin-top: 3px; text-align: start; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n\n/* v2.9.20: ⚙ إعدادات + تنبيه اليدوي */\n#btnSettings { margin-top: 2px; }\n#setBox .settings-row { padding: 3px 1px; }\n/* الشريط ضيق: العنوان فوق والاختيار تحته عشان الكلام يبان كامل */\n#setBox .settings-row { flex-direction: column; align-items: stretch; gap: 2px; white-space: normal; }\n#setBox .settings-row > span { text-align: start; }\n#setBox .settings-row select { width: 100%; max-width: none; }\n#setBox .settings-row .side-sw { align-self: stretch; }\n#setBox .set-title { font-size: 10px; font-weight: 700; color: var(--accent); text-align: center; margin-bottom: 2px; }\n#btnSetSave { margin-top: 4px; }\n#btnQuickManual.pay-alert { position: relative; background: var(--warn-soft); border: 2px solid var(--warn); color: var(--warn); }\n#btnQuickManual.pay-alert::after { content: attr(data-count); position: absolute; top: -7px; left: -5px; min-width: 16px; height: 16px;\n  padding: 0 3px; border-radius: 8px; background: #F59E0B; color: #fff; font-size: 10px; font-weight: 800; line-height: 16px; text-align: center; box-sizing: border-box; }\n\n/* v2.9.23: تنبيه القراية + زرار ظبط الإضافة */\n.read-warn { color: var(--warn); border: 1px solid var(--warn); background: var(--warn-soft); cursor: pointer; white-space: normal; line-height: 1.35; }\n#btnFixExt.confirm { border: 1px solid var(--warn); color: var(--warn); }\n/* v2.9.24: ظبط الإضافة بباسورد المشرف + تنبيه الساعة/النسخة */\n.fix-box { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding: 5px; border: 1px solid var(--warn); border-radius: 8px; }\n.fix-box #fixMsg { color: var(--warn); white-space: normal; line-height: 1.35; }\n.fix-box .input { width: 100%; box-sizing: border-box; }\n.fix-chk { display: flex; align-items: center; gap: 4px; font-size: 9.5px; color: var(--text); cursor: pointer; }\n.sys-warn { cursor: default; }\n', 'sidepanel.js': 'const API = "http://127.0.0.1:47221";\n// v2.9.5: كود سري بين الإضافة والبرنامج (البرنامج بيكتبه في config.js لما يفك الإضافة). من غيره البرنامج بيرفض أي طلب.\nconst BRIDGE_TOKEN = (typeof A2R_BRIDGE_TOKEN === "string") ? A2R_BRIDGE_TOKEN : "";\nlet SUP_KEY = "";   // مفتاح المشرف للشريط ده بس (بيخلص لوحده بعد شوية)\nvar EXT_VER = (() => { try { return String(chrome.runtime.getManifest().version || ""); } catch (_) { return ""; } })();   // v2.9.24 (2.9.25: تنبيه القراية للموظف + سبب رفض الإلغاء)\nfunction verLess(a, b) {\n  const x = String(a || "").split(".").map(Number), y = String(b || "").split(".").map(Number);\n  for (let i = 0; i < Math.max(x.length, y.length); i++) {\n    const p = x[i] || 0, q = y[i] || 0;\n    if (isNaN(p) || isNaN(q)) return false;\n    if (p !== q) return p < q;\n  }\n  return false;\n}\nfunction bridgeHeaders(extra = {}) {\n  const h = Object.assign({ "X-A2R-Token": BRIDGE_TOKEN, "X-A2R-Ext": EXT_VER }, extra);\n  if (SUP_KEY) h["X-A2R-Sup"] = SUP_KEY;\n  return h;\n}\nconst IS_SLIM = new URLSearchParams(location.search).get("mode") === "slim";\n\nlet state = {\n  connected: false,\n  systemSum: 0,\n  records: [],\n  units: [],\n  terminals: {},\n  isSupervisor: false,\n  metaLoaded: false,\n  initialSynced: false,\n  isProcessing: false,\n};\n\nconst $ = (id) => document.getElementById(id);\n\n// v2.9.6: لغة الشريط بتتبع لغة البرنامج (عربي / English) — البرنامج بيبعتها في /api/status\nconst EN = {\n  "● متصل": "● Connected", "● مغلق": "● Closed",\n  "تشغيل الإضافة تلقائيًا على هذا الموقع": "Auto-run the extension on this site",\n  "الإضافة تعمل دائمًا على بوابة المرور": "The extension always runs on the traffic portal",\n  "الإضافة مثبتة على هذا الموقع — اضغط للإيقاف": "Extension pinned on this site — click to stop",\n  "إظهار البرنامج": "Show program", "مكان الشريط": "Sidebar side", "يمين": "Right", "شمال": "Left", "إغلاق": "Close",\n  "الرئيسية": "Home", "السجلات": "Records", "الأرشيف": "Archive",\n  "إجمالي السيستم": "Total Sum", "عدد العمليات": "Operations",\n  "مطبوع اليوم": "Printed today", "ملغي": "Voided", "مكرر": "Duplicate",\n  "⚡ فحص اليوم": "⚡ Scan Today", "⏳ جاري الفحص...": "⏳ Scanning...",\n  "📄 ملخص الفحص PDF": "📄 PDF Summary", "اختر الوحدة للملخص": "Choose unit for summary",\n  "الماكينة: —": "Terminal: —", "📄 فتح الملخص PDF": "📄 Open Summary PDF",\n  "⏳ جاري الفتح...": "⏳ Opening...",\n  "➕ معاملة يدوية": "➕ Manual", "معاملة يدوية PDF": "Manual Receipt PDF",\n  "المبلغ + Enter *": "Amount + Enter *", "اسم المؤمن له (اختياري)": "Insured Name (Optional)",\n  "رقم اللوحة (اختياري)": "Plate No (Optional)", "وحدة المرور (اختياري)": "Traffic Unit (Optional)",\n  "اختر الوحدة (إجباري)": "Choose unit (required)",\n  "توليد وطباعة (Enter)": "Generate & Print (Enter)", "⏳ جاري التنفيذ...": "⏳ Working...",\n  "🔍 عرض السجل": "🔍 Records Viewer", "عرض السجل": "Records", "🖨️ طباعة الأخير": "🖨️ Reprint Last", "📊 ملخص الفحص": "📊 Inspection summary", "أرقام المعاملة": "Transaction no.", "يمين": "Right", "شمال": "Left", "امسح آخر رقم": "Delete last digit", "امسح الخانة كلها": "Clear the field", "دخول": "Enter", "خانة «رقم المعاملة» مش ظاهرة في الصفحة": "Transaction number field is not on this page",\n  "الرجوع التلقائي": "Auto return", "إيقاف": "Off",\n  "الإيصالات المفتوحة": "Open receipts", "إيقاف الإغلاق": "Don\'t close",\n  // v2.9.20: ⚙ إعدادات\n  "⚙ إعدادات": "⚙ Settings", "⚙ الإعدادات": "⚙ Settings", "الرجوع للبوابة بعد": "Back to portal after",\n  "اقفل الإيصالات بعد": "Close receipts after", "تنبيه اليدوي بعد": "Manual alert after",\n  "مكان الإضافة": "Sidebar side", "حفظ": "Save", "✓ اتحفظت الإعدادات": "✓ Settings saved",\n  // v2.9.23\n  "🔄 ظبط الإضافة (رجّعها زي الأول)": "🔄 Reset extension (back to normal)",\n  "البوابة ترجع 100% والشريط يمين بعرضه التلقائي، وتاب البوابة يتعمل له تحديث. أرقام الدخول واللغة والألوان وبيانات البرنامج مابتتمسحش":\n    "Portal zoom back to 100%, sidebar right with automatic width, and the portal tab reloads. Login numbers, language, colours and program data are kept",\n  "✓ اتحفظت — وقت تنبيه اليدوي محتاج البرنامج يكون شغال": "✓ Saved — the manual alert time needs the program running",\n  "الإيصال مجاش — اعمل يدوي": "No receipt yet — make it manual",\n  "بحث اسم، لوحة، شاسيه، مبلغ...": "Search name, plate, chassis, amount...",\n  "كل الحالات": "All statuses", "سليم": "Valid", "يدوي": "Manual",\n  "بحث في الأرشيف...": "Search archive...", "🔎 بحث": "🔎 Search",\n  "كلمة مرور المشرف": "Supervisor password", "دخول المشرف": "Supervisor login",\n  "آخر 7 أيام (للمشرف: الكل)": "Last 7 days (supervisor: all)",\n  "وضع المشرف — كل الأيام متاحة": "Supervisor mode — all days available",\n  "● الأرشفة جاهزة": "● Archive ready",\n  "استلام إيصالات كروم": "Receive Chrome receipts", "تشغيل": "On", "متوقف": "Off",\n  "📄 فتح": "📄 Open", "🖨️ طباعة": "🖨️ Print", "↩️ استرجاع": "↩️ Restore", "❌ إلغاء": "❌ Void",\n  "تأكيد الإلغاء": "Confirm void", "تراجع": "Cancel", "📄 فتح الإيصال": "📄 Open Receipt",\n  "لا توجد نتائج": "No results", "اضغط (⚡ فحص اليوم)": "Press (⚡ Scan Today)",\n  "لا توجد أيام مؤرشفة": "No archived days",\n  "تعذر الفتح": "Could not open", "✓ أُرسل للطابعة": "✓ Sent to printer", "تعذرت الطباعة": "Could not print",\n  "البرنامج مغلق": "Program is closed", "البرنامج مغلق — شغّل A2R SYSTEM": "Program is closed — start A2R SYSTEM",\n  "✓ تم الاسترجاع": "✓ Restored", "تعذر الاسترجاع": "Could not restore",\n  "✓ تم الإلغاء": "✓ Voided", "تعذر الإلغاء": "Could not void", "تعذر البحث": "Search failed",\n  "✓ تم حفظ إعداد الرجوع التلقائي": "✓ Auto return setting saved",\n  "✓ تم حفظ عدد الإيصالات المفتوحة": "✓ Open receipts limit saved",\n  "لا توجد إيصالات اليوم": "No receipts today", "اختر الوحدة أولاً": "Choose the unit first",\n  "✓ تم فتح ملخص الفحص PDF": "✓ PDF summary opened", "تعذر إنشاء الملخص": "Could not create summary",\n  "أدخل المبلغ أولاً": "Enter the amount first", "مبلغ غير صالح": "Invalid amount",\n  "✓ تمت إعادة طباعة الأخير": "✓ Last receipt reprinted", "لا يوجد إيصال اليوم": "No receipt today",\n  "✓ تم تفعيل المشرف": "✓ Supervisor enabled", "كلمة المرور غير صحيحة": "Incorrect password",\n  // رسايل البرنامج نفسه (بتيجي بالعربي من السيرفر)\n  "مجلد الإيصالات غير موجود": "Receipts directory not found!", "pdftotext.exe غير موجود": "pdftotext.exe not found",\n  "جاري الفحص بالفعل...": "Scan already running...", "لا يوجد إيصال مطبوع اليوم": "No receipt printed today",\n  "الملف غير موجود": "File not found", "المعاملة غير موجودة": "Transaction not found",\n  "ReportLab غير مثبت": "ReportLab is not installed", "الأرشفة تعمل بالفعل": "Archiving already running",\n  "يرجى اختيار الوحدة أولاً": "Please choose the unit first",\n  "لا توجد إيصالات اليوم لعمل الملخص": "No receipts today to build the summary",\n};\nconst EN_RX = [\n  [/^(\\d+) ثانية$/, (m) => `${m[1]} sec`],\n  [/^(\\d+) إيصال(?:ات)?$/, (m) => `${m[1]} receipt${m[1] === "1" ? "" : "s"}`],\n  [/^(\\d+) (?:دقيقة|دقايق)$/, (m) => `${m[1]} min`],\n  [/^لا توجد إيصالات بتاريخ (.+)$/, (m) => `No receipts dated ${m[1]}`],\n  [/^مقفول مؤقتًا \\((\\d+)ث\\)$/, (m) => `Locked for now (${m[1]}s)`],\n];\nlet LANG = "ar";\ntry { if (localStorage.getItem("a2r_lang") === "en") LANG = "en"; } catch (_) {}\nfunction T(ar) {\n  if (LANG !== "en" || ar == null) return ar;\n  const k = String(ar);\n  if (Object.prototype.hasOwnProperty.call(EN, k)) return EN[k];\n  for (const [rx, f] of EN_RX) { const m = k.match(rx); if (m) return f(m); }\n  return k;\n}\nconst L = (ar, en) => (LANG === "en" ? en : ar);\nconst _orig = new WeakMap();\nfunction translateStatic() {\n  const html = document.documentElement;\n  html.lang = LANG;\n  html.dir = LANG === "en" ? "ltr" : "rtl";\n  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);\n  const nodes = [];\n  while (walker.nextNode()) nodes.push(walker.currentNode);\n  for (const n of nodes) {\n    const p = n.parentElement;\n    if (!p || p.closest("[data-dyn]") || p.tagName === "SCRIPT" || p.tagName === "STYLE") continue;\n    if (!_orig.has(n)) {\n      const t = n.nodeValue.trim();\n      if (!t || !/[\\u0600-\\u06FF]/.test(t)) continue;\n      _orig.set(n, n.nodeValue);\n    }\n    const o = _orig.get(n);\n    const t = o.trim();\n    n.nodeValue = o.replace(t, T(t));\n  }\n  document.querySelectorAll("[placeholder],[title]").forEach((el) => {\n    for (const a of ["placeholder", "title"]) {\n      if (!el.hasAttribute(a)) continue;\n      const key = "a2rOrig_" + a;\n      if (el.dataset[key] === undefined) {\n        const v = el.getAttribute(a);\n        if (!/[\\u0600-\\u06FF]/.test(v)) continue;\n        el.dataset[key] = v;\n      }\n      el.setAttribute(a, T(el.dataset[key]));\n    }\n  });\n}\nfunction setLang(lang, force = false) {\n  const l = lang === "en" ? "en" : "ar";\n  if (l === LANG && !force) return;\n  LANG = l;\n  try { localStorage.setItem("a2r_lang", l); } catch (_) {}\n  try { chrome.storage.local.set({ a2r_lang: l }); } catch (_) {}\n  translateStatic();\n  // النصوص اللي بتتكتب بالكود بتتحدّث مع أول تحديث بعد كده\n  state.metaLoaded = false;\n  populateSelects();\n  if (typeof renderRecords === "function") { try { renderRecords(); } catch (_) {} }\n}\n\n// v91: تكبير كل المحتوى (الخطوط والأزرار وخانة الإجمالي) مع عرض الشريط\nconst BASE_W = 132;\nfunction fitScale() {\n  const b = document.body;\n  if (!b) return;\n  if (!IS_SLIM) { b.classList.add("sp"); return; }\n  const z = Math.max(1, Math.min(3.6, window.innerWidth / BASE_W));\n  b.style.zoom = String(z);\n  b.style.height = (window.innerHeight / z) + "px";\n}\nwindow.addEventListener("resize", fitScale);\n\n\nfunction showToast(msg, ms = 2400) {\n  const el = $("toast");\n  el.textContent = T(msg);\n  el.classList.remove("hidden");\n  clearTimeout(el._t);\n  el._t = setTimeout(() => el.classList.add("hidden"), ms);\n}\n\nfunction fmtMoney(n) {\n  return Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });\n}\n\nfunction todayISO() {\n  const d = new Date();\n  const y = d.getFullYear();\n  const m = String(d.getMonth() + 1).padStart(2, "0");\n  const day = String(d.getDate()).padStart(2, "0");\n  return `${y}-${m}-${day}`;\n}\n\nfunction tokenProblem(r) {\n  if (r.status === 401 || r.status === 403) {\n    const extPage = /\\bEdg\\//.test(navigator.userAgent || "") ? "edge://extensions" : "chrome://extensions";\n    showToast(L(`الإضافة محتاجة تتحدّث: افتح البرنامج مرة وبعدين Reload للإضافة من ${extPage}`,\n      `The extension needs updating: open the program once, then Reload the extension in ${extPage}`), 6000);\n    return true;\n  }\n  return false;\n}\n\nasync function apiGet(path) {\n  const r = await fetch(API + path, { cache: "no-store", headers: bridgeHeaders() });\n  if (!r.ok) { tokenProblem(r); throw new Error("HTTP " + r.status); }\n  return await r.json();\n}\n\nasync function apiPost(path, body = {}) {\n  const r = await fetch(API + path, {\n    method: "POST",\n    headers: bridgeHeaders({ "Content-Type": "application/json" }),\n    body: JSON.stringify(body),\n  });\n  if (!r.ok) {\n    tokenProblem(r);\n    // v2.9.25: سبب الرفض الحقيقي من البرنامج (مثلاً «السبب قصير») بيوصل للي نده\n    const err = new Error("HTTP " + r.status);\n    try { const b = await r.json(); if (b && b.error) err.body = b; } catch (_) {}\n    throw err;\n  }\n  return await r.json();\n}\n\nfunction setConnected(ok, version = "") {\n  state.connected = ok;\n  const b = $("connBadge");\n  if (ok) {\n    b.textContent = T("● متصل");\n    b.className = "badge online";\n    if (version) $("footVer").textContent = `${APP_LABEL} ${version}`;   // v2.9.22: اسم أحمد في سطر لوحده تحته\n  } else {\n    b.textContent = T("● مغلق");\n    b.className = "badge offline";\n  }\n}\n\nfunction populateSelects() {\n  if (state.metaLoaded) return;\n  const keepM = $("mUnit") ? $("mUnit").value : "", keepS = $("sumUnit") ? $("sumUnit").value : "";\n  const fill = (sel, items, placeholder) => {\n    if (!sel) return;\n    sel.innerHTML = "";\n    const opt0 = document.createElement("option");\n    opt0.value = "";\n    opt0.textContent = placeholder;\n    sel.appendChild(opt0);\n    items.forEach((v) => {\n      const o = document.createElement("option");\n      o.value = v;\n      o.textContent = v;\n      sel.appendChild(o);\n    });\n  };\n  fill($("mUnit"), state.units, T("وحدة المرور (اختياري)"));\n  fill($("sumUnit"), state.units, T("اختر الوحدة (إجباري)"));\n  if (keepM && $("mUnit")) $("mUnit").value = keepM;\n  if (keepS && $("sumUnit")) $("sumUnit").value = keepS;\n  state.metaLoaded = true;\n}\n\n// v2.9.9: الشريط بياخد ألوان البرنامج (البرنامج بيبعت الثيم الحالي في /api/status). البرنامج القديم مش بيبعته\n// → الشريط بيفضل بألوانه القديمة (الافتراضي في sidepanel.css). لو البرنامج اتقفل بيفضل على آخر ألوان وصلت.\nlet APP_LABEL = "A2R SYSTEM";\nlet _themeSig = "";\nconst _THEME_VARS = {\n  "--bg": "bg", "--solid": "solid", "--sub": "sub", "--card": "card", "--card2": "glass2", "--edge": "edge",\n  "--border": "border", "--line": "line", "--text": "text", "--muted": "muted", "--accent": "acc",\n  "--accent-h": "acc_hover", "--on-accent": "on_acc", "--acc2": "acc2", "--accent-soft": "acc_soft",\n  "--acc2-soft": "acc2_soft", "--green": "ok", "--ok-soft": "ok_soft", "--danger": "bad", "--bad-soft": "bad_soft",\n  "--warn": "warn", "--warn-soft": "warn_soft", "--man": "man", "--man-soft": "man_soft", "--void": "void",\n  "--void-soft": "void_soft", "--same": "same", "--same-soft": "same_soft", "--wrong": "wrong", "--input": "input",\n  "--hover": "hover", "--track": "track", "--rail": "rail", "--g0": "g0", "--g1": "g1", "--g2": "g2",\n  "--b0": "b0", "--b1": "b1", "--b2": "b2", "--logo-a0": "logo_a0", "--logo-a1": "logo_a1",\n  "--logo-t0": "logo_t0", "--logo-t1": "logo_t1", "--logo-sh": "logo_sh", "--fill": "acc", "--fill-h": "acc_hover",\n  "--on-fill": "on_acc", "--scroll": "scroll",\n};\nfunction applyTheme(t) {\n  if (!t || typeof t !== "object") return;\n  const sig = JSON.stringify(t);\n  if (sig === _themeSig) return;\n  _themeSig = sig;\n  const vars = {};\n  for (const k in _THEME_VARS) {\n    const v = t[_THEME_VARS[k]];\n    if (typeof v === "string" && v && v.length < 64 && /^[#a-zA-Z0-9(),.\\s%-]+$/.test(v)) vars[k] = v;\n  }\n  vars["--scheme"] = t.mode === "light" ? "light" : "dark";\n  const st = document.documentElement.style;\n  for (const k in vars) if (k !== "--scheme") st.setProperty(k, vars[k]);\n  st.colorScheme = vars["--scheme"];\n  const root = document.documentElement;\n  root.classList.add("themed");\n  root.classList.toggle("light", t.mode === "light");\n  root.classList.toggle("flat", !!t.flat);\n  try { localStorage.setItem("a2r_theme_vars", JSON.stringify(vars)); } catch (_) {}\n  // الإطار اللي حوالين الشريط في الصفحة (content_sidebar.js) بياخد نفس الألوان\n  try {\n    chrome.storage.local.set({ a2r_ui_colors: { bg: vars["--bg"] || "", border: vars["--border"] || "",\n      accent: vars["--accent"] || "", soft: vars["--accent-soft"] || "", grip: vars["--muted"] || "" } });\n  } catch (_) {}\n}\n\nfunction applyStatus(d) {\n  if (d && (d.lang === "en" || d.lang === "ar")) setLang(d.lang);\n  if (d && typeof d.app_name === "string" && d.app_name) APP_LABEL = d.app_name;\n  try { if (d && d.theme) applyTheme(d.theme); } catch (_) {}\n  setConnected(true, d.version || "");\n  if (d.units && d.units.length) {\n    state.units = d.units;\n    state.terminals = d.terminals || {};\n    populateSelects();\n  }\n  try { applyIngestStatus(d); } catch (_) {}\n  const wasSup = state.isSupervisor;\n  state.isSupervisor = !!d.is_supervisor;\n  if (wasSup !== state.isSupervisor) { try { if (window.__a2rReadWarnRepaint) window.__a2rReadWarnRepaint(); } catch (_) {} }   // v2.9.25\n  if (wasSup && !state.isSupervisor) {\n    // v2.9.5: صلاحية المشرف خلصت (بتقفل لوحدها بعد مدة) — نرجّع خانة الباسورد\n    SUP_KEY = "";\n    $("archAuthRow").style.display = "";\n    $("archRoleHint").textContent = T("آخر 7 أيام (للمشرف: الكل)");\n  }\n  $("kpiPrinted").textContent = String(d.printed_today || 0);\n  try {\n    // v2.9.17: دفع من البوابة عدّى عليه دقيقة من غير إيصال\n    const pp = d.pay_pending || {};\n    // v2.9.20: العدد = القراءات اللي عدّى عليها وقت التنبيه (بيتحدد من ⚙) — البرنامج القديم مابيبعتش overdue\n    const od = pp.overdue !== undefined ? Number(pp.overdue || 0) : ((Number(pp.count || 0) > 0 && pp.show === true) ? 1 : 0);\n    $("payHint").classList.toggle("hidden", !(od > 0));\n    const qm = $("btnQuickManual");\n    qm.classList.toggle("pay-alert", od > 0);\n    if (od > 0) qm.dataset.count = String(od); else delete qm.dataset.count;\n    if (d.pay_alert_sec !== undefined) {\n      state.payAlertSec = Number(d.pay_alert_sec) || 60;\n      const sp = $("selPayAlert");\n      if (sp && $("setBox").classList.contains("hidden")) setPayAlertSel(state.payAlertSec);\n    }\n  } catch (_) {}\n\n  const s = d.summary || {};\n  state.systemSum = Number(s.total_sum || 0);\n  $("kpiCount").textContent = String(s.total_count || 0);\n  $("kpiSum").textContent = fmtMoney(state.systemSum);\n  $("kpiVoid").textContent = String(s.void_count || 0);\n  $("kpiDup").textContent = String(s.duplicates || 0);\n\n  const archEl = $("archStatus");\n  if (d.archive_done_today) {\n    archEl.textContent = L("✓ الأرشفة مكتملة", "✓ Archive done") + (d.archive_time ? " (" + d.archive_time + ")" : "");\n    archEl.style.color = "var(--green)";\n  } else {\n    archEl.textContent = T("● الأرشفة جاهزة");\n    archEl.style.color = "var(--muted)";\n  }\n\n  try {\n    // v2.9.18: آخر دفعة من البوابة النهارده — للعرض بس (مابيتداسش عليه ومابيغيّرش أي حاجة)\n    const pl = d.pay_last || null;\n    const plEl = $("payLast");\n    if (plEl) {\n      if (!pl || !pl.time) {\n        plEl.classList.add("hidden");\n      } else {\n        const amt = Number(pl.amount || 0).toFixed(2);\n        const head = L("آخر دفعة ", "Last payment ") + pl.time + "  " + amt;   // v2.9.21: من غير شُرط ومن غير كلام الحالة — العلامة واللون بس\n        let txt, col, tip;\n        if (pl.dup) { txt = "⚠️ " + head; tip = L("مكرر (يدوي + PDF)", "duplicate (manual + PDF)"); col = "var(--danger)"; }\n        else if (pl.state === "pdf") { txt = "✓ " + head; tip = L("الإيصال وصل", "receipt arrived"); col = "var(--green)"; }\n        else if (pl.state === "manual") { txt = "✓ " + head; tip = L("اتعمل يدوي", "done as manual"); col = "var(--text)"; }\n        else { txt = "⏳ " + head; tip = L("مستني الإيصال", "waiting for receipt"); col = "var(--warn)"; }\n        plEl.title = tip;\n        plEl.textContent = txt;\n        plEl.style.color = col;\n        plEl.classList.remove("hidden");\n      }\n    }\n  } catch (_) {}\n\n  try {\n    // v2.9.24: تنبيه عرض بس — ساعة الجهاز عن البوابة / الإضافة أقدم من نسخة البرنامج\n    const msgs = [];\n    if (d.clock_skew && d.clock_skew.text) msgs.push(String(d.clock_skew.text));\n    if (d.ext_expected && EXT_VER && verLess(EXT_VER, d.ext_expected)) {\n      msgs.push(L(`⚠️ الإضافة قديمة (${EXT_VER}) — المفروض ${d.ext_expected}. اعمل ↻ من chrome://extensions أو شيلها وضيفها من فولدر البرنامج`,\n                  `⚠️ Extension is old (${EXT_VER}) — should be ${d.ext_expected}. Press ↻ in chrome://extensions or remove it and load it from the program folder`));\n    }\n    const sw = $("sysWarn");\n    if (sw) {\n      if (msgs.length) { sw.textContent = msgs.join(" • "); sw.classList.remove("hidden"); }\n      else sw.classList.add("hidden");\n    }\n  } catch (_) {}\n\n  if (state.isSupervisor) {\n    $("archAuthRow").style.display = "none";\n    $("archRoleHint").textContent = T("وضع المشرف — كل الأيام متاحة");\n  }\n\n  // شريط تقدم الفحص (v2.8)\n  state.isProcessing = !!d.is_processing;\n  const progEl = $("scanProg");\n  if (progEl) {\n    if (state.isProcessing) {\n      const pct = Math.max(0, Math.min(100, Math.round(Number(d.progress || 0) * 100)));\n      progEl.classList.remove("hidden");\n      $("scanProgFill").style.width = pct + "%";\n      $("scanProgPct").textContent = pct + "%";\n    } else {\n      progEl.classList.add("hidden");\n    }\n  }\n}\n\n// ---------- v2.9.20: ⚙ إعدادات (الرجوع للبوابة + قفل الإيصالات + تنبيه اليدوي + مكان الإضافة) ----------\nconst PAY_ALERT_OPTS = [10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600];\nfunction setPayAlertSel(sec) {\n  const sp = $("selPayAlert");\n  if (!sp) return;\n  const v = Math.max(10, Math.min(600, Math.round(Number(sec) || 60)));\n  if (!PAY_ALERT_OPTS.includes(v) && !sp.querySelector(`option[value="${v}"]`)) {\n    const o = document.createElement("option");\n    o.value = String(v); o.textContent = T(v + " ثانية");\n    sp.appendChild(o);\n  }\n  sp.value = String(v);\n}\nfunction loadSettingsBox() {\n  try {\n    chrome.storage.local.get({ a2r_idle_sec: 30, a2r_receipt_limit: 4, a2r_sidebar_side: "right" }, (res) => {\n      if (chrome.runtime.lastError) return;\n      const v = Number(res.a2r_idle_sec);\n      let vv = isNaN(v) ? 30 : v;\n      if (vv > 60) vv = 60;\n      if (vv > 0 && vv < 5) vv = 5;\n      vv = vv > 0 ? Math.round(vv / 5) * 5 : 0;\n      $("selIdle").value = String(vv);\n      const n = Number(res.a2r_receipt_limit);\n      $("selReceiptLimit").value = String(Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : 4);\n      const ss = $("selSide");\n      if (ss) ss.value = res.a2r_sidebar_side === "left" ? "left" : "right";\n    });\n  } catch (_) {}\n  setPayAlertSel(state.payAlertSec || 60);\n}\nfunction setupSettingsBox() {\n  const btn = $("btnSettings"), box = $("setBox");\n  if (!btn || !box) return;\n  const arr = $("setArr");\n  btn.addEventListener("click", () => {\n    const open = box.classList.contains("hidden");\n    if (open) loadSettingsBox();\n    box.classList.toggle("hidden", !open);\n    if (arr) arr.textContent = open ? "▴" : "▾";\n  });\n  $("btnSetSave").addEventListener("click", async () => {\n    const upd = {\n      a2r_idle_sec: Number($("selIdle").value),\n      a2r_receipt_limit: Number($("selReceiptLimit").value),\n    };\n    if (IS_SLIM && $("selSide")) upd.a2r_sidebar_side = $("selSide").value === "left" ? "left" : "right";\n    try { chrome.storage.local.set(upd); } catch (_) {}\n    let progOk = true;\n    try {\n      const sec = Number($("selPayAlert").value) || 60;\n      const r = await apiPost("/api/pay_alert", { sec });\n      if (r && r.ok && r.sec) state.payAlertSec = Number(r.sec);\n      else progOk = false;\n    } catch (_) { progOk = false; }\n    box.classList.add("hidden");\n    if (arr) arr.textContent = "▾";\n    showToast(progOk ? "✓ اتحفظت الإعدادات" : "✓ اتحفظت — وقت تنبيه اليدوي محتاج البرنامج يكون شغال");\n    try { refreshStatus(); } catch (_) {}\n  });\n}\n\nasync function refreshStatus() {\n  try {\n    const d = await apiGet("/api/status");\n    applyStatus(d);\n    if (!state.initialSynced) {\n      state.initialSynced = true;\n      const cnt = Number((d.summary || {}).total_count || 0);\n      if (cnt === 0 && !d.is_processing) {\n        apiPost("/api/scan", { date: todayISO() })\n          .then(async (res) => {\n            if (res && res.ok) {\n              const d2 = await apiGet("/api/status");\n              applyStatus(d2);\n              await refreshRecords();\n            }\n          })\n          .catch(() => {});\n      }\n    }\n    return true;\n  } catch (_) {\n    setConnected(false);\n    return false;\n  }\n}\n\nasync function refreshRecords() {\n  try {\n    const d = await apiGet("/api/records");\n    state.records = d.records || [];\n    renderRecords();\n  } catch (_) {}\n}\n\nfunction renderRecords() {\n  const q = ($("recSearch").value || "").trim().toLowerCase();\n  const filt = $("recFilter").value;\n  const list = $("recList");\n  list.innerHTML = "";\n\n  let shown = 0;\n  let shownSum = 0;\n  state.records.forEach((r) => {\n    if (filt !== "all" && r.kind !== filt) return;\n    if (q) {\n      const hay = `${r.unit} ${r.plate} ${r.insured} ${r.amount} ${r.chassis} ${r.motor} ${r.file} ${r.status_text}`.toLowerCase();\n      if (!hay.includes(q)) return;\n    }\n    shown++;\n    if (!r.is_void) shownSum += Number(r.amount || 0);\n\n    const card = document.createElement("div");\n    card.className = `rec-item kind-${r.kind || "ok"}` + (r.same_car && !["dup", "void", "missing", "wrong"].includes(r.kind) ? " kind-samecar" : "");\n\n    const top = document.createElement("div");\n    top.className = "rec-top";\n    const title = document.createElement("span");\n    title.textContent = `#${r.idx} ${r.plate !== "-" ? r.plate : r.insured}`;\n    const amt = document.createElement("span");\n    amt.className = "rec-amt";\n    amt.textContent = fmtMoney(r.amount);\n    top.append(title, amt);\n\n    const meta = document.createElement("div");\n    meta.className = "rec-meta";\n    meta.textContent = `${r.insured} | ${r.time} · ${r.status_text}`;\n\n    const acts = document.createElement("div");\n    acts.className = "rec-actions";\n\n    const bOpen = document.createElement("button");\n    bOpen.textContent = T("📄 فتح");\n    bOpen.addEventListener("click", () => apiPost("/api/open_file", { file: r.file }).catch(() => showToast("تعذر الفتح")));\n\n    const bPrint = document.createElement("button");\n    bPrint.textContent = T("🖨️ طباعة");\n    bPrint.addEventListener("click", async () => {\n      try {\n        const res = await apiPost("/api/reprint", { file: r.file });\n        showToast(res.ok ? "✓ أُرسل للطابعة" : "تعذرت الطباعة");\n      } catch (_) { showToast("البرنامج مغلق"); }\n    });\n\n    const bVoid = document.createElement("button");\n    if (r.is_void) {\n      bVoid.className = "btn-r";\n      bVoid.textContent = T("↩️ استرجاع");\n      bVoid.addEventListener("click", async () => {\n        try {\n          await apiPost("/api/unvoid", { file: r.file });\n          showToast("✓ تم الاسترجاع");\n          await refreshStatus();\n          await refreshRecords();\n        } catch (_) { showToast("تعذر الاسترجاع"); }\n      });\n    } else {\n      bVoid.className = "btn-v";\n      bVoid.textContent = T("❌ إلغاء");\n      bVoid.addEventListener("click", () => {\n        const old = card.querySelector(".void-row");\n        if (old) { old.remove(); return; }\n        const row = document.createElement("div");\n        row.className = "void-row";\n        const inp = document.createElement("input");\n        inp.className = "input";\n        inp.placeholder = L(`سبب إلغاء #${r.idx} (${fmtMoney(r.amount)} ج.م)`, `Void reason #${r.idx} (${fmtMoney(r.amount)} EGP)`);\n        const btns = document.createElement("div");\n        btns.className = "void-btns";\n        const bOk = document.createElement("button");\n        bOk.className = "btn-confirm";\n        bOk.textContent = T("تأكيد الإلغاء");\n        const bNo = document.createElement("button");\n        bNo.textContent = T("تراجع");\n        bNo.addEventListener("click", () => row.remove());\n        bOk.addEventListener("click", async () => {\n          bOk.disabled = true;\n          try {\n            const res = await apiPost("/api/void", { file: r.file, reason: inp.value.trim() });\n            if (res && res.ok === false) {   // v2.9.25: {ok:false} = اترفض (كانت بتقول «تم الإلغاء»)\n              showToast(res.error ? String(res.error) : T("تعذر الإلغاء"), 4000);\n              bOk.disabled = false;\n              return;\n            }\n            showToast("✓ تم الإلغاء");\n            await refreshStatus();\n            await refreshRecords();\n          } catch (e) {\n            // v2.9.25: السبب الحقيقي لو البرنامج بعته\n            const why = e && e.body && e.body.error ? String(e.body.error) : "";\n            showToast(why || T("تعذر الإلغاء"), why ? 4000 : undefined);\n            bOk.disabled = false;\n          }\n        });\n        btns.append(bOk, bNo);\n        row.append(inp, btns);\n        card.appendChild(row);\n        inp.focus();\n      });\n    }\n\n    acts.append(bOpen, bPrint, bVoid);\n    card.append(top, meta, acts);\n    list.appendChild(card);\n  });\n\n  $("recStats").textContent = L(`${shown} سجل | ${fmtMoney(shownSum)} ج.م`, `${shown} records | ${fmtMoney(shownSum)} EGP`);\n  if (!shown) {\n    const empty = document.createElement("div");\n    empty.className = "hint center mt-4";\n    empty.textContent = T(state.records.length ? "لا توجد نتائج" : "اضغط (⚡ فحص اليوم)");\n    list.appendChild(empty);\n  }\n}\n\nasync function loadArchiveDays() {\n  try {\n    const d = await apiGet("/api/archive/days");\n    const box = $("archResults");\n    box.innerHTML = "";\n    (d.days || []).forEach((item) => {\n      const card = document.createElement("div");\n      card.className = "rec-item" + (item.dup ? " kind-dup" : item.missing ? " kind-missing" : "");\n      const top = document.createElement("div");\n      top.className = "rec-top";\n      top.innerHTML = `<span>📅 ${item.day}</span><span class="rec-amt">${fmtMoney(item.total)}</span>`;\n      const meta = document.createElement("div");\n      meta.className = "rec-meta";\n      meta.textContent = L(`العدد: ${item.ops} | ملغي: ${item.void} | يدوي: ${item.manual}`, `Ops: ${item.ops} | Voided: ${item.void} | Manual: ${item.manual}`);\n      card.append(top, meta);\n      box.appendChild(card);\n    });\n    if (!(d.days || []).length) {\n      box.innerHTML = \'<div class="hint center mt-4">\' + T("لا توجد أيام مؤرشفة") + \'</div>\';\n    }\n  } catch (_) {}\n}\n\nasync function doArchiveSearch() {\n  const q = ($("archQuery").value || "").trim();\n  if (!q) return loadArchiveDays();\n  try {\n    const d = await apiGet(`/api/archive/search?q=${encodeURIComponent(q)}`);\n    const box = $("archResults");\n    box.innerHTML = "";\n    (d.results || []).forEach((r) => {\n      const card = document.createElement("div");\n      card.className = `rec-item ${r.is_void ? "kind-void" : r.is_manual ? "kind-manual" : ""}`;\n      const top = document.createElement("div");\n      top.className = "rec-top";\n      const t1 = document.createElement("span");\n      t1.textContent = `${r.day} ${r.plate !== "-" ? r.plate : ""}`;\n      const t2 = document.createElement("span");\n      t2.className = "rec-amt";\n      t2.textContent = fmtMoney(r.amount);\n      top.append(t1, t2);\n      const meta = document.createElement("div");\n      meta.className = "rec-meta";\n      meta.textContent = `${r.insured} | ${r.time}`;\n      const acts = document.createElement("div");\n      acts.className = "rec-actions";\n      const bOpen = document.createElement("button");\n      bOpen.textContent = T("📄 فتح الإيصال");\n      bOpen.addEventListener("click", () => apiPost("/api/open_file", { path: r.path }).catch(() => showToast("تعذر الفتح")));\n      acts.appendChild(bOpen);\n      card.append(top, meta, acts);\n      box.appendChild(card);\n    });\n    if (!(d.results || []).length) {\n      box.innerHTML = \'<div class="hint center mt-4">\' + T("لا توجد نتائج") + \'</div>\';\n    }\n  } catch (_) {\n    showToast("تعذر البحث");\n  }\n}\n\ndocument.addEventListener("DOMContentLoaded", () => {\n  fitScale();\n  translateStatic();\n  const bp = $("btnPortal");\n  if (bp) bp.addEventListener("click", () => {\n    try { chrome.runtime.sendMessage({ type: "A2R_GOTO_PORTAL" }).catch(() => {}); } catch (_) {}\n  });\n  if (IS_SLIM) {\n    $("btnCloseSlim").classList.remove("hidden");\n    $("btnCloseSlim").addEventListener("click", () => {\n      window.parent.postMessage({ type: "A2R_CLOSE_SIDEBAR" }, "*");\n    });\n    // v2.9.6: مكان الشريط يمين / شمال (الصفحة بتتزق للناحية التانية فمفيش بيانات تستخبى)\n    const selSide = $("selSide");\n    $("rowSide").classList.remove("hidden");\n    try {\n      chrome.storage.local.get({ a2r_sidebar_side: "right" }, (r) => { selSide.value = r && r.a2r_sidebar_side === "left" ? "left" : "right"; });\n      chrome.storage.onChanged.addListener((ch, area) => {\n        if (area === "local" && ch.a2r_sidebar_side) selSide.value = ch.a2r_sidebar_side.newValue === "left" ? "left" : "right";\n      });\n    } catch (_) {}\n    // v2.9.13: زرار تبديل يمين/شمال بدل القايمة\n    const btnSide = $("btnSide");\n    const paintSide = () => {\n      const l = selSide.value === "left";\n      btnSide.classList.toggle("left", l);\n      $("sideTxt").textContent = T(l ? "شمال" : "يمين");\n    };\n    new MutationObserver(paintSide).observe(selSide, { attributes: true });\n    setInterval(paintSide, 1000);\n    btnSide.addEventListener("click", () => {\n      selSide.value = selSide.value === "left" ? "right" : "left";\n      paintSide();   // v2.9.20: بيتطبق لما تدوس «حفظ»\n    });\n    paintSide();\n    const pinBtn = $("btnPinSite");\n    pinBtn.classList.remove("hidden");\n    pinBtn.addEventListener("click", () => {\n      window.parent.postMessage({ type: "A2R_TOGGLE_SITE" }, "*");\n    });\n    window.parent.postMessage({ type: "A2R_QUERY_SITE" }, "*");\n    window.addEventListener("message", (ev) => {\n      if (!ev || ev.source !== window.parent || !ev.data || ev.data.type !== "A2R_SITE_STATE") return;\n      pinBtn.classList.toggle("pinned", !!ev.data.pinned);\n      kpSetPortal(!!ev.data.fixed);\n      const _pt = ev.data.fixed\n        ? "الإضافة تعمل دائمًا على بوابة المرور"\n        : (ev.data.pinned ? "الإضافة مثبتة على هذا الموقع — اضغط للإيقاف" : "تشغيل الإضافة تلقائيًا على هذا الموقع");\n      pinBtn.dataset.a2rOrig_title = _pt;\n      pinBtn.title = T(_pt);\n    });\n  }\n\n  // إعداد الرجوع التلقائي للبوابة (v2.8)\n  const selIdle = $("selIdle");\n  if (selIdle) {\n    try {\n      chrome.storage.local.get({ a2r_idle_sec: 30 }, (res) => {\n        if (chrome.runtime.lastError) return;\n        const v = Number(res.a2r_idle_sec);\n        let vv = isNaN(v) ? 30 : v;\n        if (vv > 60) vv = 60;\n        if (vv > 0 && vv < 5) vv = 5;\n        vv = vv > 0 ? Math.round(vv / 5) * 5 : 0;\n        selIdle.value = String(vv);\n      });\n    } catch (_) {}\n    // v2.9.20: بيتحفظ من زرار «حفظ» في ⚙ إعدادات\n  }\n  const selReceiptLimit = $("selReceiptLimit");\n  if (selReceiptLimit) {\n    const normalizeLimit = value => {\n      const n = Number(value);\n      return Number.isInteger(n) && [0,1,2,3,4,5,6,8,10].includes(n) ? n : 4;\n    };\n    selReceiptLimit.value = "4";\n    try {\n      chrome.storage.local.get({ a2r_receipt_limit: 4 }, res => {\n        if (!chrome.runtime.lastError) selReceiptLimit.value = String(normalizeLimit(res.a2r_receipt_limit));\n      });\n      chrome.storage.onChanged.addListener((changes, area) => {\n        if (area === "local" && changes.a2r_receipt_limit)\n          selReceiptLimit.value = String(normalizeLimit(changes.a2r_receipt_limit.newValue));\n      });\n    } catch (_) {}\n    // v2.9.20: بيتحفظ من زرار «حفظ» في ⚙ إعدادات\n  }\n  setupSettingsBox();\n  setupFixExt();      // v2.9.23\n  setupReadWarn();    // v2.9.23\n  let _lastAct = 0;\n  const _pingAct = () => {\n    const now = Date.now();\n    if (now - _lastAct < 2000) return;\n    _lastAct = now;\n    try { chrome.runtime.sendMessage({ type: "A2R_USER_ACTIVITY" }).catch(() => {}); } catch (_) {}\n    if (IS_SLIM) window.parent.postMessage({ type: "A2R_USER_ACTIVITY" }, "*");\n  };\n  ["mousedown", "keydown", "input", "wheel", "mousemove"].forEach((ev) => {\n    window.addEventListener(ev, _pingAct, { passive: true, capture: true });\n  });\n\n  document.querySelectorAll(".tab-btn").forEach((btn) => {\n    btn.addEventListener("click", () => {\n      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));\n      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));\n      btn.classList.add("active");\n      $("tab-" + btn.dataset.tab).classList.add("active");\n      if (btn.dataset.tab === "records") refreshRecords();\n      if (btn.dataset.tab === "archive") loadArchiveDays();\n    });\n  });\n\n  // 1. فحص اليوم\n  $("btnScan").addEventListener("click", async () => {\n    const b = $("btnScan");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري الفحص...");\n    try {\n      const res = await apiPost("/api/scan", { date: todayISO() });\n      if (res.ok) {\n        await refreshStatus();\n        await refreshRecords();\n        showToast(L(`✓ ${res.total_count} عملية (${fmtMoney(res.total_sum)})`, `✓ ${res.total_count} operations (${fmtMoney(res.total_sum)})`));\n      } else {\n        showToast(res.error || "لا توجد إيصالات اليوم");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق — شغّل A2R SYSTEM");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("⚡ فحص اليوم");\n    }\n  });\n\n  // 2. ملخص الفحص PDF\n  $("btnSummaryPdf").addEventListener("click", () => {\n    $("manualBox").classList.add("hidden");\n    $("summaryBox").classList.toggle("hidden");\n  });\n  $("btnSumCancel").addEventListener("click", () => {\n    $("summaryBox").classList.add("hidden");\n  });\n  $("sumUnit").addEventListener("change", () => {\n    const tid = state.terminals[$("sumUnit").value] || "";\n    $("sumTid").textContent = tid ? L(`الماكينة: ${tid}`, `Terminal: ${tid}`) : T("الماكينة: —");\n  });\n  $("btnSumPrint").addEventListener("click", async () => {\n    const unit = ($("sumUnit").value || "").trim();\n    if (!unit) return showToast("اختر الوحدة أولاً");\n    const b = $("btnSumPrint");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري الفتح...");\n    try {\n      const res = await apiPost("/api/summary_pdf", { unit, print: false });\n      if (res.ok) {\n        $("summaryBox").classList.add("hidden");\n        showToast("✓ تم فتح ملخص الفحص PDF");\n      } else {\n        showToast(res.error || "تعذر إنشاء الملخص");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("📄 فتح الملخص PDF");\n    }\n  });\n\n  // 3. معاملة يدوية (فتح فوري + تنفيذ بـ Enter)\n  // v2.9.17: الموظف ← الزرار بيفتح شاشة البرنامج بآخر قراءة دفع من البوابة (أو «اطلب كود»). المشرف ← الخانة الحرة زي الأول\n  async function openProgramManual(payId) {\n    $("manualMenu").classList.add("hidden");\n    try {\n      const res = await apiPost("/api/open_manual", payId ? { pay_id: payId } : {});\n      showToast(res.ok ? L("✓ اتفتحت في البرنامج", "✓ Opened in the program") : (res.error || L("تعذر الفتح", "Could not open")), res.ok ? 1800 : 4200);\n    } catch (_) { showToast("البرنامج مغلق"); }\n  }\n  $("btnManualMenu").addEventListener("click", async () => {\n    const menu = $("manualMenu");\n    if (!menu.classList.contains("hidden")) { menu.classList.add("hidden"); return; }\n    try {\n      const d = await apiGet("/api/pay_pending");\n      const rows = (d && d.rows) || [];\n      if (!rows.length) return showToast(L("مفيش قراءات دفع مستنية إيصال", "No pending portal payments"));\n      menu.textContent = "";\n      rows.slice(0, 5).forEach((r) => {\n        const b = document.createElement("button");\n        b.className = "chip-btn pay-item";\n        b.textContent = String(r.label || "");\n        b.addEventListener("click", () => openProgramManual(r.id));\n        menu.appendChild(b);\n      });\n      $("summaryBox").classList.add("hidden");\n      $("manualBox").classList.add("hidden");\n      menu.classList.remove("hidden");\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n  $("payHint").addEventListener("click", () => openProgramManual(null));\n  $("btnQuickManual").addEventListener("click", () => {\n    $("summaryBox").classList.add("hidden");\n    $("manualMenu").classList.add("hidden");\n    if (!state.isSupervisor) { openProgramManual(null); return; }\n    const box = $("manualBox");\n    box.classList.toggle("hidden");\n    if (!box.classList.contains("hidden")) {\n      setTimeout(() => { if ($("mAmount")) $("mAmount").focus(); }, 40);\n    }\n  });\n  $("btnManualCancel").addEventListener("click", () => {\n    $("manualBox").classList.add("hidden");\n  });\n\n  async function submitManualReceipt() {\n    const b = $("btnAddManual");\n    if (b.disabled) return;\n    const amount = ($("mAmount").value || "").trim();\n    if (!amount) return showToast("أدخل المبلغ أولاً");\n    b.disabled = true;\n    b.textContent = T("⏳ جاري التنفيذ...");\n    try {\n      const res = await apiPost("/api/manual", {\n        amount,\n        insured: $("mName").value.trim(),\n        plate: $("mPlate").value.trim(),\n        unit: $("mUnit").value.trim(),\n      });\n      if (res.ok) {\n        $("mAmount").value = "";\n        $("mName").value = "";\n        $("mPlate").value = "";\n        showToast(L(`✓ إيصال يدوي (${fmtMoney(res.amount)})`, `✓ Manual receipt (${fmtMoney(res.amount)})`));\n        if (res.pdf_url) {\n          try {\n            chrome.runtime.sendMessage({ type: "A2R_OPEN_TAB", url: res.pdf_url }).catch(() => {\n              window.open(res.pdf_url, "_blank");\n            });\n          } catch (_) {\n            window.open(res.pdf_url, "_blank");\n          }\n        }\n        await refreshStatus();\n        await refreshRecords();\n        $("mAmount").focus();\n      } else {\n        showToast(res.error || "مبلغ غير صالح");\n      }\n    } catch (_) {\n      showToast("البرنامج مغلق");\n    } finally {\n      b.disabled = false;\n      b.textContent = T("توليد وطباعة (Enter)");\n    }\n  }\n  $("btnAddManual").addEventListener("click", submitManualReceipt);\n  ["mAmount", "mName", "mPlate", "mUnit"].forEach((id) => {\n    $(id).addEventListener("keydown", (e) => {\n      if (e.key === "Enter") {\n        e.preventDefault();\n        submitManualReceipt();\n      }\n    });\n  });\n\n  // 4. عرض السجل\n  $("btnViewRecords").addEventListener("click", () => {\n    const tabBtn = document.querySelector(\'.tab-btn[data-tab="records"]\');\n    if (tabBtn) tabBtn.click();\n  });\n\n  // 5. طباعة الأخير\n  $("btnReprintLast").addEventListener("click", async () => {\n    try {\n      const res = await apiPost("/api/reprint_last");\n      showToast(res.ok ? "✓ تمت إعادة طباعة الأخير" : (res.error || "لا يوجد إيصال اليوم"));\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n\n  $("btnTopOpenApp").addEventListener("click", () => {\n    apiPost("/api/open_app", { mode: "show" }).catch(() => showToast("البرنامج مغلق"));\n  });\n\n  $("recSearch").addEventListener("input", renderRecords);\n  $("recFilter").addEventListener("change", renderRecords);\n\n  $("btnArchSearch").addEventListener("click", doArchiveSearch);\n  $("archQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") doArchiveSearch(); });\n  $("btnArchUnlock").addEventListener("click", async () => {\n    const pwd = ($("archPwd").value || "").trim();\n    if (!pwd) return;\n    try {\n      const res = await apiPost("/api/auth", { password: pwd });\n      if (res.ok && res.is_supervisor) {\n        SUP_KEY = String(res.sup_key || "");\n        state.isSupervisor = true;\n        try { if (window.__a2rReadWarnRepaint) window.__a2rReadWarnRepaint(); } catch (_) {}   // v2.9.25\n        $("archPwd").value = "";\n        $("archAuthRow").style.display = "none";\n        $("archRoleHint").textContent = T("وضع المشرف — كل الأيام متاحة");\n        showToast("✓ تم تفعيل المشرف");\n        loadArchiveDays();\n      } else {\n        showToast(res.error || "كلمة المرور غير صحيحة");\n      }\n    } catch (_) { showToast("البرنامج مغلق"); }\n  });\n\n  // تحديث الحالة: يتوقف وهي مخفية، ويتسارع أثناء الفحص (v2.8)\n  let pollTimer = null;\n  function schedulePoll() {\n    clearTimeout(pollTimer);\n    if (document.hidden) return;\n    pollTimer = setTimeout(pollTick, state.isProcessing ? 1000 : 4000);\n  }\n  async function pollTick() {\n    await refreshStatus();\n    schedulePoll();\n  }\n  document.addEventListener("visibilitychange", () => {\n    if (document.hidden) {\n      clearTimeout(pollTimer);\n    } else {\n      refreshStatus().then((ok) => { if (ok) refreshRecords(); }).finally(schedulePoll);\n    }\n  });\n  refreshStatus().then((ok) => { if (ok) refreshRecords(); }).finally(schedulePoll);\n});\n\n\n// v2.9.7: زر استلام إيصالات كروم (بيظهر للمستخدم A2R بس، والافتراضي متوقف). الحالة بتتحفظ في البرنامج.\nlet _ingestOn = false;\nfunction applyIngestStatus(d) {\n  const row = $("rowIngest"), btn = $("btnIngest");\n  if (!row || !btn) return;\n  const allowed = !!(d && d.ingest_user);\n  row.classList.toggle("hidden", !allowed);\n  _ingestOn = allowed && !!d.ingest_on;\n  btn.textContent = T(_ingestOn ? "تشغيل" : "متوقف");\n  btn.classList.toggle("on", _ingestOn);\n  const last = $("ingestLast");\n  if (last) {\n    if (!allowed) { last.classList.add("hidden"); return; }\n    try {\n      chrome.storage.local.get({ a2r_ingest_last: null }, res => {\n        const x = res && res.a2r_ingest_last;\n        if (!x || !_ingestOn) { last.classList.add("hidden"); return; }\n        const m = LANG === "en"\n          ? { ok: "✓ Saved: ", dup: "= Duplicate (already counted): ", samecar: "⚠ Counted — same car and same amount today: ", old: "⏭ Not today\'s receipt (not counted)", skip: "⏭ Ignored: ", fail: "✕ Failed: " }\n          : { ok: "✓ اتحفظ: ", dup: "= مكرر (اتحسب قبل كده): ", samecar: "⚠ اتحسب — نفس العربية ونفس المبلغ النهارده: ", old: "⏭ إيصال مش بتاع النهارده (ماتحسبش)", skip: "⏭ اتجاهل: ", fail: "✕ فشل: " };\n        last.textContent = (m[x.kind] || "") + (x.kind === "old" ? "" : (x.detail || ""));\n        last.classList.remove("hidden");\n      });\n    } catch (_) {}\n  }\n}\ndocument.addEventListener("DOMContentLoaded", () => {\n  const btn = $("btnIngest");\n  if (!btn) return;\n  btn.addEventListener("click", async () => {\n    try {\n      const r = await apiPost("/api/ingest_toggle", { on: !_ingestOn });\n      if (r && r.ok) { _ingestOn = !!r.ingest_on; btn.textContent = T(_ingestOn ? "تشغيل" : "متوقف"); btn.classList.toggle("on", _ingestOn); }\n    } catch (_) {}\n  });\n});\n\n// v2.9.13: لوحة أرقام المعاملة (البوابة بس). الزرار بيشتغل أول ما يندس (مش لما الصباع يتشال)،\n// والرقم بيتكتب في خانة «رقم المعاملة» في الصفحة نفسها، والكيبورد العادي فاضل شغال عادي.\nfunction kpSetPortal(on) {\n  const w = document.getElementById("kpWrap");\n  if (w) w.classList.toggle("hidden", !(IS_SLIM && on));\n}\n(function a2rKeypad() {\n  if (!IS_SLIM) return;\n  const pad = $("kpPad"), btn = $("btnKp"), arr = $("kpArr");\n  if (!pad || !btn) return;\n  const KEY = "a2r_keypad_open";\n  const paint = (open) => { pad.classList.toggle("hidden", !open); arr.textContent = open ? "▴" : "▾"; };\n  try { chrome.storage.local.get({ [KEY]: false }, (r) => paint(!!(r && r[KEY]))); } catch (_) {}\n  btn.addEventListener("click", () => {\n    const open = pad.classList.contains("hidden");\n    paint(open);\n    try { chrome.storage.local.set({ [KEY]: open }); } catch (_) {}\n  });\n  window.addEventListener("message", (ev) => {\n    if (!ev || ev.source !== window.parent || !ev.data || ev.data.type !== "A2R_KEY_RESULT") return;\n    if (ev.data.ok === false) showToast("خانة «رقم المعاملة» مش ظاهرة في الصفحة");\n  });\n  // v2.9.15: رقم من الكيبورد والشريط هو اللي واخد التركيز (ومش في خانة كتابة) → يروح لخانة «رقم المعاملة»\n  document.addEventListener("keydown", (e) => {\n    if (!/^[0-9]$/.test(e.key) || e.ctrlKey || e.altKey || e.metaKey) return;\n    const a = document.activeElement;\n    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return;\n    if (document.getElementById("kpWrap").classList.contains("hidden")) return;\n    e.preventDefault();\n    window.parent.postMessage({ type: "A2R_KEY", k: e.key, fresh: true }, "*");\n  });\n  pad.querySelectorAll(".key").forEach((k) => {\n    k.addEventListener("pointerdown", (e) => {\n      e.preventDefault();\n      k.classList.add("on");\n      clearTimeout(k._t);\n      k._t = setTimeout(() => k.classList.remove("on"), 140);\n      window.parent.postMessage({ type: "A2R_KEY", k: k.dataset.k }, "*");\n    });\n    k.addEventListener("mousedown", (e) => e.preventDefault());\n    k.addEventListener("click", (e) => e.preventDefault());\n  });\n})();\n\n// ===== v2.9.23: «🔄 ظبط الإضافة» + تنبيه «الإضافة مش قادرة تقرا بيانات العربية» =====\nfunction setupFixExt() {\n  // v2.9.24: «ظبط الإضافة» بقى بباسورد المشرف الأساسي — زي ما تشيل الإضافة وتضيفها. البرنامج هو اللي بيتأكد من الباسورد.\n  const b = $("btnFixExt"), box = $("fixBox"), pwd = $("fixPwd"), ids = $("fixIds"), go = $("btnFixGo"), msg = $("fixMsg");\n  if (!b || !box || !pwd || !go) return;\n  b.textContent = L("🔄 ظبط الإضافة (باسورد المشرف)", "🔄 Reset extension (supervisor password)");\n  if (msg) msg.textContent = L("متأكد؟ البوابة هتعمل تحديث — خلّص المعاملة المفتوحة الأول", "Sure? The portal will reload — finish the open transaction first");\n  pwd.placeholder = L("باسورد المشرف", "Supervisor password");\n  const it = $("fixIdsTxt"); if (it) it.textContent = L("امسح أرقام الدخول كمان", "Also clear the login numbers");\n  go.textContent = L("امسح وابدأ من جديد", "Clear and start fresh");\n  const close = () => { box.classList.add("hidden"); b.classList.remove("confirm"); pwd.value = ""; if (ids) ids.checked = false; };\n  b.addEventListener("click", () => {\n    if (box.classList.contains("hidden")) { box.classList.remove("hidden"); b.classList.add("confirm"); pwd.value = ""; if (ids) ids.checked = false; pwd.focus(); }\n    else close();\n  });\n  const run = () => {\n    const pw = pwd.value;\n    if (!pw.trim()) { showToast(L("اكتب باسورد المشرف", "Type the supervisor password"), 2500); pwd.focus(); return; }\n    pwd.value = "";\n    go.disabled = true;\n    try {\n      chrome.runtime.sendMessage({ type: "A2R_FULL_RESET", password: pw, wipeIds: !!(ids && ids.checked) }).then((r) => {\n        go.disabled = false;\n        if (r && r.ok) {\n          close();\n          showToast(L("✓ اتظبطت — الإضافة بتبدأ من جديد والبوابة بتتحدث", "✓ Done — the extension restarts and the portal reloads"), 4000);\n        } else if (r && r.closed) {\n          showToast(L("افتح البرنامج الأول", "Open the program first"), 3500);\n        } else if (r && r.locked) {\n          showToast(L(`مقفول مؤقتًا (${r.locked}ث)`, `Locked (${r.locked}s)`), 3500);\n        } else {\n          showToast(L("كلمة المرور غير صحيحة", "Wrong password"), 3000);\n          pwd.focus();\n        }\n      }).catch(() => { go.disabled = false; });\n    } catch (_) { go.disabled = false; }\n  };\n  go.addEventListener("click", run);\n  pwd.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } });\n}\nvar READ_WARN_MS = 2 * 60 * 60 * 1000;   // var: الدالة ممكن تتنده قبل السطر ده\nfunction paintReadWarn(w, zoom) {\n  const el = $("readWarn");\n  if (!el) return;\n  if (!w || !w.ts || Date.now() - Number(w.ts) > READ_WARN_MS) { el.classList.add("hidden"); return; }\n  // v2.9.25: الموظف ← «كلّم المشرف» + دوستين = البوابة 100% وتتحدث (من غير باسورد)؛ المشرف ← «ظبط الإضافة» زي ما هو\n  const sup = !!state.isSupervisor;\n  let txt = sup ? L("⚠️ الإضافة مش قادرة تقرا بيانات العربية — دوس «ظبط الإضافة»",\n                    "⚠️ The extension can\'t read the car details — press «Reset extension»")\n                : L("⚠️ الإضافة مش قادرة تقرا بيانات العربية — كلّم المشرف",\n                    "⚠️ The extension can\'t read the car details — call the supervisor");\n  const z = Number(zoom);\n  if (z > 0 && Math.abs(z - 1) > 0.01) txt += L(" (تكبير البوابة " + Math.round(z * 100) + "%)", " (portal zoom " + Math.round(z * 100) + "%)");\n  el.textContent = txt;\n  el.title = sup ? L("دوس هنا تفتح الإعدادات", "Click to open settings")\n                 : L("دوس مرتين: البوابة ترجع 100% وتتحدث", "Click twice: portal back to 100% and reload");\n  el.classList.remove("hidden");\n}\nfunction setupReadWarn() {\n  const el = $("readWarn");\n  if (!el) return;\n  let w = null, zoom = 1;\n  const paint = () => paintReadWarn(w, zoom);\n  window.__a2rReadWarnRepaint = paint;   // v2.9.25: بيترسم تاني لما وضع المشرف يتغير\n  try {\n    chrome.storage.local.get({ a2r_read_warn: null, a2r_portal_zoom: 1 }, (r) => {\n      if (chrome.runtime.lastError) return;\n      w = r.a2r_read_warn; zoom = r.a2r_portal_zoom; paint();\n    });\n    chrome.storage.onChanged.addListener((ch, area) => {\n      if (area !== "local") return;\n      if (ch.a2r_read_warn) w = ch.a2r_read_warn.newValue || null;\n      if (ch.a2r_portal_zoom) zoom = ch.a2r_portal_zoom.newValue || 1;\n      if (ch.a2r_read_warn || ch.a2r_portal_zoom) paint();\n    });\n  } catch (_) {}\n  setInterval(paint, 60000);\n  const openSet = () => {\n    const box = $("setBox"), arr = $("setArr");\n    if (box && box.classList.contains("hidden")) { try { loadSettingsBox(); } catch (_) {} box.classList.remove("hidden"); if (arr) arr.textContent = "▴"; }\n    const b = $("btnFixExt");\n    if (b) { try { b.scrollIntoView({ block: "center" }); } catch (_) {} b.focus(); }\n  };\n  // v2.9.25: الموظف مايفتحش «ظبط الإضافة» (بباسورد المشرف) — دوسة تسأل، والتانية خلال 5 ثواني تعمل 100% + تحديث\n  let armed = 0;\n  const act = () => {\n    if (state.isSupervisor) { openSet(); return; }\n    if (Date.now() - armed > 5000) {\n      armed = Date.now();\n      showToast(L("دوس تاني: البوابة ترجع 100% وتتحدث", "Click again: portal back to 100% and reload"), 3500);\n      return;\n    }\n    armed = 0;\n    try {\n      chrome.runtime.sendMessage({ type: "A2R_ZOOM_RELOAD" }).then((r) => {\n        showToast(r && r.ok ? L("✓ البوابة رجعت 100% واتحدثت — لو التنبيه رجع كلّم المشرف", "✓ Portal at 100% and reloaded — if the warning returns call the supervisor")\n                            : L("ماتظبطتش — كلّم المشرف", "Failed — call the supervisor"), 4500);\n      }).catch(() => {});\n    } catch (_) {}\n  };\n  el.addEventListener("click", act);\n  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } });\n}\n', 'content_sidebar.js': '// A2R Operations Console - Persistent Resizable Slim Sidebar (170px, Push-Layout, Chrome Dark) + Idle Detector\n(() => {\n  const HOST_ID = "a2r-slim-sidebar-host";\n  const PUSH_STYLE_ID = "a2r-slim-sidebar-push-style";\n  const KEY_OPEN = "a2r_sidebar_open";\n  const KEY_WIDTH = "a2r_sidebar_width_v3";\n  const KEY_SITES = "a2r_sidebar_sites";\n  // v2.9.6: مكان الشريط يمين أو شمال (بيتغيّر من زر ⇄ في الشريط) — والصفحة بتتزق للناحية التانية فمفيش حاجة تستخبى\n  const KEY_SIDE = "a2r_sidebar_side";\n  let side = "right";\n  const HANDLE_AR = "اسحب لتكبير أو تصغير العرض (دبل كليك للحجم التلقائي حسب المتصفح)";\n  const HANDLE_EN = "Drag to resize (double-click for automatic width)";\n  let handleLang = "ar", currentHandle = null;\n  const PORTAL_HOST = "192.168.235.50";\n  const DEFAULT_WIDTH = 170;\n  const MIN_WIDTH = 145;\n  const MAX_WIDTH = 480;\n  // v2.9.5: رسايل الشريط بنقبلها من إطار الإضافة نفسه بس (مش من أي صفحة)\n  let EXT_ORIGIN = "";\n  try { EXT_ORIGIN = new URL(chrome.runtime.getURL("/")).origin; } catch (_) {}\n  let sidebarFrame = null;\n\n  // v91: العرض الافتراضي نسبة من عرض نافذة المتصفح (12%) بحد أدنى 150 وأقصى 300\n  function autoWidth() {\n    return Math.max(150, Math.min(300, Math.round(window.innerWidth * 0.12)));\n  }\n  let currentWidth = autoWidth();\n\n  function clampWidth(w) {\n    const n = Math.round(Number(w) || DEFAULT_WIDTH);\n    return Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, n));\n  }\n\n  function applyPagePush(w) {\n    let st = document.getElementById(PUSH_STYLE_ID);\n    if (!st) {\n      st = document.createElement("style");\n      st.id = PUSH_STYLE_ID;\n      (document.head || document.documentElement).appendChild(st);\n    }\n    st.textContent = `\n      html {\n        width: calc(100% - ${w}px) !important;\n        max-width: calc(100% - ${w}px) !important;\n        margin-${side}: ${w}px !important;\n        box-sizing: border-box !important;\n      }\n      body {\n        max-width: 100% !important;\n        box-sizing: border-box !important;\n      }\n    `;\n  }\n\n\n  // v94: إصلاح العناصر التي تتجاهل تصغير الصفحة (fixed / absolute / عرض بوحدات vw) حتى لا تختفي تحت الشريط.\n  // يعمل مرة عند الفتح ومرة بعد ثانية وعند تغيير الحجم فقط، بدون مراقبين مستمرين.\n  const FIX_PROPS = ["right", "left", "max-width", "box-sizing"];\n  const fixedOrig = new Map();\n  let fixTimer = 0;\n\n  function restoreFixups() {\n    fixedOrig.forEach((orig, el) => {\n      try {\n        FIX_PROPS.forEach((pr) => {\n          if (orig[pr] && orig[pr][0]) el.style.setProperty(pr, orig[pr][0], orig[pr][1]);\n          else el.style.removeProperty(pr);\n        });\n      } catch (_) {}\n    });\n    fixedOrig.clear();\n  }\n\n  function remember(el) {\n    if (fixedOrig.has(el)) return;\n    const o = {};\n    FIX_PROPS.forEach((pr) => { o[pr] = [el.style.getPropertyValue(pr), el.style.getPropertyPriority(pr)]; });\n    fixedOrig.set(el, o);\n  }\n\n  function runFixups() {\n    try {\n      const host = document.getElementById(HOST_ID);\n      const body = document.body;\n      if (!host || !body) return;\n      restoreFixups();\n      const vw = window.innerWidth;\n      const limit = vw - currentWidth;\n      const list = [];\n      const add = (el) => { if (el && el !== host && el.nodeType === 1 && list.length < 160) list.push(el); };\n      Array.from(body.children).forEach((el) => {\n        add(el);\n        Array.from(el.children).forEach(add);\n      });\n      const reads = [];\n      for (const el of list) {\n        if (el.id === PUSH_STYLE_ID || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;\n        const cs = getComputedStyle(el);\n        if (cs.display === "none" || cs.visibility === "hidden") continue;\n        const r = el.getBoundingClientRect();\n        if (r.width < 40 || r.height < 4) continue;\n        if (side === "left") {\n          if (r.left >= currentWidth - 2 || r.right <= currentWidth) continue;\n          reads.push([el, cs.position, r, Math.abs(r.left) <= 3]);\n          continue;\n        }\n        if (r.right <= limit + 2 || r.left >= limit) continue;\n        reads.push([el, cs.position, r, Math.abs(vw - r.right) <= 3]);\n      }\n      for (const [el, pos, r, edgeAnchored] of reads) {\n        remember(el);\n        if (side === "left") {\n          // الشريط على الشمال: العناصر الثابتة اللي لازقة في الشمال تتزق جنبه\n          if (pos === "fixed" || pos === "absolute") {\n            if (edgeAnchored) el.style.setProperty("left", currentWidth + "px", "important");\n            el.style.setProperty("box-sizing", "border-box", "important");\n            el.style.setProperty("max-width", Math.max(60, Math.floor(vw - currentWidth)) + "px", "important");\n          }\n          continue;\n        }\n        if ((pos === "fixed" || pos === "absolute") && edgeAnchored) {\n          el.style.setProperty("right", currentWidth + "px", "important");\n        } else if (r.width >= limit * 0.85 || pos === "fixed" || pos === "absolute") {\n          el.style.setProperty("box-sizing", "border-box", "important");\n          el.style.setProperty("max-width", Math.max(60, Math.floor(limit - r.left)) + "px", "important");\n        }\n      }\n    } catch (_) {}\n  }\n\n  function scheduleFixups(delay) {\n    clearTimeout(fixTimer);\n    fixTimer = setTimeout(runFixups, delay);\n  }\n\n  window.addEventListener("resize", () => { if (document.getElementById(HOST_ID)) scheduleFixups(200); });\n  window.addEventListener("load", () => { if (document.getElementById(HOST_ID)) scheduleFixups(50); });\n\n  function removePagePush() {\n    const st = document.getElementById(PUSH_STYLE_ID);\n    if (st) st.remove();\n  }\n\n  function applyWidth(w) {\n    currentWidth = clampWidth(w);\n    const host = document.getElementById(HOST_ID);\n    if (host) {\n      host.style.setProperty("width", `${currentWidth}px`, "important");\n      applyPagePush(currentWidth);\n      scheduleFixups(250);\n    }\n  }\n\n  function closeSidebar() {\n    const el = document.getElementById(HOST_ID);\n    if (el) el.remove();\n    sidebarFrame = null;\n    removePagePush();\n    restoreFixups();\n  }\n\n  // v2.9.9: ألوان الإطار من البرنامج (الشريط بيحفظها في a2r_ui_colors). القديم = الألوان الافتراضية دي\n  const UI = { bg: "#202124", border: "#3C4043", grip: "rgba(154,160,166,0.45)", accent: "#8AB4F8",\n               soft: "rgba(138, 180, 248, 0.25)", soft2: "rgba(138, 180, 248, 0.45)" };\n  const _okCol = (v) => typeof v === "string" && v.length < 64 && /^[#a-zA-Z0-9(),.\\s%-]+$/.test(v);\n  function setUiColors(x) {\n    if (!x || typeof x !== "object") return;\n    if (_okCol(x.bg) && x.bg) UI.bg = x.bg;\n    if (_okCol(x.border) && x.border) UI.border = x.border;\n    if (_okCol(x.accent) && x.accent) UI.accent = x.accent;\n    if (_okCol(x.soft) && x.soft) { UI.soft = x.soft; UI.soft2 = x.soft; }\n    const host = document.getElementById(HOST_ID);\n    if (host) {\n      host.style.setProperty("background", UI.bg, "important");\n      host.style.setProperty(side === "left" ? "border-right" : "border-left", "1px solid " + UI.border, "important");\n    }\n    if (sidebarFrame) sidebarFrame.style.setProperty("background", UI.bg, "important");\n  }\n\n  function setSide(next) {\n    const n = next === "left" ? "left" : "right";\n    if (n === side) return;\n    side = n;\n    const host = document.getElementById(HOST_ID);\n    if (!host) return;\n    // نفس الإطار بيتنقل من غير ما يتعمل له إعادة تحميل\n    const L = n === "left";\n    host.style.setProperty(L ? "left" : "right", "0", "important");\n    host.style.removeProperty(L ? "right" : "left");\n    host.style.setProperty("box-shadow", L ? "1px 0 8px rgba(0,0,0,0.35)" : "-1px 0 8px rgba(0,0,0,0.35)", "important");\n    host.style.setProperty(L ? "border-right" : "border-left", "1px solid " + UI.border, "important");\n    host.style.removeProperty(L ? "border-left" : "border-right");\n    if (currentHandle) {\n      currentHandle.style.setProperty(L ? "right" : "left", "0", "important");\n      currentHandle.style.removeProperty(L ? "left" : "right");\n    }\n    restoreFixups();\n    applyPagePush(currentWidth);\n    scheduleFixups(60);\n  }\n\n  function openSidebar(widthPx = currentWidth) {\n    currentWidth = clampWidth(widthPx);\n    const existing = document.getElementById(HOST_ID);\n    if (existing) {\n      existing.style.setProperty("width", `${currentWidth}px`, "important");\n      applyPagePush(currentWidth);\n      return;\n    }\n\n    applyPagePush(currentWidth);\n\n    const host = document.createElement("div");\n    host.id = HOST_ID;\n    host.style.cssText = [\n      "position:fixed",\n      "top:0",\n      `${side}:0`,\n      `width:${currentWidth}px`,\n      "height:100vh",\n      "z-index:2147483647",\n      side === "left" ? "box-shadow:1px 0 8px rgba(0,0,0,0.35)" : "box-shadow:-1px 0 8px rgba(0,0,0,0.35)",\n      side === "left" ? "border-right:1px solid " + UI.border : "border-left:1px solid " + UI.border,\n      "background:" + UI.bg,\n      "margin:0",\n      "padding:0",\n      "overflow:hidden",\n      "box-sizing:border-box"\n    ].join(" !important;") + " !important;";\n\n    // Easy-to-grab 8px left-edge drag handle with subtle center grip pill\n    const handle = document.createElement("div");\n    handle.title = "اسحب لتكبير أو تصغير العرض (دبل كليك للحجم التلقائي حسب المتصفح)";\n    // v2.9.6: نفس لغة البرنامج\n    if (handleLang === "en") handle.title = HANDLE_EN;\n    currentHandle = handle;\n    handle.style.cssText = [\n      "position:absolute",\n      "top:0",\n      side === "left" ? "right:0" : "left:0",\n      "width:8px",\n      "height:100%",\n      "cursor:ew-resize",\n      "z-index:10",\n      "background:transparent",\n      "display:flex",\n      "align-items:center",\n      "justify-content:center",\n      "transition:background 0.15s ease"\n    ].join(" !important;") + " !important;";\n\n    const grip = document.createElement("div");\n    grip.style.cssText = [\n      "width:3px",\n      "height:38px",\n      "border-radius:3px",\n      "background:" + UI.grip,\n      "pointer-events:none"\n    ].join(" !important;") + " !important;";\n    handle.appendChild(grip);\n\n    handle.addEventListener("mouseenter", () => {\n      handle.style.setProperty("background", UI.soft, "important");\n      grip.style.setProperty("background", UI.accent, "important");\n    });\n    handle.addEventListener("mouseleave", () => {\n      if (!handle.dataset.dragging) {\n        handle.style.setProperty("background", "transparent", "important");\n        grip.style.setProperty("background", UI.grip, "important");\n      }\n    });\n\n    handle.addEventListener("dblclick", (ev) => {\n      ev.preventDefault();\n      ev.stopPropagation();\n      applyWidth(autoWidth());\n      try { chrome.storage.local.set({ [KEY_WIDTH]: currentWidth }); } catch (_) {}\n    });\n\n    handle.addEventListener("mousedown", (ev) => {\n      ev.preventDefault();\n      ev.stopPropagation();\n      handle.dataset.dragging = "1";\n      handle.style.setProperty("background", UI.soft2, "important");\n      grip.style.setProperty("background", UI.accent, "important");\n\n      const shield = document.createElement("div");\n      shield.style.cssText = "position:fixed !important;inset:0 !important;z-index:2147483647 !important;cursor:ew-resize !important;background:transparent !important;";\n      (document.documentElement || document.body).appendChild(shield);\n\n      const onMove = (mEv) => {\n        const w = clampWidth(side === "left" ? mEv.clientX : window.innerWidth - mEv.clientX);\n        applyWidth(w);\n        notifyActivity();\n      };\n\n      const onUp = () => {\n        delete handle.dataset.dragging;\n        handle.style.setProperty("background", "transparent", "important");\n        grip.style.setProperty("background", UI.grip, "important");\n        window.removeEventListener("mousemove", onMove, true);\n        window.removeEventListener("mouseup", onUp, true);\n        shield.remove();\n        try { chrome.storage.local.set({ [KEY_WIDTH]: currentWidth }); } catch (_) {}\n      };\n\n      window.addEventListener("mousemove", onMove, true);\n      window.addEventListener("mouseup", onUp, true);\n    });\n\n    const iframe = document.createElement("iframe");\n    iframe.src = chrome.runtime.getURL("sidepanel.html?mode=slim");\n    iframe.style.cssText = "width:100% !important;height:100% !important;border:0 !important;display:block !important;background:" + UI.bg + " !important;";\n    iframe.allow = "clipboard-write";\n    sidebarFrame = iframe;\n\n    host.appendChild(handle);\n    host.appendChild(iframe);\n    (document.documentElement || document.body).appendChild(host);\n    scheduleFixups(60);\n    setTimeout(() => { if (document.getElementById(HOST_ID)) runFixups(); }, 1000);\n  }\n\n  function setSidebarOpen(open, persist = false) {\n    if (open) openSidebar(currentWidth);\n    else closeSidebar();\n    if (persist) {\n      try { chrome.storage.local.set({ [KEY_OPEN]: !!open }); } catch (_) {}\n    }\n    return { open: !!open };\n  }\n\n  function toggleSidebar() {\n    const next = !document.getElementById(HOST_ID);\n    return setSidebarOpen(next, true);\n  }\n\n  window.__a2rToggleSidebar = toggleSidebar;\n\n  if (window.__a2rSlimSidebarLoaded) return;\n  window.__a2rSlimSidebarLoaded = true;\n\n  let lastPing = 0;\n  function notifyActivity() {\n    const now = Date.now();\n    if (now - lastPing < 2000) return;\n    lastPing = now;\n    try {\n      chrome.runtime.sendMessage({ type: "A2R_USER_ACTIVITY" }).catch(() => {});\n    } catch (_) {}\n  }\n\n  ["mousedown", "pointerdown", "click", "keydown", "input", "wheel", "scroll", "mousemove", "touchstart"].forEach((evName) => {\n    window.addEventListener(evName, notifyActivity, { passive: true, capture: true });\n  });\n\n  // v2.9.5: عدّاد الرجوع للبوابة بقى هنا في الصفحة نفسها (كروم 115 بيوقف خلفية الإضافة بعد ~30 ثانية فكانت بتنسى العد).\n  // التاب الظاهر بس هو اللي بيعدّ، ولما الوقت يخلص يبلّغ الخلفية وهي تتأكد من آخر نشاط محفوظ قبل ما ترجّع للبوابة.\n  let localLastAct = Date.now();\n  let idleDueSent = false;\n  let idleSecSetting = 30;\n  function markLocalActivity() { localLastAct = Date.now(); idleDueSent = false; }\n  ["mousedown", "pointerdown", "keydown", "input", "wheel", "scroll", "mousemove", "touchstart"].forEach((evName) => {\n    window.addEventListener(evName, markLocalActivity, { passive: true, capture: true });\n  });\n  document.addEventListener("visibilitychange", () => { if (!document.hidden) markLocalActivity(); });\n  try {\n    chrome.storage.local.get({ a2r_idle_sec: 30 }, (res) => {\n      if (chrome.runtime.lastError) return;\n      const v = Number(res.a2r_idle_sec);\n      idleSecSetting = isNaN(v) ? 30 : v;\n    });\n  } catch (_) {}\n  setInterval(() => {\n    try {\n      if (document.hidden || !idleSecSetting || idleDueSent) return;\n      if (location.hostname === PORTAL_HOST) return;\n      if (Date.now() - localLastAct < idleSecSetting * 1000) return;\n      idleDueSent = true;\n      chrome.runtime.sendMessage({ type: "A2R_IDLE_DUE" }).catch(() => {});\n    } catch (_) {}\n  }, 1000);\n\n  // الفتح التلقائي: على بوابة المرور + المواقع المثبتة فقط (بدل كل المواقع)\n  let lastOpenEnabled = true;\n  let pinnedSites = {};\n  function siteAllowed() {\n    const host = location.hostname;\n    return host === PORTAL_HOST || !!pinnedSites[host];\n  }\n  try {\n    chrome.storage.local.get({ [KEY_OPEN]: true, [KEY_WIDTH]: 0, [KEY_SITES]: {}, [KEY_SIDE]: "right", a2r_lang: "ar", a2r_ui_colors: null }, (res) => {\n      try { setUiColors(res && res.a2r_ui_colors); } catch (_) {}\n      side = res[KEY_SIDE] === "left" ? "left" : "right";\n      handleLang = res.a2r_lang === "en" ? "en" : "ar";\n      if (chrome.runtime.lastError) return;\n      currentWidth = Number(res[KEY_WIDTH]) > 0 ? clampWidth(res[KEY_WIDTH]) : autoWidth();\n      lastOpenEnabled = res[KEY_OPEN] !== false;\n      pinnedSites = res[KEY_SITES] || {};\n      if (lastOpenEnabled && siteAllowed()) {\n        openSidebar(currentWidth);\n      }\n    });\n  } catch (_) {}\n\n  // Live sync open/close state and resized width across ALL open tabs simultaneously\n  try {\n    chrome.storage.onChanged.addListener((changes, area) => {\n      if (area !== "local") return;\n      if (changes[KEY_SIDE]) setSide(changes[KEY_SIDE].newValue);\n      if (changes.a2r_ui_colors) { try { setUiColors(changes.a2r_ui_colors.newValue); } catch (_) {} }\n      if (changes.a2r_lang) {\n        handleLang = changes.a2r_lang.newValue === "en" ? "en" : "ar";\n        if (currentHandle) currentHandle.title = handleLang === "en" ? HANDLE_EN : HANDLE_AR;\n      }\n      if (changes[KEY_WIDTH] && changes[KEY_WIDTH].newValue !== undefined) {\n        applyWidth(changes[KEY_WIDTH].newValue);\n      }\n      if (changes[KEY_OPEN] && changes[KEY_OPEN].newValue !== undefined) {\n        lastOpenEnabled = changes[KEY_OPEN].newValue !== false;\n        if (changes[KEY_OPEN].newValue) openSidebar(currentWidth);\n        else closeSidebar();\n      }\n      if (changes.a2r_idle_sec) {\n        const v = Number(changes.a2r_idle_sec.newValue);\n        idleSecSetting = isNaN(v) ? 40 : v;\n      }\n      if (changes[KEY_SITES]) {\n        pinnedSites = changes[KEY_SITES].newValue || {};\n        if (!siteAllowed()) closeSidebar();\n        else if (lastOpenEnabled) openSidebar(currentWidth);\n      }\n    });\n  } catch (_) {}\n\n  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {\n    if (!msg) return;\n    if (msg.type === "A2R_TOGGLE_SIDEBAR") {\n      sendResponse(toggleSidebar());\n      return true;\n    }\n    if (msg.type === "A2R_SET_SIDEBAR") {\n      if (Number(msg.width) > 0) currentWidth = clampWidth(msg.width);\n      sendResponse(setSidebarOpen(!!msg.open, false));\n      return true;\n    }\n  });\n\n  window.addEventListener("message", (ev) => {\n    if (!ev || !ev.data) return;\n    // v2.9.5: أي رسالة مش جاية من إطار الشريط بتاع الإضافة بتتجاهل (صفحة غريبة ماتقدرش تقفل الشريط أو تثبّت مواقع)\n    if (!sidebarFrame || ev.source !== sidebarFrame.contentWindow || (EXT_ORIGIN && ev.origin !== EXT_ORIGIN)) return;\n    if (ev.data.type === "A2R_TOGGLE_SITE") {\n      const host = location.hostname;\n      try {\n        chrome.storage.local.get({ [KEY_SITES]: {} }, (res) => {\n          const sites = res[KEY_SITES] || {};\n          const fixed = host === PORTAL_HOST;\n          if (!fixed) {\n            if (sites[host]) { delete sites[host]; closeSidebar(); }\n            else sites[host] = true;\n            pinnedSites = sites;\n            chrome.storage.local.set({ [KEY_SITES]: sites });\n          }\n          if (ev.source) ev.source.postMessage({ type: "A2R_SITE_STATE", pinned: fixed || !!sites[host], fixed }, EXT_ORIGIN || "*");\n        });\n      } catch (_) {}\n      return;\n    }\n    if (ev.data.type === "A2R_QUERY_SITE") {\n      const host = location.hostname;\n      try {\n        chrome.storage.local.get({ [KEY_SITES]: {} }, (res) => {\n          const sites = res[KEY_SITES] || {};\n          if (ev.source) ev.source.postMessage({ type: "A2R_SITE_STATE", pinned: host === PORTAL_HOST || !!sites[host], fixed: host === PORTAL_HOST }, EXT_ORIGIN || "*");\n        });\n      } catch (_) {}\n      return;\n    }\n    if (ev.data.type === "A2R_KEY") {\n      if (ev.data.fresh) txnFresh = true;\n      const ok = keypadPress(String(ev.data.k || ""));\n      try { if (ev.source) ev.source.postMessage({ type: "A2R_KEY_RESULT", ok }, EXT_ORIGIN || "*"); } catch (_) {}\n      markLocalActivity();\n      notifyActivity();\n      return;\n    }\n    if (ev.data.type === "A2R_CLOSE_SIDEBAR") {\n      setSidebarOpen(false, true);\n    } else if (ev.data.type === "A2R_USER_ACTIVITY") {\n      markLocalActivity();\n      notifyActivity();\n    }\n  });\n  // v2.9.10: بعد الرجوع للبوابة خانة «رقم المعاملة» بتبقى جاهزة للكتابة على طول، والرقم القديم متحدد كله\n  // (أول حرف يتكتب بيمسحه). بيشتغل على البوابة بس، ولو الخانة مش ظاهرة في الصفحة مبيعملش حاجة.\n  const TXN_RX = /رقم\\s*المعاملة/;\n  function txnOk(el) {\n    return !!el && el.tagName === "INPUT" && !el.disabled && !el.readOnly &&\n      /^(text|search|number|tel|)$/i.test(el.getAttribute("type") || "") && el.getClientRects().length > 0;\n  }\n  function findTxnInput() {\n    const inputs = Array.from(document.querySelectorAll("input"));\n    for (const el of inputs) {\n      const t = [el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("title")].join(" ");\n      if (TXN_RX.test(t) && txnOk(el)) return el;\n    }\n    const labs = Array.from(document.querySelectorAll("label,span,div,p,td,th,legend,mat-label,h1,h2,h3,h4,h5,h6")).filter((e) => {\n      const t = (e.textContent || "").trim();\n      if (!t || t.length > 30 || !TXN_RX.test(t)) return false;\n      for (const k of e.children) if (TXN_RX.test(k.textContent || "")) return false; // أعمق عنصر بس\n      return true;\n    });\n    for (const lab of labs) {\n      if (lab.tagName === "LABEL" && lab.htmlFor) {\n        const el = document.getElementById(lab.htmlFor);\n        if (txnOk(el)) return el;\n      }\n      let box = lab.parentElement;\n      for (let up = 0; box && up < 5; up++, box = box.parentElement) {\n        const hit = Array.from(box.querySelectorAll("input")).find((el) =>\n          txnOk(el) && (lab.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));\n        if (hit) return hit;\n      }\n    }\n    return null;\n  }\n  function focusTxn(force) {\n    const el = findTxnInput();\n    if (!el) return false;\n    const a = document.activeElement;\n    if (!force && a && a !== el && a !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;\n    try { el.focus(); } catch (_) {}\n    try { el.select(); } catch (_) {}\n    txnFresh = true;\n    return true;\n  }\n  // v2.9.13: لوحة أرقام المعاملة في الشريط. أول رقم بعد الرجوع للبوابة بيمسح الرقم القديم،\n  // ⌫ يمسح آخر رقم، 🗑 يحدد الخانة كلها ويمسحها، ↵ = Enter. الخانة بتفضل جاهزة للكيبورد العادي.\n  let txnFresh = false;\n  // v2.9.15: أي رقم من الكيبورد وانت مش في خانة كتابة → بيروح لخانة «رقم المعاملة» على طول (والرقم القديم بيتمسح)\n  function isTypingEl(a) {\n    return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));\n  }\n  document.addEventListener("keydown", (e) => {\n    if (!e.isTrusted) return;\n    if (location.hostname === PORTAL_HOST && /^[0-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey &&\n        !isTypingEl(document.activeElement) && findTxnInput()) {\n      e.preventDefault();\n      e.stopPropagation();\n      txnFresh = true;\n      keypadPress(e.key);\n      return;\n    }\n    txnFresh = false;\n  }, true);\n  document.addEventListener("mousedown", (e) => { if (e.isTrusted) txnFresh = false; }, true);\n  function txnSet(el, v, caret) {\n    try {\n      const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");\n      if (d && d.set) d.set.call(el, v); else el.value = v;\n    } catch (_) { el.value = v; }\n    try { el.setSelectionRange(caret, caret); } catch (_) {}\n    el.dispatchEvent(new Event("input", { bubbles: true }));\n    el.dispatchEvent(new Event("change", { bubbles: true }));\n  }\n  function keypadPress(k) {\n    if (location.hostname !== PORTAL_HOST) return false;\n    const el = findTxnInput();\n    if (!el) return false;\n    try { window.focus(); } catch (_) {}\n    try { el.focus(); } catch (_) {}\n    const v = String(el.value || "");\n    let a = v.length, b = v.length;\n    try { if (typeof el.selectionStart === "number") { a = el.selectionStart; b = el.selectionEnd; } } catch (_) {}\n    const all = v.length > 0 && a === 0 && b === v.length;\n    if (/^[0-9]$/.test(k)) {\n      if (txnFresh || all) txnSet(el, k, 1);\n      else txnSet(el, v.slice(0, a) + k + v.slice(b), a + 1);\n    } else if (k === "back") {\n      if (txnFresh || all) txnSet(el, "", 0);\n      else if (a !== b) txnSet(el, v.slice(0, a) + v.slice(b), a);\n      else if (a > 0) txnSet(el, v.slice(0, a - 1) + v.slice(a), a - 1);\n    } else if (k === "clear") {\n      try { el.select(); } catch (_) {}\n      txnSet(el, "", 0);\n    } else if (k === "enter") {\n      const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };\n      const e1 = new KeyboardEvent("keydown", o);\n      el.dispatchEvent(e1);\n      const e2 = new KeyboardEvent("keypress", o);\n      el.dispatchEvent(e2);\n      const e3 = new KeyboardEvent("keyup", o);\n      el.dispatchEvent(e3);\n      if (!e1.defaultPrevented && !e2.defaultPrevented && !e3.defaultPrevented && el.form) {\n        try { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); } catch (_) {}\n      }\n    } else return false;\n    txnFresh = false;\n    return true;\n  }\n  let txnTimer = null;\n  function focusTxnSoon(force) {\n    if (location.hostname !== PORTAL_HOST) return;\n    if (txnTimer) clearInterval(txnTimer);\n    let n = 0;\n    const tick = () => {\n      if (document.hidden || focusTxn(force) || ++n >= 24) { clearInterval(txnTimer); txnTimer = null; }\n    };\n    txnTimer = setInterval(tick, 250);\n    tick();\n  }\n  if (location.hostname === PORTAL_HOST) {\n    document.addEventListener("visibilitychange", () => { if (!document.hidden) focusTxnSoon(true); });\n    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => focusTxnSoon(false));\n    else focusTxnSoon(false);\n  }\n  // A2R v2.9.12: لستة أرقام الدخول اتنقلت لملف login_ids.js (بيشتغل في كل إطارات البوابة).\n})();\n', 'theme_boot.js': '// v2.9.9: ألوان البرنامج المحفوظة من آخر مرة بتتحط قبل ما الشريط يترسم (عشان مايظهرش بالألوان القديمة لحظة)\n(function () {\n  try {\n    const raw = localStorage.getItem("a2r_theme_vars");\n    if (!raw) return;\n    const v = JSON.parse(raw);\n    const st = document.documentElement.style;\n    for (const k in v) if (/^--[a-z0-9-]+$/.test(k)) st.setProperty(k, String(v[k]));\n    if (v["--scheme"]) document.documentElement.style.colorScheme = v["--scheme"];\n    document.documentElement.classList.add("themed");\n  } catch (_) {}\n})();\n', 'login_ids.js': '// A2R SYSTEM v2.9.12: لستة أرقام الدخول للبوابة (بدل قايمة كروم اللي مش بتحفظ الجديد).\n// بتشتغل في كل إطارات صفحة البوابة (لو الدخول جوه iframe)، وبتلاقي خانة الدخول حتى لو\n// خانة الباسورد مش type=password أو الكلام مكتوب جوه الخانة نفسها، وزرار الدخول ممكن يكون أي عنصر.\n// الرقم بيتحفظ لوحده بعد ما الدخول ينجح بس (خانات الدخول تختفي). بتتحفظ على نفس الجهاز بس.\n(function a2rLoginIds() {\n  const PORTAL_HOST = "192.168.235.50";\n  if (location.hostname !== PORTAL_HOST) return;\n  if (window.__a2rLoginIdsLoaded) return;\n  window.__a2rLoginIdsLoaded = true;\n  const KEY_IDS = "a2r_login_ids";\n  const KEY_PEND = "a2r_login_pending";\n  const MAX_IDS = 60;\n  const PEND_MS = 90000;\n  let lang = "ar";\n  let ids = [];\n  let box = null, field = null, hi = -1, shown = [];\n  const L = (ar, en) => (lang === "en" ? en : ar);\n  const PASS_RE = /pass|pwd|كلمة|الس[رّ]|المرور/i;\n  const USER_RE = /user|login|uname|usr|account|المستخدم|اسم|الدخول|رقم/i;\n  const LABEL_RE = /^\\s*(اسم المستخدم|كلمة (ال)?(مرور|سر)|user ?name|password|login)\\s*$/i;\n\n  // مسار الإطار من فوق (عشان الحفظ بعد التحميل يحصل من نفس الإطار اللي كان فيه الدخول بس)\n  function framePath() {\n    try {\n      const p = [];\n      let w = window;\n      while (w !== w.parent) {\n        const par = w.parent;\n        let idx = -1;\n        for (let i = 0; i < par.frames.length; i++) if (par.frames[i] === w) { idx = i; break; }\n        p.unshift(idx);\n        w = par;\n      }\n      return p.join(".");\n    } catch (_) { return "?"; }\n  }\n  const FP = framePath();\n\n  function load(cb) {\n    try {\n      chrome.storage.local.get({ [KEY_IDS]: [], a2r_lang: "ar" }, (res) => {\n        if (!chrome.runtime.lastError && res) {\n          if (Array.isArray(res[KEY_IDS])) ids = res[KEY_IDS].map(String);\n          lang = res.a2r_lang === "en" ? "en" : "ar";\n        }\n        if (cb) cb();\n      });\n    } catch (_) { if (cb) cb(); }\n  }\n  function save() { try { chrome.storage.local.set({ [KEY_IDS]: ids.slice(0, MAX_IDS) }); } catch (_) {} }\n  try {\n    chrome.storage.onChanged.addListener((ch, area) => {\n      if (area !== "local") return;\n      if (ch.a2r_lang) lang = ch.a2r_lang.newValue === "en" ? "en" : "ar";\n      if (ch[KEY_IDS]) { ids = (ch[KEY_IDS].newValue || []).map(String); if (box && box.style.display !== "none") render(); }\n    });\n  } catch (_) {}\n  function cleanVal(v) {\n    v = String(v || "").trim();\n    return LABEL_RE.test(v) ? "" : v;\n  }\n  function addId(v) {\n    v = cleanVal(v);\n    if (!v || v.length < 3 || v.length > 40) return;\n    ids = [v].concat(ids.filter((x) => x !== v)).slice(0, MAX_IDS);\n    save();\n  }\n  function removeId(v) { ids = ids.filter((x) => x !== v); save(); }\n\n  function vis(el) { return !!el && !el.disabled && el.getClientRects().length > 0; }\n  function attrs(el) {\n    return [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"),\n      el.getAttribute("autocomplete"), el.getAttribute("title"), el.className,\n      el.defaultValue].filter(Boolean).join(" ");\n  }\n  function textLike(el) { return /^(text|number|tel|email|)$/i.test(el.getAttribute("type") || ""); }\n  function inputs() { return Array.from(document.querySelectorAll("input")).filter(vis); }\n  function findPass() {\n    const all = inputs();\n    return all.find((el) => (el.type || "").toLowerCase() === "password") ||\n      all.find((el) => textLike(el) && PASS_RE.test(attrs(el))) || null;\n  }\n  function findUser() {\n    const all = inputs().filter(textLike);\n    const pw = findPass();\n    const cand = all.filter((el) => el !== pw);\n    if (pw) {\n      let best = null;\n      for (const el of cand) if (el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) best = el;\n      if (best) return best;\n    }\n    return cand.find((el) => USER_RE.test(attrs(el)) && !PASS_RE.test(attrs(el))) || null;\n  }\n  function loginShown() { return !!findPass(); }\n\n  function setVal(el, v) {\n    try {\n      const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");\n      if (d && d.set) d.set.call(el, v); else el.value = v;\n    } catch (_) { el.value = v; }\n    el.dispatchEvent(new Event("input", { bubbles: true }));\n    el.dispatchEvent(new Event("change", { bubbles: true }));\n  }\n  function ensureBox() {\n    if (box) return;\n    const host = document.createElement("div");\n    host.id = "a2r-login-ids-host";\n    host.style.cssText = "position:fixed;z-index:2147483646;left:0;top:0;width:0;height:0;";\n    const sh = host.attachShadow({ mode: "open" });\n    sh.innerHTML = \'<style>\' +\n      \'.b{position:fixed;display:none;min-width:200px;max-height:300px;overflow:auto;background:#1f2328;color:#fff;\' +\n      \'border:1px solid #444;border-radius:8px;box-shadow:0 6px 22px rgba(0,0,0,.45);font:15px Segoe UI,Tahoma,Arial,sans-serif;direction:rtl}\' +\n      \'.r{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}\' +\n      \'.r.h,.r:hover{background:#2f6feb}\' +\n      \'.t{flex:1;direction:ltr;text-align:right}\' +\n      \'.x{border:0;background:transparent;color:#bbb;font-size:15px;cursor:pointer;padding:0 4px}\' +\n      \'.x:hover{color:#ff6b6b}\' +\n      \'.a{color:#7ee787;border-top:1px solid #333}\' +\n      \'.e{color:#999;padding:8px 12px;font-size:13px}\' +\n      \'</style><div class="b"></div>\';\n    (document.body || document.documentElement).appendChild(host);\n    box = sh.querySelector(".b");\n    box.addEventListener("mousedown", (e) => { e.preventDefault(); e.stopPropagation(); });\n  }\n  function place() {\n    if (!field || !box) return;\n    const r = field.getBoundingClientRect();\n    box.style.top = Math.round(r.bottom + 4) + "px";\n    box.style.left = Math.round(r.left) + "px";\n    box.style.width = Math.max(200, Math.round(r.width)) + "px";\n  }\n  function render() {\n    ensureBox();\n    const q = cleanVal(field && field.value);\n    shown = ids.filter((x) => !q || x.indexOf(q) !== -1);\n    if (hi >= shown.length) hi = shown.length - 1;\n    box.innerHTML = "";\n    shown.forEach((v, i) => {\n      const r = document.createElement("div");\n      r.className = "r" + (i === hi ? " h" : "");\n      const t = document.createElement("span"); t.className = "t"; t.textContent = v;\n      const x = document.createElement("button"); x.className = "x"; x.textContent = "✕";\n      x.title = L("امسح الرقم ده من اللستة", "Remove this number");\n      x.addEventListener("click", (e) => { e.stopPropagation(); removeId(v); render(); });\n      r.appendChild(t); r.appendChild(x);\n      r.addEventListener("click", () => pick(v));\n      box.appendChild(r);\n    });\n    if (q.length >= 3 && ids.indexOf(q) === -1) {\n      const a = document.createElement("div");\n      a.className = "r a";\n      a.textContent = L("＋ احفظ الرقم ده: ", "＋ Save this number: ") + q;\n      a.addEventListener("click", () => { addId(q); render(); });\n      box.appendChild(a);\n    }\n    if (!box.children.length) {\n      if (!ids.length) {\n        const e = document.createElement("div"); e.className = "e";\n        e.textContent = L("مفيش أرقام محفوظة — اكتب الرقم وادخل وهيتحفظ لوحده", "No saved numbers yet — type one and log in");\n        box.appendChild(e);\n      } else { hide(); return; }\n    }\n    place();\n    box.style.display = "block";\n  }\n  function hide() { if (box) box.style.display = "none"; hi = -1; }\n  function pick(v) {\n    if (!field) return;\n    setVal(field, v);\n    hide();\n    const pw = findPass();\n    if (pw) { try { pw.focus(); } catch (_) {} }\n  }\n\n  let pollT = null;\n  function commitIfIn(onlyThisFrame) {\n    try {\n      chrome.storage.local.get({ [KEY_PEND]: null }, (res) => {\n        const p = res && res[KEY_PEND];\n        if (!p || !p.v) return;\n        if (onlyThisFrame && p.f !== FP) return;\n        if (Date.now() - (p.t || 0) > PEND_MS) { chrome.storage.local.remove(KEY_PEND); return; }\n        if (!loginShown()) { chrome.storage.local.remove(KEY_PEND); load(() => addId(p.v)); }\n      });\n    } catch (_) {}\n  }\n  function remember() {\n    const u = findUser();\n    const v = cleanVal(u && u.value);\n    if (!v) return;\n    try { chrome.storage.local.set({ [KEY_PEND]: { v, t: Date.now(), f: FP } }); } catch (_) {}\n    if (pollT) clearInterval(pollT);\n    const t0 = Date.now();\n    pollT = setInterval(() => {\n      if (Date.now() - t0 > PEND_MS) { clearInterval(pollT); pollT = null; return; }\n      if (!loginShown()) { clearInterval(pollT); pollT = null; commitIfIn(false); }\n    }, 500);\n  }\n  function bind(el) {\n    if (!el || el.__a2rIds) return;\n    el.__a2rIds = true;\n    try { el.setAttribute("autocomplete", "off"); } catch (_) {}\n    const open = () => { field = el; hi = -1; render(); };\n    el.addEventListener("focus", open);\n    el.addEventListener("click", open);\n    el.addEventListener("input", open);\n    el.addEventListener("blur", () => setTimeout(hide, 150));\n    el.addEventListener("keydown", (e) => {\n      const isOpen = box && box.style.display !== "none";\n      if (e.key === "ArrowDown" && isOpen && shown.length) { hi = (hi + 1) % shown.length; render(); e.preventDefault(); }\n      else if (e.key === "ArrowUp" && isOpen && shown.length) { hi = hi <= 0 ? shown.length - 1 : hi - 1; render(); e.preventDefault(); }\n      else if (e.key === "Enter" && isOpen && hi >= 0 && shown[hi]) { pick(shown[hi]); e.preventDefault(); e.stopImmediatePropagation(); }\n      else if (e.key === "Escape") hide();\n    }, true);\n  }\n  // وقت الدخول: Enter، أو ضغط على أي حاجة غير الخانات نفسها (زرار الدخول ممكن يكون div أو صورة)\n  document.addEventListener("keydown", (e) => { if (e.key === "Enter" && loginShown()) remember(); }, true);\n  document.addEventListener("mousedown", (e) => {\n    const t = e.target;\n    if (!t || (t.tagName === "INPUT" && textLike(t)) || t.id === "a2r-login-ids-host") return;\n    if (loginShown()) remember();\n  }, true);\n  document.addEventListener("submit", () => remember(), true);\n  window.addEventListener("scroll", () => place(), true);\n  window.addEventListener("resize", () => place());\n\n  function start() {\n    load(() => {\n      // صفحة جديدة في نفس الإطار: لو مفيهاش خانات دخول يبقى الدخول نجح → احفظ.\n      // لو صفحة الدخول رجعت → الدخول فشل → امسح الرقم المستني.\n      setTimeout(() => {\n        try {\n          chrome.storage.local.get({ [KEY_PEND]: null }, (res) => {\n            const p = res && res[KEY_PEND];\n            if (!p || p.f !== FP) return;\n            if (loginShown()) chrome.storage.local.remove(KEY_PEND);\n            else commitIfIn(true);\n          });\n        } catch (_) {}\n      }, 1500);\n      const scan = () => { const u = findUser(); if (u) bind(u); };\n      scan();\n      let t = null;\n      try { new MutationObserver(() => { if (!t) t = setTimeout(() => { t = null; scan(); }, 400); }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class"] }); } catch (_) {}\n      setInterval(scan, 2000);\n    });\n  }\n  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);\n  else start();\n})();\n', 'txn_rows.js': '// A2R — رقم المعاملة من جدول نتايج البوابة\n// بيقرا الكلام بس من الجدول اللي البوابة عارضاه (اللوحة / الشاسيه / موتور / الحالة) وبيبعته للبرنامج في الخلفية.\n// مابيغيّرش أي حاجة في الصفحة ومابيوقفهاش، ولو أي حاجة فشلت بيسكت.\n// v2.9.23 — قراية جدول البوابة بتتحمل التكبير/التصغير وضيق الصفحة (طلب أحمد 2026-12-09):\n// العمود بيتعرف بمكانه الحقيقي (colspan / عناوين مستخبية / عنوان في جدول منفصل فوق جدول الصفوف)،\n// الخانة المستخبية بتتقرا عادي، ولو خانة طلعت فاضية بندور عليها في الصف الصغير اللي بيتفتح تحت العربية\n// (child row) أو في «العنوان: القيمة» جوه نفس الصف. مابنخترعش أي قيمة، ومابنقراش «رقم الدفع الالكتروني» خالص.\n(() => {\n  "use strict";\n  if (location.hostname !== "192.168.235.50") return;\n  if (window.__a2rTbl) return;\n  const toLatin = (s) => String(s || "").replace(/[٠-٩۰-۹]/g, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  // نفس ترتيب ومعنى الإصدارات اللي فاتت\n  const KEYS = [\n    ["chassis", /الشاسي/], ["motor", /موتور/], ["plate", /اللوح/], ["status", /الحال[ةه]/],\n    ["name", /الاسم|المالك|المؤمن/], ["make", /مارك/], ["model", /طراز/],\n  ];\n  const BAD_LABEL = /الدفع\\s*الال?كترون/;   // عمره ما يتقرا\n  function keyOfLabel(t, taken) {\n    t = clean(t);\n    if (!t || t.length > 40 || BAD_LABEL.test(t)) return null;\n    for (const [k, rx] of KEYS) if (!(taken && taken[k] !== undefined) && rx.test(t)) return k;\n    return null;\n  }\n  const span = (c) => Math.max(1, Math.min(50, Number(c && c.colSpan) || 1));\n\n  function labelHits(tr) {\n    let n = 0;\n    for (const c of tr.cells) if (keyOfLabel(c.textContent)) n++;\n    return n;\n  }\n  function headerRows(table) {\n    if (!table) return [];\n    if (table.tHead && table.tHead.rows.length) return Array.from(table.tHead.rows);\n    const r0 = table.rows && table.rows[0];\n    if (r0 && (r0.querySelector("th") || labelHits(r0) >= 2)) return [r0];\n    return [];\n  }\n  // عنوان كل عمود بمكانه الحقيقي (آخر صف عناوين بيكسب)\n  function colLabels(rows) {\n    const grid = [];\n    rows.forEach((tr, r) => {\n      grid[r] = grid[r] || [];\n      let c = 0;\n      for (const cell of tr.cells) {\n        while (grid[r][c] !== undefined) c++;\n        const cs = span(cell), rs = Math.max(1, Math.min(10, Number(cell.rowSpan) || 1));\n        const t = clean(cell.textContent);\n        for (let i = 0; i < rs; i++) {\n          grid[r + i] = grid[r + i] || [];\n          for (let j = 0; j < cs; j++) grid[r + i][c + j] = j === 0 ? t : "";\n        }\n        c += cs;\n      }\n    });\n    const last = grid[rows.length - 1] || [];\n    const out = [];\n    for (let c = 0; c < last.length; c++) {\n      let t = "";\n      for (let r = rows.length - 1; r >= 0 && !t; r--) t = (grid[r] && grid[r][c]) || "";\n      out.push(t);\n    }\n    return out;\n  }\n  function mapLabels(labels) {\n    const idx = {};\n    for (let i = 0; i < labels.length; i++) {\n      const k = keyOfLabel(labels[i], idx);\n      if (k) idx[k] = i;\n    }\n    return idx;\n  }\n  // جدول الصفوف من غير عناوين (scroll): العناوين في جدول تاني فوقه\n  function externalHeader(table) {\n    try {\n      const sc = table.closest(".dataTables_scroll, .dt-scroll, .dataTables_wrapper, .dt-container");\n      if (sc) {\n        for (const t of sc.querySelectorAll("table")) {\n          if (t === table) continue;\n          const hr = headerRows(t);\n          if (hr.length) { const idx = mapLabels(colLabels(hr)); if (idx.chassis !== undefined && idx.motor !== undefined) return { rows: hr, idx }; }\n        }\n      }\n      let n = table;\n      for (let up = 0; n && up < 3; up++, n = n.parentElement) {\n        let p = n.previousElementSibling;\n        for (let k = 0; p && k < 3; k++, p = p.previousElementSibling) {\n          const t = p.tagName === "TABLE" ? p : p.querySelector && p.querySelector("table");\n          if (!t || t === table) continue;\n          const hr = headerRows(t);\n          if (!hr.length) continue;\n          const idx = mapLabels(colLabels(hr));\n          if (idx.chassis !== undefined && idx.motor !== undefined) return { rows: hr, idx };\n        }\n      }\n    } catch (_) {}\n    return null;\n  }\n  const _hdrCache = new WeakMap();\n  // { idx, width, own } أو null\n  function headerFor(table) {\n    if (!table) return null;\n    const hit = _hdrCache.get(table);\n    if (hit && Date.now() - hit.t < 1500) return hit.h;\n    let h = null, weak = null;\n    const hr = headerRows(table);\n    if (hr.length) {\n      const labels = colLabels(hr);\n      const idx = mapLabels(labels);\n      if (idx.chassis !== undefined && idx.motor !== undefined) h = { idx, width: labels.length, own: hr };\n      else if (Object.keys(idx).length >= 2) weak = { idx, width: labels.length, own: hr, weak: true };\n    }\n    if (!h) {\n      const ex = externalHeader(table);\n      if (ex) h = { idx: ex.idx, width: colLabels(ex.rows).length, own: [] };\n    }\n    // عمودين الشاسيه والموتور اتشالوا من العناوين (الصفحة ضيقة): الجدول بيتحسب بس لو صفوفه\n    // فيها الشاسيه أو الموتور في الصف الصغير اللي تحتها أو «العنوان: القيمة»\n    if (!h && weak) h = weak;\n    _hdrCache.set(table, { t: Date.now(), h });\n    return h;\n  }\n  function isChildRow(tr) {\n    if (!tr || !tr.cells) return false;\n    if (tr.classList && (tr.classList.contains("child") || tr.classList.contains("detail-view") || tr.classList.contains("footable-detail-row"))) return true;\n    if (tr.querySelector(".dtr-details, .dtr-title")) return true;\n    return tr.cells.length === 1 && span(tr.cells[0]) >= 3;\n  }\n  function parentRow(tr) {\n    let p = tr;\n    for (let i = 0; p && i < 3 && isChildRow(p); i++) p = p.previousElementSibling;\n    return p && !isChildRow(p) ? p : tr;\n  }\n  function childOf(tr) {\n    const n = tr && tr.nextElementSibling;\n    return n && isChildRow(n) ? n : null;\n  }\n  function dataRows(table, h) {\n    const own = new Set((h && h.own) || []);\n    const out = [];\n    const bodies = table.tBodies && table.tBodies.length ? Array.from(table.tBodies) : [table];\n    for (const b of bodies) {\n      for (const r of b.rows) {\n        if (own.has(r)) continue;\n        if (r.parentElement && r.parentElement.tagName === "THEAD") continue;\n        if (!r.cells || r.cells.length < 3 || r.querySelector("th") || isChildRow(r)) continue;\n        if (h && h.weak) { const c = readRow(r, h); if (!c.chassis && !c.motor) continue; }\n        out.push(r);\n      }\n    }\n    return out;\n  }\n  function cellText(cell) {\n    if (!cell) return "";\n    let t = clean(cell.textContent);\n    if (!t) {\n      const inp = cell.querySelector && cell.querySelector("input, select, textarea");\n      if (inp && inp.type !== "hidden" && inp.type !== "password") t = clean(inp.value);\n    }\n    // نص متقصوص «…» والكامل في title\n    if (/(…|\\.\\.\\.)$/.test(t)) {\n      const full = clean(cell.getAttribute("title") || cell.getAttribute("data-original-title") || "");\n      if (full && full.length > t.length - 1) t = full;\n    }\n    return t;\n  }\n  function positions(tr) {\n    const out = [];\n    let c = 0;\n    for (const cell of tr.cells) { out[c] = cell; c += span(cell); }\n    return { cells: out, width: c };\n  }\n  const VALID = {\n    chassis: (v) => /^(?=.*\\d)[A-Z0-9]{5,}$/.test(clean(v).toUpperCase().replace(/[^0-9A-Z]/g, "")),\n    motor: (v) => /^(?=.*\\d)[A-Z0-9]{3,}$/.test(clean(v).toUpperCase().replace(/[^0-9A-Z]/g, "")),\n  };\n  // عنوان/قيمة جوه عنصر (الصف الصغير اللي تحت العربية، أو كارت)\n  function pairsIn(el, out) {\n    if (!el || !el.querySelectorAll) return out;\n    const put = (lab, val) => {\n      const k = keyOfLabel(lab);\n      const v = clean(val);\n      if (k && v && out[k] === undefined && !BAD_LABEL.test(v)) out[k] = v;\n    };\n    for (const t of el.querySelectorAll(".dtr-title, .title, dt, [data-label], [data-title], [data-th]")) {\n      if (t.hasAttribute && (t.hasAttribute("data-label") || t.hasAttribute("data-title") || t.hasAttribute("data-th"))) {\n        put(t.getAttribute("data-label") || t.getAttribute("data-title") || t.getAttribute("data-th"), cellText(t));\n        continue;\n      }\n      let v = t.nextElementSibling;\n      if (t.classList && t.classList.contains("dtr-title")) {\n        const li = t.parentElement;\n        v = (li && li.querySelector(".dtr-data")) || v;\n      }\n      if (v) put(t.textContent, v.textContent);\n    }\n    // صفوف جدول جوه الصف الصغير: <th>العنوان</th><td>القيمة</td>\n    for (const tr of el.querySelectorAll("tr")) {\n      if (tr.cells && tr.cells.length === 2) put(tr.cells[0].textContent, tr.cells[1].textContent);\n    }\n    return out;\n  }\n  // «الشاسيه: XXXX» في نص عادي — للشاسيه والموتور واللوحة بس، ولازم تبقى قيمة واحدة بس\n  const TXT_RX = {\n    chassis: /الشاسي[هة]?\\s*[:：]\\s*([A-Za-z0-9][A-Za-z0-9\\- ]{3,30}[A-Za-z0-9])/g,\n    motor: /موتور\\s*[:：]\\s*([A-Za-z0-9][A-Za-z0-9\\-\\/ ]{1,30}[A-Za-z0-9])/g,\n    plate: /اللوح[ةه]\\s*[:：]\\s*([\\u0621-\\u064A](?:[\\u0621-\\u064A ]{0,10})\\s*[-–]?\\s*\\d{1,5})/g,\n  };\n  function textFill(car, el) {\n    if (!el) return car;\n    const s = clean(el.textContent || "");\n    if (!s || s.length > 8000) return car;\n    for (const k of Object.keys(TXT_RX)) {\n      if (car[k]) continue;\n      const vals = new Set();\n      TXT_RX[k].lastIndex = 0;\n      let m;\n      while ((m = TXT_RX[k].exec(s)) && vals.size < 3) vals.add(clean(m[1]));\n      if (vals.size === 1) {\n        const v = Array.from(vals)[0];\n        if (k === "plate" || VALID[k](v)) car[k] = v.slice(0, 60);\n      }\n    }\n    return car;\n  }\n  const LIM = { plate: 60, name: 80, chassis: 60, motor: 60, make: 60, model: 60, status: 2000 };\n  // كل بيانات الصف — الفاضي بيفضل فاضي\n  function readRow(tr, h) {\n    const car = { plate: "", name: "", chassis: "", motor: "", make: "", model: "", status: "" };\n    if (!tr || !h) return car;\n    tr = parentRow(tr);\n    const idx = h.idx;\n    const pos = positions(tr);\n    // 1) data-label على الخانة نفسها (مستقل عن المكان)\n    const lab = {};\n    for (const cell of tr.cells) {\n      const a = cell.getAttribute && (cell.getAttribute("data-label") || cell.getAttribute("data-title") || cell.getAttribute("data-th"));\n      const k = a && keyOfLabel(a, lab);\n      if (k) lab[k] = cellText(cell);\n    }\n    // 2) المكان الحقيقي للعمود؛ لو عدد الأعمدة مختلف بنجرب إزاحة صغيرة وناخد اللي الشاسيه والموتور فيها سليمين\n    let off = 0, posOk = true;\n    if (pos.width !== h.width) {\n      posOk = false;\n      const d = pos.width - h.width;\n      for (const o of Array.from(new Set([0, d, -d])).filter((x) => Math.abs(x) <= 2)) {\n        const c = pos.cells[idx.chassis + o], m = pos.cells[idx.motor + o];\n        if (c && m && VALID.chassis(cellText(c)) && VALID.motor(cellText(m))) { off = o; posOk = true; break; }\n      }\n    }\n    for (const k of Object.keys(car)) {\n      let v = lab[k] || "";\n      if (!v && posOk && idx[k] !== undefined) v = cellText(pos.cells[idx[k] + off]);\n      car[k] = v;\n    }\n    // 3) الصف الصغير اللي بيتفتح تحت العربية + «عنوان/قيمة» جوه الصف\n    const ch = childOf(tr);\n    const pr = {};\n    if (ch) pairsIn(ch, pr);\n    pairsIn(tr, pr);\n    for (const k of Object.keys(car)) if (!car[k] && pr[k]) car[k] = pr[k];\n    // 4) «الشاسيه: …» نص عادي في الصف أو الصف الصغير\n    textFill(car, tr);\n    if (ch) textFill(car, ch);\n    for (const k of Object.keys(car)) car[k] = String(car[k] || "").slice(0, LIM[k]);\n    return car;\n  }\n  function fullText(tr) {\n    tr = parentRow(tr);\n    const ch = childOf(tr);\n    return (tr.textContent || "") + " " + ((ch && ch.textContent) || "");\n  }\n  window.__a2rTbl = { toLatin, clean, headerFor, dataRows, readRow, parentRow, childOf, isChildRow, fullText, textFill, VALID };\n})();\n\n(() => {\n  "use strict";\n  const PORTAL_HOST = "192.168.235.50";\n  if (location.hostname !== PORTAL_HOST) return;\n  if (window.__a2rTxnRows) return;\n  window.__a2rTxnRows = true;\n\n  const TXN_RX = /رقم\\s*المعامل[ةه]\\s*[:：]?\\s*\\(?\\s*(\\d{5,15})/;\n  const AR_DIGITS = /[٠-٩۰-۹]/g;\n  const toLatin = (s) => String(s || "").replace(AR_DIGITS, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  const sent = new Set();\n\n  // v2.9.23: القراية من __a2rTbl (بتتحمل التكبير/التصغير). الصف اللي فيه «رقم المعاملة» بس اللي بيتبعت.\n  let emptyNoted = 0;\n  function scan() {\n    const TB = window.__a2rTbl;\n    if (!TB) return;\n    const out = [];\n    let empty = 0;\n    let tables;\n    try { tables = document.querySelectorAll("table"); } catch (_) { return; }\n    for (const table of tables) {\n      const h = TB.headerFor(table);\n      if (!h) continue;\n      for (const row of TB.dataRows(table, h)) {\n        const car = TB.readRow(row, h);\n        const m = (car.status && TXN_RX.exec(toLatin(car.status).replace(/\\s+/g, " "))) ||\n            TXN_RX.exec(toLatin(TB.fullText(row)).replace(/\\s+/g, " "));\n        if (!m) continue;\n        const rec = { txn: m[1], chassis: car.chassis.slice(0, 60), motor: car.motor.slice(0, 60), plate: car.plate.slice(0, 60) };\n        if (!rec.chassis && !rec.motor) { empty++; continue; }\n        const key = rec.txn + "|" + rec.chassis + "|" + rec.motor;\n        if (sent.has(key)) continue;\n        sent.add(key);\n        out.push(rec);\n        if (out.length >= 50) break;\n      }\n    }\n    // v2.9.23: لقينا رقم معاملة بس الشاسيه والموتور فاضيين ← تنبيه صغير في الشريط (مابيوقفش حاجة)\n    if (empty && Date.now() - emptyNoted > 60000) {\n      emptyNoted = Date.now();\n      try { chrome.runtime.sendMessage({ type: "A2R_READ_WARN", kind: "txn" }).catch(() => {}); } catch (_) {}\n    }\n    if (!out.length) return;\n    try { chrome.runtime.sendMessage({ type: "A2R_TXN_ROWS", rows: out }).catch(() => {}); } catch (_) {}\n  }\n\n  let timer = null;\n  const later = () => {\n    if (timer) return;\n    timer = setTimeout(() => {\n      timer = null;\n      if (window.requestIdleCallback) requestIdleCallback(() => { try { scan(); } catch (_) {} }, { timeout: 1500 });\n      else { try { scan(); } catch (_) {} }\n    }, 700);\n  };\n  const start = () => {\n    later();\n    try { new MutationObserver(later).observe(document.documentElement, { childList: true, subtree: true }); } catch (_) {}\n  };\n  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);\n  else start();\n})();\n\n// v2.9.17 — شاشة «دفع قسط التأمين»: لما الموظف يدوس «دفع» بنقرا المبلغ + بيانات العربية من الجدول اللي ورا الشاشة\n// + الوحدة من راس الصفحة، ونبعتهم للبرنامج (عشان لو الإيصال ماجاش المعاملة اليدوية تتملي لوحدها).\n// مابنقراش «رقم الدفع الالكتروني» خالص، ومابنغيّرش حاجة في الصفحة، ومابنوقفش الضغطة، ولو أي حاجة فشلت بنسكت.\n(() => {\n  "use strict";\n  if (location.hostname !== "192.168.235.50") return;\n  if (window.__a2rPayPending) return;\n  window.__a2rPayPending = true;\n\n  const toLatin = (s) => String(s || "").replace(/[٠-٩۰-۹]/g, (d) => {\n    const c = d.charCodeAt(0);\n    return String(c >= 0x06F0 ? c - 0x06F0 : c - 0x0660);\n  });\n  const clean = (s) => toLatin(s).replace(/\\s+/g, " ").trim();\n  const AMT_RX = /قسط\\s*الت[أا]م[يى]ن\\s*[:：]?\\s*([0-9][0-9,]*(?:[.٫][0-9]{1,2})?)/;\n  let lastRow = null;\n  let lastSent = { k: "", t: 0 };\n\n  // v2.9.23: نفس القراية المشتركة (__a2rTbl) — بتتحمل التكبير/التصغير وضيق الصفحة\n  const TB = () => window.__a2rTbl;\n  const EMPTY_CAR = () => ({ plate: "", name: "", chassis: "", motor: "", make: "", model: "" });\n  const carOf = (c) => ({ plate: c.plate, name: c.name, chassis: c.chassis, motor: c.motor, make: c.make, model: c.model });\n\n  function pickCar(dlg) {\n    // الصف اللي الموظف داس عليه آخر مرة، وإلا الصف الوحيد في جدول النتايج\n    let car = null;\n    try {\n      const tb = TB();\n      if (tb && lastRow && lastRow.isConnected) {\n        const r = tb.parentRow(lastRow);\n        const h = tb.headerFor(r.closest("table"));\n        if (h) car = carOf(tb.readRow(r, h));\n      }\n      if (tb && !car) {\n        let only = null, n = 0;\n        for (const t of document.querySelectorAll("table")) {\n          const h = tb.headerFor(t);\n          if (!h) continue;\n          const rs = tb.dataRows(t, h);\n          n += rs.length;\n          if (rs.length === 1) only = carOf(tb.readRow(rs[0], h));\n        }\n        if (n === 1 && only) car = only;\n      }\n      // لو الشاسيه/الموتور/اللوحة لسه فاضيين: «العنوان: القيمة» في شاشة الدفع نفسها (قيمة واحدة بس)\n      if (tb && dlg) car = tb.textFill(car || EMPTY_CAR(), dlg);\n    } catch (_) {}\n    return car || EMPTY_CAR();\n  }\n\n  function unitText() {\n    try {\n      const m = /وحد[ةه]\\s*مرور\\s*[^\\n\\r|،,\\d:]{2,30}(?:\\s*\\d)?/.exec((document.body && document.body.innerText) || "");\n      return m ? clean(m[0]).slice(0, 60) : "";\n    } catch (_) { return ""; }\n  }\n\n  function isPayButton(el) {\n    if (!el) return null;\n    const b = el.closest && el.closest("button, input[type=button], input[type=submit], a, [role=button]");\n    if (!b) return null;\n    const t = clean(b.tagName === "INPUT" ? b.value : b.textContent);\n    return t === "دفع" ? b : null;\n  }\n\n  function dialogOf(b) {\n    let n = b;\n    for (let i = 0; n && i < 12; i++, n = n.parentElement) {\n      const t = n.textContent || "";\n      if (t.length > 6000) return null;\n      if (/قسط\\s*الت[أا]م[يى]ن/.test(t)) return n;\n    }\n    return null;\n  }\n\n  document.addEventListener("mousedown", (e) => {\n    try {\n      const r = e.target && e.target.closest && e.target.closest("tr");\n      if (r && r.closest("table") && !(r.parentElement && r.parentElement.tagName === "THEAD")) {\n        const t = r.closest("table");\n        const tb = TB();\n        if (tb && tb.headerFor(t)) lastRow = tb.parentRow(r);   // v2.9.23: الصف الصغير اللي تحت العربية ← العربية نفسها\n      }\n    } catch (_) {}\n  }, true);\n\n  document.addEventListener("click", (e) => {\n    try {\n      const b = isPayButton(e.target);\n      if (!b) return;\n      const dlg = dialogOf(b);\n      if (!dlg) return;\n      const m = AMT_RX.exec(toLatin(dlg.textContent).replace(/\\s+/g, " "));\n      if (!m) return;\n      const amount = m[1].replace(/,/g, "").replace("٫", ".");\n      const car = pickCar(dlg);\n      // v2.9.19: المدة التأمينية لو مكتوبة في نفس الشاشة (من - إلى) — لو مش مكتوبة بتفضل فاضية\n      const pm = /المد[ةه]\\s*(?:التأمين[يى][ةه]|التامين[يى][ةه])?\\s*[:：]?\\s*(\\d{4}-\\d{2}-\\d{2}|\\d{2}[-/]\\d{2}[-/]\\d{4})\\s*(?:-|–|إلى|الى|حتى)\\s*(\\d{4}-\\d{2}-\\d{2}|\\d{2}[-/]\\d{2}[-/]\\d{4})/.exec(toLatin(dlg.textContent).replace(/\\s+/g, " "));\n      const period = pm ? pm[1] + " - " + pm[2] : "";\n      const msg = { type: "A2R_PAY_PENDING", amount, plate: car.plate, name: car.name, chassis: car.chassis,\n                    motor: car.motor, make: car.make || "", model: car.model || "", period, unit: unitText(), ts: Date.now() };\n      const k = [amount, car.plate, car.chassis, car.motor].join("|");\n      if (k === lastSent.k && Date.now() - lastSent.t < 3000) return;\n      lastSent = { k, t: Date.now() };\n      chrome.runtime.sendMessage(msg).catch(() => {});\n      // v2.9.23: الشاسيه والموتور فاضيين ← تنبيه صغير في الشريط (القراية نفسها اتبعتت عادي)\n      if (!car.chassis && !car.motor) chrome.runtime.sendMessage({ type: "A2R_READ_WARN", kind: "pay" }).catch(() => {});\n    } catch (_) {}\n  }, true);\n})();\n'}
 _CHROME_EXT_BIN_FILES = {
     'icons/icon16.png': 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAADIUlEQVR42k2TW28UZQCGn++bme7u0J3uTrft9gAptAKVQ0lqiAEhniDqhVz5C/wJeieX/gZvDCam0R/QeCAoomLDRdEEKwIttHTb0sMeOt2dmZ3z50UT9b1/nufqFTdufK7434QQeL6HEGAWDpEpEIlPJgww8kiVgvoP0QGUUigUmtBothp04haGoRHGQwyaKdcGllj388zXhxGmRabp/8Z0gFwuhxCCenOHbtZBMyRCE0TSY8yBr6OjBJUy4YhNKHuZ7G6RCI04ig4ES0vL7O232HU3GBs5TH/JJowCGvU1dD3P4YFxbve9ye7yY7L9GvXdRapDg4yMjqJHccRPt39mef0Rnr7HlYtXKZ8pMzf3Dasr20xU4OOpkxz3xrn/w0224hzf+gHTjVnOX34bGYUxYRRg22VMo0iURWzUazx89ogTM9Ncy5lszD/H3vqRD93vOGELPj2bEpBjdeUpMggCPN/FrvZRKORxWvtYlsWVNy5zcuIUr4wmzNRC7lrvUzUD3ml8z2BiYQYeCQLpeR4gKeZKGIZGp+NS7rV57613cZw6N+84zI1+QFYZxdk0mCw6fNH+lVgvcO7MqQNBmqQgFFkkcNseGBlrq5vcu3cXvVhCnH6dvqRFflux0CeZnEqIlUEYBsh2p02up4cHfz3A9V1SGZNlGff//J1uc5/CR1e5NNHg+NYifw91sXyDI9l5hJ7w7OkKuu/5CCmZeull1jZXCcKAF+vbrK3XsAcGKK/H6C9uMZYd47FnMbkAXj5D5XvQpYZsNlv4vseFmdewShau12G19hyn7RClbX678wdf3XJJcxX6exW/DCfUSiVUEOAHAeL69U+U3/U5Nn6UJ7WH7DR2qFT6cTyHnlQjGr6EZRfRqmc5vfYZdTuj2J5mc7NGoZBHzM5+qYQQpGmKs+fgpi2EBqSAbnIh8Fg8co6GbfKqucD2k2GEbmAYGlmm0MMwRCmFlJJ8IU/XKRCELkpGZLFA9aZcdObZ8grsJRaRBD2NiePo4ExCCIQQABiGQXWoShiEuN19dN2keSimqRLqST+6ITFEilIg5QHzD2xtghGyFQRPAAAAAElFTkSuQmCC',
     'icons/icon48.png': 'iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAUMklEQVR42r2aW5Bd1Xnnf2utfTv3c/qmVrdadwQCgQwY2zDYxBhPMB6MsRnbBRWnYjuZuz0vqcpDUhk/zKQSzz0zntQ4eMpjO3FcqRmGIWM8BGNjwBIWBoHQtSX1RepWq7vPdZ+zb2uvNQ9HaoExFSCu2VXnYZ9ae9f69nf5f9//v8TDD3/N8g4va4ePCiGG91iwV+5/0XohQADWAm+y7u1c8m/zsOM4OI5z5WVCve7+tZe4tN7goFEI5eAoCdi/lQHOO3no8hdurjcJ+yFplmKNxfUcAq/I+Pjo676uAHIrWF9vUTAdhLWE+Fi/xki1hDH5/18DjDEsLpwjk32cgkT5AqcgKJc9wtU+q+uGifFNGGMQAoxQhM1lfnV8md0jYK2gn1mOrK3y/IVxxjdNIqx9R76QbzfmXdel0+6SuX38gkuyKnALDn5V0bzQI2gouq0e1lqklCgpSVLDu+tNrp8SgIOSkvGy4oN7LLfUVpidW8JxJEKIjbz6pRowTD6BUoowDGm3W7iuw6CdMXVDGZEo4qbBc3ySpsU6OSsXLm5sZnF1FaU0WImnLErCc+cUr84L7rxKMiZbHJk9h7UWx/UQUr5lQ5y3snmlFGmasLy0QpwMMMZSCVzKvkdzOUQIQaHsYnsOudBUpzzW51YplYpoo7k27BCulZiv9VFacLCt0LurzPc1/TPrfG6/5BsvrnH6eIeRRp1KtYZXrmC0/hsrlfNWNj8YDJg/u4AIcqauHWH1ZJ8s0uQpBFWHdJDTXUowJmJ0osFgEFJsOGQip5QbHmyUORRbHjmU0UoTWuM7mDjcpXb1dn4w8yDXn38SbzqlM/1B2mlM8cwLbIkvUhubwOh8WAXeigE/7zYhBFmasbi4iFcXOJ5LEuY4ZUtQLEBJEKUDXFtA1nKCcUG0HqJji1uRKClILTRzQ2JSBqUG0Z69+L1VLlZ2sXK6g78/4OWZu5D9NnbnfuSgS3d6D4tP/jeCsItbrGBN/qbYciUHLCil8DwP13VxXAff9wn7PQqjksD3UNJBSoFyJJnWqJLBZIJgRKA8aM2meHWJW4c41ChhaWnN+TThuBUcnbmJbmGU9v57MDO7UY0aNktprJ2iHl0kWDiKl6eoUhG9/TqSQR/f93EcB3kpL4wxb/TAlVCJiKIIKcWl/xwurq+g3Qi0xOSW9TVDyS2DAOEY8gF09QDlSpQH2YqiMlbEzTNc5VMuOxxJU8Y8n8/n32e83eHR+R3M3v5beNfcSvHMYeK+xMYtpn7yByyM7iP7lc+RRoJWu40NyhidUSgUKJVKOI5DFEUbhWXDAM/zePTRxzh16hS+7yOkIBmkLJybp7RdYBKwRpD34RP3foItW6dIwgS/KolaGquhOl5m9sRpFl+aY/l4k1qpjs5geq9kb3UXn5kcZ+++BluX5vijI4+z9L5P4WzZx7dnO7Sb6zz44kscPPRnnD23DWd9ltEf/jHTV12HFRJHKer1GldffQ033fQujDHkeT40QAhBnudEUYTruriuS7/Xpx2ts3nvCO1OE6/sEczAYM4iJ1KEACkhamrKm3xcx+Wbf/odBiNrpBcszVabCW8LOk5ZWF0j+KdH+b1npnmgdxcf2Vrh76kX+drR7Ygd14FNsV4ZqRy2jypmK1MULr5MGBvm2xkzZdD4rKxcZH5+kdnZWT75yfuRUg5zQAhBlmVEUYQQAiEgihIGuk/qRggryaKc8JileWKA0ZagLjE5FBoOOoT/873HOXlslt5RQ9YSlEpFgsBDlgvckrk4Lzns+Pgyr848xaODUUomYbQ5C8efxz/7HDz1b9kdn8XZfiNgMdM3Yh78z7Tu+G3a6xdxHBfHcajXa5w5c4ann/4xhUIBeRkx0zQlSRKklBhjKZWL5JElXIqRviDrGLwJQXGr5NRLc5ArrDAEfoETc8d4/qeHGNtepTjhUJiS5LkhzzSZtpzJDB870eGv/1Ag3XnEnjkW/FEKrqIWLhFuvoliuspHiwMWd3wEeeL7WCzh/s+Stdc2qqi1Fq015XKJEydO0mq1hx6QUhJFMVmWDT0gBf1+CAZcz8FkEDQcvLpksKyJ9YBsYHB8kJ7g+KnjqNjH2Wyo7wkojrs4SlGqVAiE5khbcNOM4NbVAcdOKVTxJCvFCr8aHeDL2w/j/fnn+XLwDGOFnJPuVrz6ZpxDf8Znxfe503kFUaxc7r8vlXdJFEWsrKxcMWAwGJBletgu9ELm5ubZfvVWdk3spXU+BCPoHtEUxlz6cR9VAiUcOhdDWu025SkP0xI0F3pcPN/krjvu4vOf+3Ws4zPhGRoO/No2zcn/rTnwk3XCfsSqW+PQqsc/GpnnszMpz7RAxxHZvvu4I32Vb4x+i9/54C6ur40TxgOUFBv4ZIyh2+1eCaF+v48xBiklzfUWxUmFH7jsvXk3JoJskONvEngVhziJSKIMx1GoMY0c0YhckXWgdyLHSV0atRF8z0MFJf7xDk1FWW4eh384iDnwexcZryX8dDVj0Mq5Yczn4Logdzzs898lf+FR7qz1SWQFlUhUPOD8hRUcpV4HtlmWXUnifr8/nKmsBWFxSoLG9R6lbQqd5RRmJMG0wC1DnMSkWQpW0VuKiUWI2pKg/Qh3MidJE6zN6Wc5U37Gr22xDDQYYxktCfpoDpzeSn/P3TSLdY42MzCWTAX8p4mD/OaRL3FjsMJzZxQ3iRLvCxz6nQ5plm0A2htaiTAMN9xTCAqEyTrJrEvHpGy+pkE+77F8uEdtV4DWmniQoHKXcqHG3uK78WcszTxhas8YxuaUiyV6YR+VRlQ9QWaGQ80nNmV8Z6VI6/oPU9u+i28dHuce/z+yr2p44HnBC3d5fH2+zF2De/ldO81U0uXvBwF/CKTWErxmhnNd95IB1hKG/UsVyFApV1mat7i+QyCKaDemOKWoNjx0P6e3mhCnEZ4u0JgpcP+n7yFciynsL2K1pZ+EuIHD4tFzvHwx4icTLvdssdgMMq0JiiWK0mC6a5Q2baG2aYYd3iv8nXGPzzzv8q3rWvz7yOHk3b/LD1/8U7auXEDVagSui9EaISVSKur1OlIIQW4Mg8Fgo2Ey1pBnBqUUvufRX9Kkgwyv5DI2OoZxNVYYRjbVWT3XJtRttB/RCtdohetE8YA8z3nl5VdwlOTTLwj+4JTkey2Hh14sMj/zAarlgEx5iCzmiYUeSMk/25ljrEGVXG5b+h6HHnmCb/6PZ/iXC3MUGiOX4508z6lUykxPT+EIIdBaMxgMhvGFRSBQgaA47uEID9dzNsAuVB1sYllfb7JtS4awAikVEgvakPY1jU1VjrxylFNnzjJaDPhcEmCOGr5Q38by9tv5J3e+h17QQEUho6ef5r8fb3JVUuapvuWLO3OEUZTqfa73HmLF1TxvAq5xJOZS/zMYDLjrrjspFos4QxDLiON4aIAxeJ5HtVxjYmycwFEo4YAYhkBvKaW+O6Db7hG3NfXpEsmaJdc5CIHjKOIo5emf/AjhFhkRgi8GHps9n6A9x8Pv+yKlDz5Ae32N2vFnaZZH+cpInY8say7kmrIX8vKSYPX6Erd9tETrmpzjz7ZQygUgTVM+/vH7eNe79tPpdIYhlCQxaZpeynCQjqDfjFmf7+L6LkHdxeaAFbhVQSGr0l3r49cUaIHjSOJ2TtRJqVQrPHPgGdZb61Q9j1mteUQbiHocu/ZD3HbbLZgX/i/B0kkG+36F4vzLtLRm3IOHHI8fX3D45gXFuVwgU83iyRjXK+D5LtYMw/rYseO0Wi1c10UqpYiiCK01QgikkvTDPomJGdtao16vo3DJ+jlp15C2h+HT1z2cQAxb8EFMY1uBmd2TnDk9xwsv/YxisYQxhgSoSPiLXsbyrTey9dXHSHOL6q6RlGqMjIzy03KPH2SGgoLuwBIrwZ6bHDrLLqtzhuqIg80l9hK3dOzYcZ566ofDWWEIYsOk26BNcoPrOpw4foqFg03SKCPtWQrjAt0zCClJTUSaplS3eggB7dkEU3N44oknN3oXbS2bUDy73qP16eu4eWuDlqqgd95IUq5hLPR7Ke/fbDnfzWlbyysWyvdW2Dcl2G4+Rf22Fv/hh/8LURrSLsYYqtUKCwuLtNttpJRDELs8IFgzpE6Cgs+hZw5zKnwJWc/xqopwTlPZ5eA3FJ0LA0hc0lWJXveo1Eu8eOglzpyYp1QvYI3FWvDKlgv/vMrdD9xNfPY0/vIJbDzA9PtMHPtrvjR5gvsmPOa04UudhOWZgPaa4am/SBkdVbz39t1I65Fl6UaVHIZ9QrvTwYHLKHyl4/N8H0/5UJP0WhEIgV+XCAPCtyhPgp8R2z7lakA2yFBFxYmFY4zuKJO0c4QDNpGoWswXfuMepmvjuKsJH220OXD8q/xVci1qUx0jMv7opMtj8YDfucnyMS/hZ8cFX8mLzJ3PeM+MxXWdN5BexhjiKB6W1jAMrxC0FpQjEVqxeesEeQw6zkmbBrcqIZG4vkPSzwh7IXFH4+Bx8LlDnD17FpE4oCxJ25ITU9I7SOauIs772NhS8BWNIlzlNCHMeWzBY27J4/5thr1ly3kEn9yuGW9pxOmcg3/ZxffLuM7r+yBr7XAiM8bQHwwQQm6wx3bIM7O4vIAZ+AQVj9wO8yBc1DgFCeWcfjhgfGSMQRTx4sFXELmLqoBXUuTaIHPJrbffysKFiO6qxnQ1/+pZj/fv1GyPOvxGOMuPdJEPB4Z/cwFKuJzpwl+6HpvbDr/Z8zigXWKr8a16A71irUVqrYn6A6QUV1g4BI7rsGf8Ou644wNsv2UTUZgilcStSNySwlhDt93Dc3zW15t0VkJu+PAO/E2S6GJOYmImJie5eudmahciLp7N2Tnhcf8+wyZRoJhX+K6xrKWanUJRSRSPLUoeSgusrDtc7SiUp4jlcF5/M27IydKM6BKIgd3otUcbo/zdD93F+PgYf/61NjIw5JFFBkMid9A2Q07IFLmwtoK3M+Pi4QFZKEnDjK23TbB2ssk3Hv46t8iLzCYOu2Yy/udigR8txXz53g8zve8GvisDHrTwL0oBP+sZFuOcdZXz616BI4MBB8oVJkcaNNfWcVz3dWEkBMj450AMIM9zqvUKvqnQ6/VpbCsQdzSyYDGZvaQFCHqdPmPXBhx58SidV3M6aYtwLQYtaL+SIchZXOtwtWrxnevW+f2XMl6Z6/HbecwHChX2C4OsjPDvjMUZWF54UPHcHZKvmID/Esc8rHM2T0+jpMK8ieogoyjaGCVfy/0LIZicnqSiRnGUYnRnhdpEFWMtRlscX9ELe5w/0kQ2ckqTHrptqe5yGH+/R31nQJILdtRc/sHOlCdmI17d91t0R8f4VB7SKLpciCLi+iYKAvY6Ej+QbPUE305Sft/TbJvaQinwL231F5O9zmUQc1/jnss0+jAXFNJxiJvZkGHGDgcfLUjyGG01vQsxfk2SOxKTWYQPq4tNau4kc+0++w9fx8o1n8DffAsv7L6Vz7z8XT615VoOXPNeJpZO8wVlCGNYm8350aJBvE9we7lIFoMVQ/T9RWS1tRan1+uRZRlKqeFIKQQ60zhKIZVESslYY4zClEPS6RMUHLK+QUgIe30MOUJZsjQf4oQzZDCyviU3EdQ28/LdX4X6Jj709XsplDfz+A33MPqe+9DCcsOPv8PmJOe/ThlG9goqNziM7xC8+MiQXFBKEQQBWaaHEtWlsTfP82H78yd/8lU7HGbEa0DC4nse5UoZkxsGWchSd56kq5GXVLqsbyg0HGqNGs3VDtIz6AhsbhFSYKyl7jbQTpFz++7FKocbDn6DB1rL/OubP4bavJ1M54hikcZPn+Dm289xfjnHk4pSTbDwUoWxkekheRZFDAbR6/ZojaVcKeP4vk+xWHi9i8RwgdYaKSWBKuK2K0gnpdBQpGGOM6kQUhBHMZVyEceXmACMBiEt1bEiXtIgCbuUDnyb8r4K7/pMwB8/eTPxe+/FO/0CbmuJ9jX3k4dd5g6d55rbJ6k04OhzhrHGJEJq8txSKBQol8uvZ88F5DpHGmNI04wse80vzTa6U2MMnu9RGSmDshRKAU5B4lcV/VYyHGh8S9LXpElGbzUmmBScn11n0BswsIIPCEE1igmzDO2PYJMB+egUYnWJ8Se/ztXNJ9l1c4mxacPTj3SIWlWkyjH5ZdrTkKbpG/Zorb3Cjf5NQoeUkiTM6SwllOoFdJQQ1BU2hzy9RM97kvLEEMj0wCJHJSbTjJQcbrro8vzBHp6IkEKQV8ZRu/dy35bHKU6PIgOfA4+3ido+U1cXSZPXVkZ4MySTb0VSvcxeD+VQiyxr/JKLJwIsBgzoxKJju6E1jG4vIQXkFl6OMq4ruDzUrHDV6nn06cNki2eJF86y3Cux1oT1wyHMhTTGq+TaIH6ZMqsxhlKpxNjYGGtra4RHBaVRD+UKrJbggVcWpH1DkoBXlbgocgRjPuQjfb7X9rnBUzRTwbZjf8W7qyHTFUthyUFdtCw1LXmwiXKlOhQx3qKK77wdiXXz5CSlUolut8ugF5GqjELdwWiLX5EU6wWsNSRNS7cTMlqokEnBdMUSltocSCS3lzW3brFkueD4umSupzgXBbTEONVaFWnN29KL35bQbaylWq1SrVbJ85xuu8va+iqimOMZRbJuSGJNse4gM4FyHBQ5796UUyhLMBlIePYM/PhCDUpj+L5PseIx6kKem7ctdr9tpf7y6CmEYGRshEqtwtK5ZcLVEKeYgCfo9RJU4lObLhMOXH6w6LN/IsMYwfMrHkd6o2yZmsB3hnhhjCHX9h0d/njbBry2Ymk9ZLO37pih3xuQpDEIi0RRmSwDgnIx4HS0h1NLw5lDegV2znjkJifV5sr73uHJlXd0VuLnK5TNh4JIWZSueMrkG8BTK7pQalyGULJLGCN+Ccdt/h8LAHSfRkWuMgAAAABJRU5ErkJggg==',
@@ -2903,6 +3554,11 @@ def ensure_chrome_extension_extracted():
             if need:
                 with open(fp, "wb") as fh:
                     fh.write(raw)
+        try:   # v119: علامة إن الإضافة اتعملت على الجهاز ده (عشان لو فولدرها اتمسح بعد كده يظهر تنبيه ↻)
+            os.makedirs(VAULT_MIRROR_DIR, exist_ok=True)
+            with open(os.path.join(VAULT_MIRROR_DIR, "ext_ok"), "w") as fh:
+                fh.write(EXT_VERSION if "EXT_VERSION" in globals() else "1")
+        except Exception as _e: _log_silent("ext_mark", _e)
         return CHROME_EXT_DIR
     except Exception as e:
         log_exception("ensure_chrome_extension_extracted", e)
@@ -2921,6 +3577,158 @@ def build_summary_pdf_file(info, pdf_path, chosen_unit, chosen_tid):
         footer_bottom=f"Alexandria • {APP_OWNER} • {APP_VERSION}")
 
 
+def bridge_pdf_sig(token, fname):
+    """v119 (B10-5): توقيع رابط PDF الإيصال (التاب بيتفتح كرابط عادي من غير هيدر التوكن)."""
+    return hmac.new(str(token or "").encode("utf-8"), os.path.basename(str(fname or "")).encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def bridge_pdf_sig_ok(token, fname, k):
+    k = str(k or "")
+    return bool(k) and bool(token) and hmac.compare_digest(bridge_pdf_sig(token, fname).encode("ascii"),
+                                                            k.encode("ascii", "replace"))
+
+
+def log_reprint(path, who, was_void=False, blocked=False):
+    """v119 (B2): كل إعادة طباعة بتتسجل في app_log.txt (الملف / مين / ملغي؟)."""
+    try:
+        logging.warning("Reprint%s: %s | %s%s", " BLOCKED" if blocked else "", os.path.basename(str(path or "")),
+                        who or "-", " | VOID" if was_void else "")
+    except Exception as _e:
+        _log_silent("log_reprint", _e)
+
+
+def log_autoprint_change(on, where=""):
+    """v119 (B10-4): مفتاح «طباعة» متاح للكل زي ما هو، بس قفله/فتحه بيتسجل."""
+    try:
+        logging.warning("Auto-print turned %s (%s) by %s", "ON" if on else "OFF", where or "-", session_actor_label())
+    except Exception as _e:
+        _log_silent("log_autoprint_change", _e)
+
+
+def cash_mem_take(mem, today_iso):
+    """v119b phase 3 (C10): العدّ اللي اتكتب في حاسبة الكاش بيفضل لحد «تصفير» (في الذاكرة بس، مش على الديسك).
+    يوم جديد ← يبدأ فاضي. بيرجّع {خانة: نص} أو {}."""
+    if not isinstance(mem, dict) or mem.get("day") != today_iso:
+        return {}
+    v = mem.get("vals")
+    return {str(k): str(x) for k, x in v.items() if str(x).strip()} if isinstance(v, dict) else {}
+
+
+SLIP_LAST_KEY = "slip_last"
+
+
+def slip_defaults(saved, today_unit=""):
+    """v119b phase 3 (C12): بون التصوير يفتح مختار عليه آخر اسم موظف + وحدة النهارده (أو آخر وحدة اتطبعت).
+    بيرجّع (الاسم، الوحدة) — أي قيمة مش في القايمة بتتشال."""
+    saved = saved if isinstance(saved, dict) else {}
+    emp = str(saved.get("emp") or "").strip()
+    unit = today_unit if today_unit in UNIT_TERMINALS else str(saved.get("unit") or "").strip()
+    if unit not in UNIT_TERMINALS:
+        unit = ""
+    return emp, unit
+
+
+# ===== v119b phase 3 (C14): البرنامج كان مقفول قد إيه + مكان الميني =====
+ALIVE_FILE = os.path.join(VAULT_MIRROR_DIR, "alive")
+_ALIVE = {"last": 0.0}
+CLOSED_NOTE_MIN_SEC = 30 * 60
+MINI_POS_KEY = "mini_pos"
+
+
+def alive_touch(now=None, force=False):
+    """بيكتب وقت «البرنامج شغال» (كل دقيقة على الأكتر) في ملف صغير جنب المرايا."""
+    now = time.time() if now is None else now
+    if not force and now - _ALIVE["last"] < 60:
+        return False
+    _ALIVE["last"] = now
+    try:
+        os.makedirs(os.path.dirname(ALIVE_FILE), exist_ok=True)
+        tmp = ALIVE_FILE + ".tmp"
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write("%.0f" % now)
+        os.replace(tmp, ALIVE_FILE)
+        return True
+    except Exception as e:
+        _log_silent("alive_touch", e)
+        return False
+
+
+def alive_read():
+    try:
+        with open(ALIVE_FILE, encoding="ascii") as fh:
+            return float(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def closed_gap(last, now=None):
+    """(ثواني القفل، نص الإشعار أو ""). الإشعار بس لو اتقفل ≥ 30 دقيقة في نفس اليوم (وقت الشغل)."""
+    now = time.time() if now is None else now
+    if not last or last > now:
+        return 0, ""
+    gap = int(now - last)
+    if gap < CLOSED_NOTE_MIN_SEC:
+        return gap, ""
+    a = datetime.datetime.fromtimestamp(last)
+    b = datetime.datetime.fromtimestamp(now)
+    if a.date() != b.date():
+        return gap, ""
+    h, m = divmod(gap // 60, 60)
+    dur = (T2(f"{h} ساعة و{m} دقيقة", f"{h} h {m} min") if h else T2(f"{m} دقيقة", f"{m} min"))
+    return gap, T2(f"⚠️ البرنامج كان مقفول من {a:%H:%M} لـ {b:%H:%M} ({dur}) — الإيصالات اللي وصلت في الوقت ده ماتطبعتش لوحدها",
+                   f"⚠️ The program was closed from {a:%H:%M} to {b:%H:%M} ({dur}) — receipts that arrived then were not auto-printed")
+
+
+def mini_pos_ok(pos, screens, w, h):
+    """مكان الميني المحفوظ (x, y) ← نفس المكان لو الشباك كله تقريبًا جوه شاشة موجودة، وإلا None (يتوسّط زي الأول).
+    screens = [(left, top, right, bottom)]."""
+    try:
+        x, y = int(pos[0]), int(pos[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    for (l, t, r, b) in screens or ():
+        if x >= l - 8 and y >= t - 8 and x + w <= r + 8 and y + min(h, 60) <= b + 8:
+            return x, y
+    return None
+
+
+def missed_prints(folder, printed, since_ts, now=None):
+    """v119b phase 3 (C7): إيصالات (بوابة/يدوي) وصلت والطباعة مقفولة ← [(المسار، الاسم، وقت الوصول)] من الأقدم.
+    نفس شروط الطباعة التلقائية: quote_receipt_* أو اسم يدوي، مش ملغي، مش _cropped/_summary، أكبر من 1 KB."""
+    out = []
+    if not folder or not os.path.isdir(folder) or not since_ts:
+        return out
+    printed = printed or set()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for fname in names:
+        fl = fname.lower()
+        if not fl.endswith(".pdf") or fl.endswith("_cropped.pdf") or fl.endswith("_summary.pdf"):
+            continue
+        if not (fl.startswith("quote_receipt_") or MANUAL_NAME_RE.match(fname)) or fname.startswith("_"):
+            continue
+        pth = os.path.join(folder, fname)
+        try:
+            st_ = os.stat(pth)
+        except OSError:
+            continue
+        if st_.st_size <= 1000 or st_.st_mtime < since_ts:
+            continue
+        if fname in printed or clean_download_filename(fname) in printed:
+            continue
+        try:
+            if void_info(pth):
+                continue
+        except Exception as _e:
+            _log_silent("missed_prints#void", _e)
+        out.append((pth, fname, st_.st_mtime))
+    out.sort(key=lambda x: x[2])
+    return out
+
+
 def start_local_chrome_bridge(app):
     """جسر محلي خفيف يعمل على 127.0.0.1:47221 فقط (أوفلاين بالكامل) لربط الشريط الجانبي لكروم ببرنامج A2R بدون حذف أي ميزة."""
     try:
@@ -2933,7 +3741,13 @@ def start_local_chrome_bridge(app):
     # v96: اتشالت صلاحية المشرف العامة القديمة (كانت شغالة لأي طلب لحد ما البرنامج يتقفل)
     _token = bridge_token()
     _sup_sessions = {}                     # v96: مفتاح مشرف لكل شريط، بيخلص بعد 15 دقيقة من آخر استخدام
-    _SUP_TTL = 15 * 60
+    _SUP_TTL = 15 * 60                     # v119b phase 4: المدة الفعلية من الإعدادات (_sup_ttl())
+
+    def _sup_ttl():
+        try:
+            return int(hub_get("ext_sup_min")) * 60
+        except Exception:
+            return _SUP_TTL
     _sup_lock = threading.Lock()
 
     def _sup_ok(key):
@@ -2946,13 +3760,13 @@ def start_local_chrome_bridge(app):
                 _sup_sessions.pop(k, None)
             if key not in _sup_sessions:
                 return False
-            _sup_sessions[key] = now + _SUP_TTL
+            _sup_sessions[key] = now + _sup_ttl()
             return True
 
     def _sup_new():
         key = secrets.token_urlsafe(18)
         with _sup_lock:
-            _sup_sessions[key] = time.time() + _SUP_TTL
+            _sup_sessions[key] = time.time() + _sup_ttl()
         return key
 
     class _A2RBridgeHandler(BaseHTTPRequestHandler):
@@ -2995,7 +3809,16 @@ def start_local_chrome_bridge(app):
             self.end_headers()
 
         def _is_sup(self):
+            # v119 (B1): app.is_supervisor = جلسة المشرف الحالية (بتخلص بالخمول/الميني/الصينية/نص الليل)، مش علامة ثابتة
             return bool(app.is_supervisor or _sup_ok(self.headers.get("X-A2R-Sup", "")))
+
+        def _sidebar_sup(self):
+            """صلاحية المشرف جاية من دخول الشريط نفسه (مفتاح _SUP_TTL) مش من جلسة البرنامج."""
+            return bool(_sup_ok(self.headers.get("X-A2R-Sup", "")) and not app.is_supervisor)
+
+        def _tok_ok(self):
+            tok = self.headers.get("X-A2R-Token", "") or ""
+            return bool(tok) and hmac.compare_digest(str(tok).encode("utf-8", "replace"), _token.encode("utf-8"))
 
         def _allowed(self, path, is_post):
             """v96: الجسر بيرد على إضافة A2R بس: ممنوع أي Origin غير chrome-extension، ولازم الكود السري
@@ -3005,10 +3828,11 @@ def start_local_chrome_bridge(app):
                 self._send_json({"ok": False, "error": "forbidden"}, 403)
                 return False
             if not is_post and path in ("/api/ping", "/api/pdf"):
-                return True
-            tok = self.headers.get("X-A2R-Token", "") or ""
-            if not tok or not hmac.compare_digest(str(tok).encode("utf-8", "replace"), _token.encode("utf-8")):
-                self._send_json({"ok": False, "error": "token"}, 401)
+                return True   # v119 (B10-5): ping من غير توكن بيرد ok بس، وpdf محتاج توقيع k (بيتراجع جوه)
+            if not self._tok_ok():
+                # v119b (A9): توكن مختلف/ناقص = إضافة قديمة أو فولدرها اتعمل من جديد — مش باسورد غلط
+                self._send_json({"ok": False, "error": "token", "token": True, "msg": ext_token_msg()}, 401)
+                ext_token_problem(app, path)
                 return False
             try:   # v118: نسخة الإضافة اللي شغالة فعلاً (عرض تنبيه بس)
                 ext_note_version(self.headers.get("X-A2R-Ext", ""))
@@ -3047,12 +3871,17 @@ def start_local_chrome_bridge(app):
                     return
 
                 if p == "/api/ping":
+                    if not self._tok_ok():   # v119 (B10-5): من غير توكن مفيش نسخة ولا اسم
+                        return self._send_json({"ok": True})
                     return self._send_json({"ok": True, "version": APP_VERSION, "owner": APP_OWNER})
 
                 if p == "/api/pdf":
                     fn = os.path.basename((qs.get("file", [""])[0] or "").strip())
                     if not fn or not fn.lower().endswith(".pdf"):
                         return self._send_json({"ok": False, "error": "invalid file"}, 400)
+                    # v119 (B10-5): الرابط لازم يكون طالع من البرنامج (توقيع k) أو الطلب بالتوكن
+                    if not (self._tok_ok() or bridge_pdf_sig_ok(_token, fn, (qs.get("k", [""])[0] or ""))):
+                        return self._send_json({"ok": False, "error": "token"}, 403)
                     fpath = os.path.join(app._watch_path or DEFAULT_RECEIPTS_DIR, fn)
                     if not os.path.exists(fpath):
                         rec = self._find_rec(fn)
@@ -3273,7 +4102,9 @@ def start_local_chrome_bridge(app):
                             return self._send_json({"ok": False, "error": "القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها"})
                     elif not sup and not pay_list(1) and not otp_ready():
                         return self._send_json({"ok": False, "error": PAY_EMP_BLOCK_MSG})
-                    def _open(pid=pid, sup=sup):
+                    _sb = self._sidebar_sup()   # v119 (B1): البرنامج بيقرا جلسته الحالية بنفسه؛ هنا بس دخول الشريط
+
+                    def _open(pid=pid, sup=_sb):
                         try: app.show_from_system_tray()
                         except Exception as _e: _log_silent("open_manual_tray", _e)
                         app.open_manual(pay_id=pid, sup=sup)
@@ -3332,9 +4163,13 @@ def start_local_chrome_bridge(app):
                     def _apply_sw():
                         try:
                             if "auto_print" in data:
+                                _ap_old = bool(app.auto_print_enabled)
+                                if bool(data["auto_print"]) != _ap_old:   # v119 (B10-4): بيتسجل
+                                    log_autoprint_change(bool(data["auto_print"]), "الشريط")
                                 app.auto_print_enabled = bool(data["auto_print"])
                                 if app.auto_print_enabled: app.sw_autoprint.select()
                                 else: app.sw_autoprint.deselect()
+                                app._autoprint_after_change(_ap_old, app.auto_print_enabled)   # v119b phase 3 (C7)
                             if "auto_sync" in data:
                                 app.auto_sync_enabled = bool(data["auto_sync"])
                                 if app.auto_sync_enabled: app.sw_autosync.select()
@@ -3347,6 +4182,8 @@ def start_local_chrome_bridge(app):
 
                 if p == "/api/reprint_last":
                     target = app.last_printed_pdf if (app.last_printed_pdf and os.path.exists(app.last_printed_pdf)) else None
+                    if target and void_info(target):   # v119: آخر إيصال اتلغى ← مايتطبعش
+                        target = None
                     if not target:
                         folder = app._watch_path or DEFAULT_RECEIPTS_DIR
                         today_d = datetime.date.today()
@@ -3375,7 +4212,15 @@ def start_local_chrome_bridge(app):
                     fpath = _bridge_safe_path(app, fpath, (".pdf",))   # v96: إيصالات بس
                     if not fpath:
                         return self._send_json({"ok": False, "error": "الملف غير موجود"})
+                    _sup = self._is_sup()
+                    _r = dict(rec or {}); _r.setdefault("path", fpath)
+                    if not reprint_allowed(_r, _sup):   # v119 (B2): الملغي مايتطبعش للموظف
+                        _m = T2("الإيصال ده ملغي — إعادة طباعته للمشرف بس", "This receipt is voided — only the supervisor can reprint it")
+                        app.run_on_main(lambda m=_m: app._tray_notify(m))
+                        log_reprint(fpath, session_actor_label(app, self._sidebar_sup()), True, blocked=True)
+                        return self._send_json({"ok": False, "error": _m})
                     ok = app.send_to_thermal_printer_57x90(fpath)
+                    log_reprint(fpath, session_actor_label(app, self._sidebar_sup()), bool(_r.get("is_void") or void_info(fpath)))
                     return self._send_json({"ok": bool(ok)})
 
                 if p == "/api/open_file":
@@ -3395,7 +4240,17 @@ def start_local_chrome_bridge(app):
                         return self._send_json({"ok": False, "error": "المعاملة غير موجودة"})
                     key = void_key(rec.get("file", "") or rec.get("path", ""))
                     reason = (data.get("reason") or "").strip()
-                    add_void(key, rec["amount"], rec.get("plate", "-"), reason, path=rec.get("path"), day=rec.get("actual_date"))
+                    _sup = self._is_sup()
+                    if not void_reason_ok(reason):   # v119 (B4): السبب إجباري (3 حروف على الأقل)
+                        _m = T2("سبب الإلغاء إجباري (3 حروف على الأقل) — الإيصال مااتلغاش", "A void reason is required (3+ characters) — not voided")
+                        app.run_on_main(lambda m=_m: app._tray_notify(m))
+                        return self._send_json({"ok": False, "error": _m}, 400)
+                    if not void_allowed_day(rec, _sup):
+                        _m = T2("الموظف يلغي إيصالات النهارده بس", "Employees can void today's receipts only")
+                        app.run_on_main(lambda m=_m: app._tray_notify(m))
+                        return self._send_json({"ok": False, "error": _m}, 400)
+                    add_void(key, rec["amount"], rec.get("plate", "-"), reason, path=rec.get("path"), day=rec.get("actual_date"),
+                             by=session_actor_label(app, self._sidebar_sup()))
                     rec["is_void"] = True
                     rec["void_reason"] = reason
                     app.run_on_main(app.refresh_after_void_change)
@@ -3414,15 +4269,22 @@ def start_local_chrome_bridge(app):
                 if p == "/api/manual":
                     # v110 (قرار أحمد): الموظف مايقدرش يكتب معاملة يدوية بإيده — بقراءة دفع من البوابة بس (وقيمها هي اللي بتتكتب)
                     pay = None
-                    if not self._is_sup():
+                    _sup_now = self._is_sup()   # v119: نفس الدور طول الطلب
+                    if not _sup_now:
                         pay = pay_get(data.get("pay_id")) if data.get("pay_id") not in (None, "") else None
                         if not pay or pay["state"] != "pending" or pay["day"] != datetime.date.today().isoformat():
                             return self._send_json({"ok": False, "error": PAY_EMP_BLOCK_MSG})
+                        # v119b (A1): نفس قفل شاشة البرنامج — بعد وقت التنبيه بس، ومطابقة PDF قبل التوليد على طول
+                        _left = pay_manual_wait_left(pay)
+                        if _left > 0:
+                            return self._send_json({"ok": False, "wait": _left, "error": pay_wait_text(_left)})
+                        if pay_precheck_pdf(pay["id"], app._watch_path or DEFAULT_RECEIPTS_DIR):
+                            return self._send_json({"ok": False, "arrived": True, "error": pay_pdf_arrived_msg()})
                     elif data.get("pay_id") not in (None, ""):
                         pay = pay_get(data.get("pay_id"))
                         if pay and pay["state"] != "pending":
                             return self._send_json({"ok": False, "error": "القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها"})
-                    amt = pay["amount"] if (pay and not self._is_sup()) else parse_manual_amount(data.get("amount"))
+                    amt = pay["amount"] if (pay and not _sup_now) else parse_manual_amount(data.get("amount"))
                     if amt is None:
                         return self._send_json({"ok": False, "error": "مبلغ غير صالح"})
                     if not REPORTLAB_AVAILABLE:
@@ -3430,7 +4292,7 @@ def start_local_chrome_bridge(app):
                     dest = app._watch_path or DEFAULT_RECEIPTS_DIR
                     file_base, now_dt = unique_manual_filename(dest, amt, datetime.datetime.now())
                     full_path = os.path.join(dest, file_base)
-                    if pay and not self._is_sup():
+                    if pay and not _sup_now:
                         u_val = pay_unit_choice(pay["unit"]) or "-"
                         p_val = pay["plate"] or "-"
                         n_val = pay["name"] or "-"
@@ -3438,8 +4300,12 @@ def start_local_chrome_bridge(app):
                         u_val = (data.get("unit") or "").strip() or "-"
                         p_val = (data.get("plate") or "").strip() or "-"
                         n_val = (data.get("insured") or "").strip() or "-"
+                    # v119b (A2): المشرف عدّل بيانات القراءة ← يدوي عادي من غير حجز القراءة
+                    pay = manual_claim_decide("sup" if _sup_now else "pay", pay, amt, u_val, p_val, n_val)
                     if pay and not pay_claim(pay["id"], file_base):
-                        return self._send_json({"ok": False, "error": "القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها"})
+                        if not _sup_now:
+                            return self._send_json({"ok": False, "error": "القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها"})
+                        pay = None
                     app.printed_receipts_set.add(file_base)
                     try:
                         make_manual_pdf(full_path, pay, u_val, p_val, n_val, amt, now_dt)
@@ -3454,6 +4320,7 @@ def start_local_chrome_bridge(app):
                                 (u_val, p_val, n_val, amt, now_dt.strftime("%d-%m-%Y %H%M%S"), file_base),
                             )
                             conn.commit()
+                            vault_mirror_touch()   # v119
                         finally:
                             conn.close()
                     except Exception as ex_db:
@@ -3461,7 +4328,7 @@ def start_local_chrome_bridge(app):
                     if app.auto_print_enabled:
                         try: app._print_queue.put(full_path)
                         except Exception as _e: _log_silent("bridge_manual_print", _e)
-                    return self._send_json({"ok": True, "amount": amt, "file": file_base, "pdf_url": f"http://{LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT}/api/pdf?file={file_base}"})
+                    return self._send_json({"ok": True, "amount": amt, "file": file_base, "pdf_url": f"http://{LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT}/api/pdf?file={file_base}&k={bridge_pdf_sig(_token, file_base)}"})
 
                 if p == "/api/slip":
                     emp_val = (data.get("emp") or "").strip()
@@ -3469,21 +4336,9 @@ def start_local_chrome_bridge(app):
                     tid_val = UNIT_TERMINALS.get(unit_val, "")
                     date_val = datetime.date.today().strftime("%d/%m/%Y")
                     def _print_slip_bg():
-                        try:
-                            pdf_path = os.path.join(DOCUMENTS_DIR, "Copy_Slip.pdf")
-                            if create_photocopy_slip_pdf(pdf_path, emp_val, unit_val, date_val, tid_val):
-                                sumatra_path = os.path.join(BASE_DIR, "SumatraPDF.exe")
-                                if not os.path.exists(sumatra_path):
-                                    sumatra_path = os.path.join(BUNDLE_DIR, "SumatraPDF.exe")
-                                if os.path.exists(sumatra_path):
-                                    subprocess.run(
-                                        [sumatra_path, "-print-to-default", "-print-settings", "shrink", "-silent", pdf_path],
-                                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0, timeout=90
-                                    )
-                                elif sys.platform == "win32":
-                                    os.startfile(pdf_path, "print")
-                        except Exception as e:
-                            log_exception("bridge_slip_bg", e)
+                        # v119b (A16-5): نفس دالة شاشة البرنامج — اسم مؤقت + قفل الطباعة + إشعار لو فشلت
+                        if not print_photocopy_slip(emp_val, unit_val, date_val, tid_val):
+                            app.run_on_main(lambda: app._tray_notify(print_slip_fail_msg(), "A2R SYSTEM"))
                     threading.Thread(target=_print_slip_bg, daemon=True).start()
                     return self._send_json({"ok": True})
 
@@ -3550,8 +4405,12 @@ def start_local_chrome_bridge(app):
                     summary_unit_save(day_iso, unit, tid)
                     app.run_on_main(lambda _d=day_iso: app._refresh_archive_day_summary(_d))   # v96: بيقرا خانة المسار من الشاشة
                     base_file = app.last_generated_file or os.path.join(DOCUMENTS_DIR, f"Insurance_Report_{datetime.date.today().strftime('%d-%m-%Y')}.xlsx")
-                    pdf_path = os.path.splitext(base_file)[0] + "_Summary.pdf"
-                    build_summary_pdf_file(info, pdf_path, unit, tid)
+                    pdf_path = ensure_dir(os.path.splitext(report_base_path(base_file))[0] + "_Summary.pdf")   # v119
+                    try:
+                        pdf_path = build_summary_pdf_safe(info, pdf_path, unit, tid)   # v119b (A15)
+                    except Exception as _e:
+                        log_exception("bridge_summary_write", _e)
+                        return self._send_json({"ok": False, "error": summary_save_err_text(pdf_path)})
                     printed = False
                     if data.get("print", False):
                         printed = bool(app.send_to_thermal_printer_57x90(pdf_path))
@@ -3920,12 +4779,15 @@ def db_startup_check(parent=None):
 
 
 # ================= مسح كل بيانات البرنامج (v118 — طلب أحمد، المشرف بس) =================
-# بيرجّع البرنامج لأول تشغيل: القاعدة (السجلات/القراءات/المستني/الإلغاءات/الفهرس/التنبيهات/حسابات الموظفين على الجهاز/
+# بيرجّع البرنامج لأول تشغيل: القاعدة (السجلات/القراءات/المستني/الفهرس/التنبيهات/حسابات الموظفين على الجهاز/
 # رقم الجهاز) + إعدادات الجهاز (config.json). مابيلمسش: فولدر الإيصالات وأرشيفه، والنسخ الاحتياطية (.archive_backup).
 # بيفضل: سجل الأكواد اللي اتستخدمت/اتحرقت (يدوي + مشرف بديل) عشان مايتستعملوش تاني.
 # قبل المسح: نسخة واحدة مخفية من القاعدة (طلب أحمد 12:43) في Documents\A2R_Reports\.a2r_sys\wipe_<وقت>.db —
 # برّه الأرشيف وبرّه النسخ الاحتياطية، آخر نسخة بس، مش ظاهرة في البرنامج ومابترجعش لوحدها.
-WIPE_KEEP_META = ("otp_v2_only",)
+WIPE_KEEP_META = ("otp_v2_only", "vault_epoch", "a2r_layout")
+# v119 (طلب أحمد): المسح بيسيب قايمة الملغي واليدوي، عشان لو يوم قديم اتعمله فحص/أرشفة تاني بعد المسح
+# الملغي مايرجعش يتحسب واليدوي يفضل متعدّ صح. auto_void_keep معاهم (المترجّع بإيد مايتلغيش تلقائي تاني).
+WIPE_KEEP_TABLES = ("otp_req", "system_meta", "voids", "manual_tx", "auto_void_keep")
 WIPE_WORD = "امسح"
 WIPE_COPY_DIR = os.path.join(DOCUMENTS_DIR, ".a2r_sys")
 
@@ -3974,7 +4836,7 @@ def wipe_program_data():
                 conn.execute(f'DROP TABLE IF EXISTS "{n}"')
             names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
             for n in names:
-                if n.startswith("sqlite_") or n in ("otp_req", "system_meta"):
+                if n.startswith("sqlite_") or n in WIPE_KEEP_TABLES:   # v119
                     continue
                 conn.execute(f'DROP TABLE IF EXISTS "{n}"')
             if "otp_req" in names:
@@ -3982,8 +4844,9 @@ def wipe_program_data():
             if "system_meta" in names:
                 conn.execute("DELETE FROM system_meta WHERE meta_key NOT IN (%s)" % ",".join("?" * len(WIPE_KEEP_META)),
                              WIPE_KEEP_META)
-            if "sqlite_sequence" in names:
-                conn.execute("DELETE FROM sqlite_sequence")
+            if "sqlite_sequence" in names:   # v119: عداد manual_tx يفضل عشان الأرقام ماتتكررش
+                conn.execute("DELETE FROM sqlite_sequence WHERE name NOT IN (%s)" % ",".join("?" * len(WIPE_KEEP_TABLES)),
+                             WIPE_KEEP_TABLES)
             conn.commit()
             try:
                 conn.execute("VACUUM")
@@ -3991,16 +4854,26 @@ def wipe_program_data():
         finally:
             conn.close()
         try:
+            _keep_hw = _read_app_config().get("otp_hw")   # v119 (B7): علامة الأكواد المستعملة تفضل
             if os.path.exists(CONFIG_FILE):
                 os.remove(CONFIG_FILE)
+            if _keep_hw:
+                _save_app_prefs(otp_hw=_keep_hw)
         except Exception as _e: _log_silent("wipe_config", _e)
         init_local_database()
         # الكاش اللي في الذاكرة (البرنامج بيعيد تشغيل نفسه بعدها على طول)
-        _VOID_KEYS.clear(); _VOID_BY_NAME.clear()
+        try:   # v119: الملغي فضل في القاعدة ← الكاش يترجع منها، والمرايا تتصفّر عشان اللي اتمسح مايرجعش
+            load_void_map()
+        except Exception as _e: _log_silent("wipe_void_reload", _e)
+        vault_mirror_refresh(reset=True)
         _PAY["loaded"] = False; _PAY["rows"] = {}
         _TXN["loaded"] = False; _TXN.pop("vt", None)
         for k in ("seen", "by_c", "by_m", "files"):
             _TXN[k] = {}
+        try:   # v119b phase 4 (9.1): سطر واضح في السجل
+            logging.warning("[danger] normal wipe done (voids + manual + used codes kept) at %s",
+                            datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+        except Exception as _e: _log_silent("wipe_log", _e)
         return True, ""
     except Exception as e:
         log_exception("wipe_program_data", e)
@@ -4011,9 +4884,9 @@ def restart_program():
     """بيقفل البرنامج ويفتحه تاني بعد ثانيتين (أول تشغيل)."""
     try:
         if getattr(sys, "frozen", False):
-            cmd = [sys.executable]
+            cmd = [sys.executable, "--restarted"]   # v119b (A16-11): النسخة الجديدة تستنى القديمة تقفل
         else:
-            cmd = [sys.executable, os.path.abspath(sys.argv[0])]
+            cmd = [sys.executable, os.path.abspath(sys.argv[0]), "--restarted"]
         if sys.platform == "win32":
             subprocess.Popen('cmd /c ping -n 4 127.0.0.1 >nul & start "" ' + subprocess.list2cmdline(cmd),
                              creationflags=subprocess.CREATE_NO_WINDOW, shell=False)
@@ -4036,15 +4909,17 @@ def archive_backup(folder_path):
         rel = os.path.relpath(dp, src)
         dst_dir = ARCHIVE_BACKUP_DIR if rel == "." else os.path.join(ARCHIVE_BACKUP_DIR, rel)
         for f in fns:
-            if f.startswith("~"): continue          # ملفات مؤقتة (إكسيل بيتكتب دلوقتي)
+            if f.startswith("~") or f.endswith(".tmp"): continue   # ملفات مؤقتة (إكسيل بيتكتب دلوقتي)
             s, d = os.path.join(dp, f), os.path.join(dst_dir, f)
             try:
                 ss = os.stat(s)
                 if os.path.exists(d):
                     ds = os.stat(d)
                     if ds.st_size == ss.st_size and abs(ds.st_mtime - ss.st_mtime) < 2: continue
+                    if f.startswith("."): _unhide_path(d)   # v119: ويندوز مابيكتبش فوق ملف مخفي
                 os.makedirs(dst_dir, exist_ok=True)
                 shutil.copy2(s, d)
+                if f.startswith("."): _hide_path(d)
                 copied += 1
             except Exception as e:
                 log_exception(f"archive_backup:{f}", e)
@@ -4052,7 +4927,7 @@ def archive_backup(folder_path):
     try:
         db_dir = os.path.join(ARCHIVE_BACKUP_DIR, "_db")
         os.makedirs(db_dir, exist_ok=True)
-        _backup_db_safely(db_dir)
+        _backup_db_safely(db_dir, keep_days=hub_get("db_keep_days"))
     except Exception as e:
         log_exception("archive_backup_db", e)
     return copied
@@ -4184,7 +5059,25 @@ def archive_units_list(min_day=""):
     finally:
         conn.close()
 
-def archive_search(query="", include_void=True, limit=3000, min_day="", max_day="", unit_filter="", status_filter="all"):
+ARCHIVE_SEARCH_LIMIT = 3000
+
+
+def archive_search_stats(query="", include_void=True, min_day="", max_day="", unit_filter="", status_filter="all"):
+    """v119b (A14): العدد الحقيقي والإجمالي (من غير الملغي) لكل نتايج البحث — من غير حد الـ 3000 بتاع الجدول.
+    نفس الفلاتر ونفس طريقة البحث بالظبط عشان الأرقام تبقى زي الجدول لو كان من غير حد."""
+    rows = archive_search(query, include_void=include_void, limit=10 ** 9, min_day=min_day, max_day=max_day,
+                          unit_filter=unit_filter, status_filter=status_filter)
+    tot = 0.0
+    for row in rows:
+        try:
+            if not row[9]:
+                tot += float(row[6] or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+    return len(rows), round(tot, 2)
+
+
+def archive_search(query="", include_void=True, limit=ARCHIVE_SEARCH_LIMIT, min_day="", max_day="", unit_filter="", status_filter="all"):
     raw_q = str(query or "").strip()
     q_norm = _norm_search(raw_q)
     amt_lo, amt_hi = _parse_amount_query(raw_q)
@@ -4436,9 +5329,10 @@ def archive_day_records(day_folder):
     manual_map = load_manual_map()
     load_void_map()
     recs = []
+    _day_json_readback(day_folder)   # v119: لو القاعدة ضاعت، الملغي يرجع من ملف اليوم
     for f in sorted(glob.glob(os.path.join(day_folder, "*.pdf"))):
         b = os.path.basename(f)
-        if b.startswith("Samary_") or b.endswith("_cropped.pdf"): continue
+        if b.startswith(("Samary_", "Insurance_Report_")) or b.endswith(("_cropped.pdf", "_Summary.pdf")): continue
         try: rec = read_pdf_record(f, manual_map)
         except Exception as e:
             log_exception(f"day_records:{b}", e); rec = None
@@ -4455,9 +5349,10 @@ def load_archive_day_records(day_folder, day):
     manual_map = load_manual_map()
     load_void_map()
     recs = []
+    _day_json_readback(day_folder)   # v119
     for f in sorted(glob.glob(os.path.join(day_folder, "*.pdf"))):
         b = os.path.basename(f)
-        if b.startswith("Samary_") or b.endswith("_cropped.pdf") or b.endswith("_Summary.pdf"): continue
+        if b.startswith(("Samary_", "Insurance_Report_")) or b.endswith("_cropped.pdf") or b.endswith("_Summary.pdf"): continue
         try: rec = read_pdf_record(f, manual_map)
         except Exception as e:
             log_exception(f"load_day_pdf:{b}", e); rec = None
@@ -4475,30 +5370,620 @@ def load_archive_day_records(day_folder, day):
 def archive_day_excel_path(day_folder, d):
     return os.path.join(day_folder, f"Details_{d.strftime('%d-%m-%Y')}.xlsx")
 
+def _write_day_excel(day_folder, d, recs=None):
+    """v119: "ok" / "none" (مفيش معاملات) / "fail" (الملف مفتوح أو الحفظ فشل ← يتعاد في الكنسة الجاية)."""
+    if not OPENPYXL_AVAILABLE: return "none"
+    out = archive_day_excel_path(day_folder, d)
+    tmp = os.path.join(day_folder, f"~tmp_Details_{d.strftime('%d-%m-%Y')}.xlsx")
+    saved = tmp
+    with _DAYFILES_LOCK:
+        try:
+            if recs is None: recs = load_archive_day_records(day_folder, d)
+            if not recs: return "none"
+            recs = sorted(recs, key=lambda r: r["dt_key"])
+            saved = write_report(recs, tmp) or tmp
+            if not os.path.exists(saved): return "fail"
+            os.replace(saved, out)
+            return "ok"
+        except PermissionError:
+            _log_silent("archive_write_day_excel#locked", out)
+            return "fail"
+        except Exception as e:
+            log_exception(f"archive_write_day_excel:{out}", e)
+            return "fail"
+        finally:
+            for t_ in {tmp, saved}:
+                try:
+                    if t_ and os.path.exists(t_): os.remove(t_)
+                except Exception as _e: _log_silent("archive_write_day_excel#cleanup", _e)
+
+
 def archive_write_day_excel(day_folder, d, recs=None):
     """يعمل إكسيل بكل بيانات معاملات اليوم (نفس شكل Insurance_Report) جوه فولدر اليوم في الأرشيف.
     بيكتب في ملف مؤقت وبعدين يستبدل القديم، فلو الإكسيل مفتوح بيسيبه ويرجّع None (يتعاد لاحقًا)."""
-    if not OPENPYXL_AVAILABLE: return None
-    out = archive_day_excel_path(day_folder, d)
-    tmp = os.path.join(day_folder, f"~tmp_Details_{d.strftime('%d-%m-%Y')}.xlsx")
+    r = _write_day_excel(day_folder, d, recs)
+    if r == "fail":
+        _DAY_DIRTY.add(day_folder)
+        _dsig_set(day_folder, "xlsx", "")
+    return archive_day_excel_path(day_folder, d) if r == "ok" else None
+
+
+def write_day_samary(day_folder_path, date_str, records_list):
+    """v119: إيصال سمري اليوم المؤرشف (نفس الرسم) في ملف مؤقت وبعدين يستبدل القديم.
+    "ok" / "none" / "fail" (مفتوح في برنامج PDF ← بيتعلّم ويتعاد في الكنسة الجاية)."""
+    if not REPORTLAB_AVAILABLE or not records_list: return "none"
+    pdf_path = os.path.join(day_folder_path, f"Samary_{date_str}.pdf")
+    tmp_path = pdf_path + ".tmp"
+    with _DAYFILES_LOCK:
+        try:
+            total_sum, total_cnt = counted_totals(records_list)
+            pdf_cnt = sum(1 for r in records_list if not r.get('is_manual') and not r.get('is_void'))
+            manual_cnt = sum(1 for r in records_list if r.get('is_manual') and not r.get('is_void'))
+            void_cnt = sum(1 for r in records_list if r.get('is_void'))
+            units_set = set(r['unit'] for r in records_list if not r.get('is_void'))
+            unit_name = " + ".join(units_set) if units_set else "وحدة غير محددة"
+
+            _su = summary_unit_load(_day_iso_from_label(date_str))
+            render_summary_slip(   # v96: نفس الرسم الموحّد (عنوان الأرشيف ومقاساته زي ما كانت)
+                tmp_path, title="ملخص الفحص المؤرشف", subtitle=f"Date: {date_str}",
+                unit_label=unit_name, date_label=date_str, total_count=total_cnt, pdf_count=pdf_cnt,
+                manual_count=manual_cnt, void_count=void_cnt, total_sum=total_sum,
+                chosen_unit=(_su[0] if _su else ""), chosen_tid=(_su[1] if _su else ""),
+                total_label="إجمالي المبالغ:",
+                footer_top=f"Archived: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                footer_bottom=f"A2R Console {APP_VERSION} • {APP_OWNER}",
+                show_date_row=False, big=False)
+            os.replace(tmp_path, pdf_path)
+            return "ok"
+        except Exception as e:
+            log_exception("generate_day_summary_pdf", e)
+            _DAY_DIRTY.add(day_folder_path)
+            _dsig_set(day_folder_path, "pdf", "")
+            return "fail"
+        finally:
+            try:
+                if os.path.exists(tmp_path): os.remove(tmp_path)
+            except Exception as _e: _log_silent("day_samary_tmp", _e)
+
+
+# ================= v119: كل حاجة تخص اليوم في فولدر اليوم + متابعة التغييرات =================
+_DAYFILES_LOCK = threading.RLock()   # قفل واحد لبناء ملفات أي يوم (الكنسة + إعادة الأرشفة + التكملة)
+_DAY_DIRTY = set()                    # فولدرات أيام بناءها فشل (ملف مفتوح...) ← تتعاد في الكنسة الجاية
+_DAY_DIRTY_ISO = set()                # أيام اتغيّر فيها ملغي/يدوي
+DAYREC_PREFIX = "يدوي_وملغي_"
+DAY_KINDS = ("pdf", "xlsx", "rec")
+
+
+def _day_mark_iso(day):
     try:
-        if recs is None: recs = load_archive_day_records(day_folder, d)
-        if not recs: return None
-        recs = sorted(recs, key=lambda r: r["dt_key"])
-        write_report(recs, tmp)
-        if not os.path.exists(tmp): return None
-        os.replace(tmp, out)
-        return out
-    except PermissionError:
-        _log_silent("archive_write_day_excel#locked", out)
+        iso = _day_iso(day)
+        if iso and iso < datetime.date.today().isoformat():
+            _DAY_DIRTY_ISO.add(iso)
+    except Exception as _e:
+        _log_silent("day_mark_iso", _e)
+
+
+def dayrec_xlsx_path(day_folder, d):
+    return os.path.join(day_folder, f"{DAYREC_PREFIX}{d.strftime('%d-%m-%Y')}.xlsx")
+
+
+def dayrec_json_path(day_folder, d):
+    return os.path.join(day_folder, f".a2r_day_{d.strftime('%d-%m-%Y')}.json")
+
+
+def _day_from_folder(day_folder):
+    try:
+        dd = os.path.basename(day_folder)
+        mm = os.path.basename(os.path.dirname(day_folder))
+        yy = os.path.basename(os.path.dirname(os.path.dirname(day_folder)))
+        return datetime.date(int(yy), int(mm.split("-")[0]), int(dd))
+    except Exception:
         return None
+
+
+def _is_day_receipt_name(f):
+    fl = f.lower()
+    return (fl.endswith((".pdf", ".txt")) and not f.startswith(("Samary_", "Details_", "~", ".", "Insurance_Report_", DAYREC_PREFIX))
+            and not fl.endswith(("_cropped.pdf", "_summary.pdf")))
+
+
+def _day_receipts(day_folder):
+    out = []
+    try:
+        for f in os.listdir(day_folder):
+            if _is_day_receipt_name(f):
+                try:
+                    st = os.stat(os.path.join(day_folder, f))
+                    out.append((f, st.st_size, st.st_mtime))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _db_all_vm():
+    """كل الملغي واليدوي من القاعدة مرة واحدة (للكنسة/التكملة)."""
+    voids, manual = [], []
+    try:
+        conn = db_connect()
+        try:
+            _void_db_cols(conn)
+            for k, amt, pl, rs, at, by, fn, dd, sg in conn.execute(
+                    "SELECT file_key, IFNULL(amount,0), IFNULL(plate,''), IFNULL(reason,''), IFNULL(voided_at,''), "
+                    "IFNULL(voided_by,''), IFNULL(fname,''), IFNULL(day,''), IFNULL(sig,'') FROM voids").fetchall():
+                voids.append({"key": k, "amount": amt, "plate": pl, "reason": rs, "at": at, "by": by,
+                              "fname": fn or str(k).split("|", 1)[0], "day": dd, "sig": sg})
+            for i, u, pl, ins, amt, ca, fn in conn.execute(
+                    "SELECT id, IFNULL(unit,''), IFNULL(plate,''), IFNULL(insured,''), IFNULL(amount,0), "
+                    "IFNULL(created_at,''), IFNULL(file_name,'') FROM manual_tx").fetchall():
+                manual.append({"id": i, "unit": u, "plate": pl, "insured": ins, "amount": amt,
+                               "created_at": ca, "file_name": fn})
+        finally:
+            conn.close()
     except Exception as e:
-        log_exception(f"archive_write_day_excel:{out}", e)
+        log_exception("db_all_vm", e)
+    return voids, manual
+
+
+def _db_day_vm(d, names, vm=None):
+    """الملغي واليدوي بتوع يوم d: بالتاريخ، أو باسم الملف لو مسجلين قديم من غير تاريخ."""
+    voids, manual = vm if vm is not None else _db_all_vm()
+    iso, dmy = d.isoformat(), d.strftime("%d-%m-%Y")
+    bases = {_void_base(n) for n in names}
+    stems = {os.path.splitext(b)[0] for b in bases}
+    dv = [v for v in voids if v["day"] == iso or (not v["day"] and _void_base(v["fname"]) in bases)]
+    dm = [m for m in manual if str(m["created_at"]).startswith(dmy)
+          or (m["file_name"] and os.path.splitext(_void_base(m["file_name"]))[0] in stems)]
+    return dv, dm
+
+
+def _day_state_sig(day_folder, d, vm=None):
+    recs = _day_receipts(day_folder)
+    dv, dm = _db_day_vm(d, [r[0] for r in recs], vm)
+    h = hashlib.md5()
+    for f, sz, mt in sorted(recs):
+        h.update(f"{f}|{sz}|{int(mt)}\n".encode("utf-8"))
+    for v in sorted(dv, key=lambda x: str(x["key"])):
+        h.update(f"V|{v['key']}|{v['reason']}\n".encode("utf-8"))
+    for m in sorted(dm, key=lambda x: x["id"]):
+        h.update(f"M|{m['id']}|{m['amount']}|{m['file_name']}\n".encode("utf-8"))
+    return h.hexdigest(), recs, dv, dm
+
+
+def _dsig_conn():
+    conn = db_connect()
+    conn.execute("CREATE TABLE IF NOT EXISTS day_files_sig (folder TEXT, kind TEXT, sig TEXT, PRIMARY KEY(folder, kind))")
+    return conn
+
+
+def _dkey(folder):
+    return os.path.normcase(os.path.abspath(folder))
+
+
+def _dsig_get(folder, kind):
+    try:
+        conn = _dsig_conn()
+        try:
+            r = conn.execute("SELECT sig FROM day_files_sig WHERE folder=? AND kind=?", (_dkey(folder), kind)).fetchone()
+            return r[0] if r else None
+        finally:
+            conn.close()
+    except Exception as e:
+        log_exception("dsig_get", e)
         return None
+
+
+def _dsig_set(folder, kind, sig):
+    try:
+        conn = _dsig_conn()
+        try:
+            conn.execute("INSERT OR REPLACE INTO day_files_sig (folder, kind, sig) VALUES (?,?,?)", (_dkey(folder), kind, sig))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        log_exception("dsig_set", e)
+
+
+def _day_kind_path(folder, d, kind):
+    if kind == "pdf":
+        return os.path.join(folder, f"Samary_{d.strftime('%d-%m-%Y')}.pdf")
+    if kind == "xlsx":
+        return archive_day_excel_path(folder, d)
+    return dayrec_xlsx_path(folder, d)
+
+
+def _day_kind_stale(folder, d, kind, sig, recs):
+    old = _dsig_get(folder, kind)
+    if old == sig + "|none":
+        return False
+    pth = _day_kind_path(folder, d, kind)
+    if not os.path.exists(pth):
+        if kind == "pdf" and old is None and any(f.startswith("Samary_") and f.lower().endswith(".pdf") for f in os.listdir(folder)):
+            pass   # سمري قديم باسم تاني (من نسخة أقدم) ← نقارن بالوقت تحت
+        else:
+            return True
+    if old is None:   # أول مرة (نسخة أقدم أو بعد المسح): نقارن بوقت أحدث إيصال
+        try:
+            if os.path.exists(pth):
+                ft = os.path.getmtime(pth)
+            else:
+                ft = max(os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder)
+                         if f.startswith("Samary_") and f.lower().endswith(".pdf"))
+        except Exception:
+            return True
+        newest = max([r[2] for r in recs] or [0])
+        stale = newest > ft + 2
+        if not stale:
+            _dsig_set(folder, kind, sig)
+        return stale
+    return old != sig
+
+
+def _vault_epoch():
+    try:
+        conn = db_connect()
+        try:
+            r = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key='vault_epoch'").fetchone()
+            return r[0] if r else ""
+        finally:
+            conn.close()
+    except Exception as e:
+        log_exception("vault_epoch", e)
+        return ""
+
+
+def _write_day_rec(day_folder, d, dv, dm):
+    """v119: ملف «يدوي_وملغي_اليوم.xlsx» (يتقرا بسهولة) + نسخة JSON مخفية بنفس البيانات (لو القاعدة ضاعت)."""
+    ok = True
+    jp = dayrec_json_path(day_folder, d)
+    try:
+        data = {"v": 1, "day": d.isoformat(), "epoch": _vault_epoch(),
+                "written": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "voids": dv, "manual": dm}
+        tmp = jp + ".tmp"
+        if os.path.exists(jp):
+            _unhide_path(jp)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, jp)
+        _hide_path(jp)
+    except Exception as e:
+        log_exception(f"day_rec_json:{jp}", e)
+        ok = False
+    if not OPENPYXL_AVAILABLE:
+        return ok
+    out = dayrec_xlsx_path(day_folder, d)
+    tmp = os.path.join(day_folder, f"~tmp_{DAYREC_PREFIX}{d.strftime('%d-%m-%Y')}.xlsx")
+    try:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "يدوي وملغي"
+        ws.views.sheetView[0].rightToLeft = True
+        f_head = Font(name="Arial", size=12, bold=True, color="FFFFFF")
+        f_reg = Font(name="Arial", size=11, bold=True, color="000000")
+        fill_head = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        fill_m = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+        fill_v = PatternFill(start_color="D1D5DB", end_color="D1D5DB", fill_type="solid")
+        brd = Border(left=Side(style='thin', color='B0B0B0'), right=Side(style='thin', color='B0B0B0'),
+                     top=Side(style='thin', color='B0B0B0'), bottom=Side(style='thin', color='B0B0B0'))
+        center = Alignment(horizontal="center", vertical="center")
+        heads = ["م", "النوع", "اسم الملف", "وحدة المرور", "رقم اللوحة", "اسم المؤمن له", "المبلغ (جنيه)",
+                 "الوقت", "السبب", "بواسطة"]
+        ws.row_dimensions[1].height = 28
+        for ci, h in enumerate(heads, 1):
+            c_ = ws.cell(row=1, column=ci, value=h)
+            c_.font, c_.fill, c_.alignment, c_.border = f_head, fill_head, center, brd
+        rows = [("يدوي", m["file_name"], m["unit"], m["plate"], m["insured"], m["amount"], m["created_at"], "", "", fill_m)
+                for m in dm]
+        rows += [("ملغي", v["fname"], "-", v["plate"], "-", v["amount"], v["at"], v["reason"], v["by"], fill_v) for v in dv]
+        r_ = 1
+        for i, row in enumerate(rows, 1):
+            r_ += 1
+            vals = (i,) + row[:-1]
+            for ci, val in enumerate(vals, 1):
+                c_ = ws.cell(row=r_, column=ci, value=val)
+                c_.font, c_.fill, c_.alignment, c_.border = f_reg, row[-1], center, brd
+                if ci == 7:
+                    c_.number_format = '#,##0.00'
+        if not rows:
+            c_ = ws.cell(row=2, column=1, value="مفيش معاملات يدوي ولا ملغية في اليوم ده")
+            ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(heads))
+            c_.font, c_.alignment = f_reg, center
+        for ci in range(1, len(heads) + 1):
+            ws.column_dimensions[get_column_letter(ci)].width = 20
+        ws.column_dimensions['C'].width = 34
+        ws.column_dimensions['I'].width = 30
+        wb.save(tmp)
+        os.replace(tmp, out)
+    except Exception as e:
+        log_exception(f"day_rec_xlsx:{out}", e)
+        ok = False
     finally:
         try:
             if os.path.exists(tmp): os.remove(tmp)
-        except Exception as _e: _log_silent("archive_write_day_excel#cleanup", _e)
+        except Exception as _e: _log_silent("day_rec_tmp", _e)
+    return ok
+
+
+def _day_json_readback(day_folder, d=None):
+    """v119: لو القاعدة اتعملت من جديد (ضاعت ومفيش مرايا) ← الملغي/اليدوي بتوع اليوم يرجعوا من ملف اليوم المخفي
+    (مرة واحدة، من غير تكرار: الملغي بمفتاحه، واليدوي باسم الملف + الوقت)."""
+    try:
+        d = d or _day_from_folder(day_folder)
+        if not d:
+            return 0
+        jp = dayrec_json_path(day_folder, d)
+        if not os.path.isfile(jp):
+            return 0
+        with open(jp, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        ep = _vault_epoch()
+        if not ep or data.get("epoch") == ep:
+            return 0
+        n = 0
+        with _DAYFILES_LOCK:
+            conn = db_connect()
+            try:
+                _void_db_cols(conn)
+                for v in data.get("voids") or []:
+                    cur = conn.execute("INSERT OR IGNORE INTO voids (file_key, amount, plate, reason, voided_at, voided_by, fname, day, sig) "
+                                       "VALUES (?,?,?,?,?,?,?,?,?)",
+                                       (v.get("key"), float(v.get("amount") or 0), v.get("plate") or "-", v.get("reason") or "",
+                                        v.get("at") or "", v.get("by") or "", v.get("fname") or "", v.get("day") or "", v.get("sig") or ""))
+                    n += cur.rowcount or 0
+                for m in data.get("manual") or []:
+                    hit = conn.execute("SELECT 1 FROM manual_tx WHERE IFNULL(file_name,'')=? AND IFNULL(created_at,'')=?",
+                                       (m.get("file_name") or "", m.get("created_at") or "")).fetchone()
+                    if not hit:
+                        conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) VALUES (?,?,?,?,?,?)",
+                                     (m.get("unit") or "", m.get("plate") or "", m.get("insured") or "", float(m.get("amount") or 0),
+                                      m.get("created_at") or "", m.get("file_name") or ""))
+                        n += 1
+                conn.commit()
+            finally:
+                conn.close()
+            data["epoch"] = ep          # اترجع مرة ← مايترجعش تاني (عشان أي استرجاع/إلغاء بعد كده يمشي)
+            try:
+                _unhide_path(jp)
+                with open(jp + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, ensure_ascii=False, indent=1)
+                os.replace(jp + ".tmp", jp)
+                _hide_path(jp)
+            except Exception as _e:
+                _log_silent("day_json_stamp", _e)
+        if n:
+            try: logging.warning(f"[day_json] restored {n} void/manual row(s) for {d.isoformat()} from day file")
+            except Exception: pass
+            load_void_map()
+            vault_mirror_touch()
+        return n
+    except Exception as e:
+        log_exception(f"day_json_readback:{day_folder}", e)
+        return 0
+
+
+def archive_backup_day(day_folder):
+    """v119: النسخة الاحتياطية للأرشيف بتاخد نفس تعديلات فولدر اليوم (نسخ اللي اتغير بس، ومفيش مسح من النسخة)."""
+    d = _day_from_folder(day_folder)
+    if not d:
+        return 0
+    rel = os.path.join(*[os.path.basename(x) for x in (os.path.dirname(os.path.dirname(day_folder)),
+                                                        os.path.dirname(day_folder), day_folder)])
+    dst_dir = os.path.join(ARCHIVE_BACKUP_DIR, rel)
+    n = 0
+    try:
+        for f in os.listdir(day_folder):
+            if f.startswith("~") or f.endswith(".tmp"):
+                continue
+            s_ = os.path.join(day_folder, f)
+            if not os.path.isfile(s_):
+                continue
+            d_ = os.path.join(dst_dir, f)
+            try:
+                ss = os.stat(s_)
+                if os.path.exists(d_):
+                    ds = os.stat(d_)
+                    if ds.st_size == ss.st_size and abs(ds.st_mtime - ss.st_mtime) < 2:
+                        continue
+                    _unhide_path(d_)
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(s_, d_)
+                if f.startswith("."):
+                    _hide_path(d_)
+                n += 1
+            except Exception as e:
+                log_exception(f"archive_backup_day:{f}", e)
+    except Exception as e:
+        log_exception("archive_backup_day", e)
+    return n
+
+
+def build_day_files(day_folder, d=None, force=False, vm=None):
+    """v119: يبني اللي ناقص أو قديم من ملفات اليوم (السمري + التفاصيلي + اليدوي والملغي)، ويحدّث النسخة الاحتياطية.
+    force=True: يبني الكل. بيرجّع عدد الملفات اللي اتعملت."""
+    d = d or _day_from_folder(day_folder)
+    if not d or not os.path.isdir(day_folder):
+        return 0
+    made = failed = 0
+    with _DAYFILES_LOCK:
+        if _day_json_readback(day_folder, d):
+            vm = None
+        sig, recs, dv, dm = _day_state_sig(day_folder, d, vm)
+        todo = [k for k in DAY_KINDS if force or _day_kind_stale(day_folder, d, k, sig, recs)]
+        if recs or dv or dm:
+            for k in todo:
+                if k == "pdf":
+                    r = write_day_samary(day_folder, d.strftime("%d-%m-%Y"), archive_day_records(day_folder))
+                elif k == "xlsx":
+                    r = _write_day_excel(day_folder, d)
+                else:
+                    r = "ok" if _write_day_rec(day_folder, d, dv, dm) else "fail"
+                if r == "fail":
+                    failed += 1
+                    _DAY_DIRTY.add(day_folder)
+                    _dsig_set(day_folder, k, "")
+                else:
+                    _dsig_set(day_folder, k, sig + ("|none" if r == "none" else ""))
+                    made += 1 if r == "ok" else 0
+        else:
+            for k in todo:                    # مفيش إيصالات ولا ملغي/يدوي ← مفيش حاجة تتبني (مانعيدش كل كنسة)
+                _dsig_set(day_folder, k, sig + "|none")
+        if not failed:
+            _DAY_DIRTY.discard(day_folder)
+    try:
+        archive_backup_day(day_folder)
+    except Exception as e:
+        log_exception("build_day_files_backup", e)
+    return made
+
+
+def archive_day_folders(folder_path):
+    root = os.path.join(folder_path, ARCHIVE_DIRNAME)
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for dp, _dn, _fns in os.walk(root):
+        parts = os.path.relpath(dp, root).split(os.sep)
+        if len(parts) != 3:
+            continue
+        d = _day_from_folder(dp)
+        if d:
+            out.append((dp, d))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def _day_take_dirty(folder_path, recent=14):
+    """فولدرات الأيام اللي محتاجة تتبني: اللي فشلت + اللي اتغيّر فيها ملغي/يدوي + آخر 14 يوم لو فيهم حاجة قديمة."""
+    out = set()
+    for f in list(_DAY_DIRTY):
+        if os.path.isdir(f):
+            out.add(f)
+        else:
+            _DAY_DIRTY.discard(f)
+    for iso in list(_DAY_DIRTY_ISO):
+        _DAY_DIRTY_ISO.discard(iso)
+        try:
+            f = archive_day_dir(folder_path, datetime.date.fromisoformat(iso))
+            if os.path.isdir(f):
+                out.add(f)
+        except Exception as _e:
+            _log_silent("day_take_dirty", _e)
+    today = datetime.date.today()
+    vm = None
+    for i in range(1, recent + 1):
+        dd = today - datetime.timedelta(days=i)
+        f = archive_day_dir(folder_path, dd)
+        if f in out or not os.path.isdir(f):
+            continue
+        try:
+            if vm is None:
+                vm = _db_all_vm()
+            sig, recs, _dv, _dm = _day_state_sig(f, dd, vm)
+            if any(_day_kind_stale(f, dd, k, sig, recs) for k in DAY_KINDS):
+                out.add(f)
+        except Exception as e:
+            log_exception("day_take_dirty_recent", e)
+    return out
+
+
+_DOCS_DAY_RE = re.compile(r"^Insurance_Report_(\d{2})-(\d{2})-(\d{4})(?:_\d+|_live)?(?:_Summary(?:_\d{6})?)?\.(?:xlsx|pdf)$", re.I)   # v119b: + _live / _Summary_HHMMSS
+
+
+def _move_over(src, dst):
+    try:
+        os.replace(src, dst)
+    except OSError:
+        if os.path.exists(dst) and os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
+            tmp = dst + ".tmp"
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+            os.remove(src)
+        else:
+            shutil.move(src, dst)
+
+
+def move_docs_day_files(folder_path, min_age=600):
+    """v119 (طلب أحمد): تقرير أي يوم فات (Insurance_Report_اليوم.xlsx + _Summary.pdf) بيتنقل من Documents\\A2R_Reports
+    لفولدر اليوم ده في الأرشيف. النهارده مابيتلمسش، واللي اتعمل من أقل من 10 دقايق أو مفتوح بيستنى الكنسة الجاية."""
+    moved = set()
+    today = datetime.date.today()
+    now = time.time()
+    dirs = [DOCUMENTS_DIR] + ([_A2R_DOCS_FALLBACK] if _A2R_DOCS_FALLBACK else [])
+    for ddir in dirs:
+        try:
+            names = os.listdir(ddir)
+        except OSError:
+            continue
+        for f in names:
+            m = _DOCS_DAY_RE.match(f)
+            if not m:
+                continue
+            try:
+                d = datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except ValueError:
+                continue
+            if d >= today:
+                continue
+            src = os.path.join(ddir, f)
+            try:
+                st = os.stat(src)
+                if now - st.st_mtime < min_age:
+                    continue
+                day_folder = archive_day_dir(folder_path, d)
+                os.makedirs(day_folder, exist_ok=True)
+                dst = os.path.join(day_folder, f)
+                if os.path.exists(dst):
+                    if filecmp.cmp(src, dst, shallow=False):
+                        os.remove(src)               # نفس الملف بالظبط موجود في اليوم
+                    elif os.path.getmtime(dst) > st.st_mtime:
+                        shutil.move(src, _unique_dest(dst))   # اللي في اليوم أحدث ← القديم يتحفظ جنبه
+                    else:
+                        _move_over(src, dst)         # اتعمل تاني (أحدث) ← مكان القديم
+                else:
+                    shutil.move(src, dst)
+                moved.add(day_folder)
+            except Exception as e:
+                log_exception(f"move_docs_day:{f}", e)   # مفتوح/مقفول ← الكنسة الجاية
+    return moved
+
+
+def archive_backup_missing(folder_path):
+    """v119: لو فولدر النسخة الاحتياطية اتمسح والأرشيف فيه أيام ← يتعمل تاني من الأرشيف."""
+    try:
+        root = os.path.join(folder_path, ARCHIVE_DIRNAME)
+        if not os.path.isdir(root):
+            return False
+        has_days = any(n.isdigit() for n in os.listdir(root))
+        if not has_days:
+            return False
+        has_bak = os.path.isdir(ARCHIVE_BACKUP_DIR) and any(n.isdigit() for n in os.listdir(ARCHIVE_BACKUP_DIR))
+        return not has_bak
+    except Exception as e:
+        log_exception("archive_backup_missing", e)
+        return False
+
+
+_EXT_STATE = {"recreated_at": 0.0}
+
+
+def ensure_ext_folder():
+    """v119: لو فولدر إضافة كروم اتمسح ← يتعمل تاني من النسخة اللي جوه البرنامج، ويظهر تنبيه ↻."""
+    try:
+        if os.path.isfile(os.path.join(CHROME_EXT_DIR, "manifest.json")):
+            return False
+        mark = os.path.join(VAULT_MIRROR_DIR, "ext_ok")
+        had = os.path.exists(mark)
+        p_ = ensure_chrome_extension_extracted()
+        if p_ and had:
+            _EXT_STATE["recreated_at"] = time.time()
+            try: logging.warning("[ext] extension folder was missing — recreated")
+            except Exception: pass
+        return bool(p_)
+    except Exception as e:
+        log_exception("ensure_ext_folder", e)
+        return False
 
 def archive_backfill_excels(folder_path, progress=None, force=False):
     """يعمل إكسيل لكل الأيام المؤرشفة اللي معندهاش واحد (أو الكل لو force). بيرجّع عدد اللي اتعمل."""
@@ -4600,30 +6085,320 @@ _SUP_SALT = bytes.fromhex("4d5883eb3e96982fb29d76b5ae8d46d7")
 _SUP_HASH = "8696da1f0380fb81ab0e79ce8ba22766d54115016d5b75846e42862b44394173"
 _SUP_ITER = 200_000
 _SUP_STATE = {"fails": 0, "locks": 0, "locked_until": 0.0}
+# v119 (B5): عدّادين منفصلين (المشرف / الموظف) ومحفوظين في القاعدة (system_meta) — مابيتصفّروش لو البرنامج اتقفل
+# واتفتح، ودخول موظف صح مابيصفّرش قفل المشرف.
+_EMP_STATE = {"fails": 0, "locks": 0, "locked_until": 0.0}
+_GATE_STATES = {"sup": _SUP_STATE, "emp": _EMP_STATE}
+_GATE_LOCK = threading.Lock()
+_GATE_LOADED = {"sup": False, "emp": False}
+
+
+def _gate_meta_key(ns):
+    return f"gate_lock_{ns}"
+
+
+def _gate_load(ns):
+    """أول استعمال في التشغيلة: نقرا حالة القفل من القاعدة (لو مش موجودة/بايظة ← صفر)."""
+    if _GATE_LOADED.get(ns):
+        return
+    _GATE_LOADED[ns] = True
+    try:
+        conn = db_connect()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS system_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT)")
+            r = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key=?", (_gate_meta_key(ns),)).fetchone()
+        finally:
+            conn.close()
+        if r and r[0]:
+            d = json.loads(r[0])
+            st = _GATE_STATES[ns]
+            st["fails"] = max(int(st["fails"]), int(d.get("fails", 0) or 0))
+            st["locks"] = max(int(st["locks"]), int(d.get("locks", 0) or 0))
+            st["locked_until"] = max(float(st["locked_until"]), float(d.get("locked_until", 0) or 0))
+    except Exception as _e:
+        _log_silent("gate_load", _e)
+
+
+def _gate_save(ns):
+    try:
+        st = _GATE_STATES[ns]
+        conn = db_connect()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS system_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT)")
+            conn.execute("INSERT OR REPLACE INTO system_meta (meta_key, meta_value) VALUES (?, ?)",
+                         (_gate_meta_key(ns), json.dumps({"fails": int(st["fails"]), "locks": int(st["locks"]),
+                                                          "locked_until": float(st["locked_until"])})))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as _e:
+        _log_silent("gate_save", _e)
+
+
+def gate_lock_remaining(ns):
+    with _GATE_LOCK:
+        _gate_load(ns)
+        return max(0, int(_GATE_STATES[ns]["locked_until"] - time.time() + 0.999))
+
+
+def gate_register_fail(ns):
+    """5 محاولات فاشلة متتالية = قفل 30 ثانية (يتضاعف لحد 10 دقايق). محفوظ في القاعدة."""
+    with _GATE_LOCK:
+        _gate_load(ns)
+        st = _GATE_STATES[ns]
+        st["fails"] += 1
+        try: logging.warning("%s gate: failed attempt #%d", "Supervisor" if ns == "sup" else "Employee", st["fails"])
+        except Exception as _e: _log_silent("gate_register_fail#1", _e)
+        if st["fails"] >= 5:
+            st["fails"] = 0
+            st["locks"] += 1
+            st["locked_until"] = time.time() + min(600, 30 * (2 ** (st["locks"] - 1)))
+        _gate_save(ns)
+
+
+def gate_register_success(ns):
+    with _GATE_LOCK:
+        _gate_load(ns)
+        st = _GATE_STATES[ns]
+        if st["fails"] or st["locks"] or st["locked_until"]:
+            st["fails"] = 0
+            st["locks"] = 0
+            st["locked_until"] = 0.0
+            _gate_save(ns)
+
 
 def _sup_hash(val):
     return _hl.pbkdf2_hmac("sha256", val.encode("utf-8"), _SUP_SALT, _SUP_ITER).hex()
 
 def sup_lock_remaining():
-    return max(0, int(_SUP_STATE["locked_until"] - time.time() + 0.999))
+    return gate_lock_remaining("sup")
 
 def is_supervisor_password(raw):
     """مقارنة ثابتة الزمن. نفس التطبيع القديم (strip + lower) عشان السلوك ميتغيرش. مفيش عدّ فشل هنا."""
     return _hm.compare_digest(_sup_hash((raw or "").strip().lower()), _SUP_HASH)
 
 def sup_register_fail():
-    """5 محاولات فاشلة متتالية = قفل 30 ثانية (يتضاعف لحد 10 دقايق). النجاح بيصفّر العدّاد."""
-    _SUP_STATE["fails"] += 1
-    try: logging.warning("Supervisor gate: failed attempt #%d", _SUP_STATE["fails"])
-    except Exception as _e: _log_silent("sup_register_fail#1", _e)
-    if _SUP_STATE["fails"] >= 5:
-        _SUP_STATE["fails"] = 0
-        _SUP_STATE["locks"] += 1
-        _SUP_STATE["locked_until"] = time.time() + min(600, 30 * (2 ** (_SUP_STATE["locks"] - 1)))
+    """قفل المشرف (باسورد المشرف من البرنامج/الشريط/ظبط الإضافة/المسح)."""
+    gate_register_fail("sup")
 
 def sup_register_success():
-    _SUP_STATE["fails"] = 0
-    _SUP_STATE["locks"] = 0
+    """باسورد المشرف صح ← العدّادين يتصفّروا (المشرف موجود)."""
+    gate_register_success("sup")
+    gate_register_success("emp")
+
+
+def emp_lock_remaining():
+    return gate_lock_remaining("emp")
+
+
+def login_gate_decide(val, sup_check=None, emp_check=None):
+    """v119 (B5): قرار شاشة الدخول من غير واجهة — بيرجّع ("sup"|"emp"|"locked"|"bad"|"empty", ثواني القفل).
+    - خانة فاضية = ولا حاجة (مابتتحسبش غلط).
+    - قفل الموظف = الشاشة كلها مقفولة لحد ما يخلص.
+    - قفل المشرف: باسورد موظف صح بيدخل عادي، وأي حاجة تانية «مقفول مؤقتًا» (من غير ما نقول الباسورد صح ولا غلط).
+    - غلط = محاولة غلط على العدّادين؛ دخول موظف صح بيصفّر عدّاد الموظف بس."""
+    sup_check = sup_check or is_supervisor_password
+    emp_check = emp_check or (lambda v: emp_password_check(v)[0])
+    val = (val or "").strip().lower()
+    if not val:
+        return "empty", 0
+    rem = emp_lock_remaining()
+    if rem > 0:
+        return "locked", rem
+    rem = sup_lock_remaining()
+    if rem > 0:
+        if emp_check(val):
+            gate_register_success("emp")
+            return "emp", 0
+        return "locked", rem
+    if sup_check(val):
+        sup_register_success()
+        return "sup", 0
+    if emp_check(val):
+        gate_register_success("emp")
+        return "emp", 0
+    gate_register_fail("sup")
+    gate_register_fail("emp")
+    return "bad", 0
+
+
+def emp_password_no(val):
+    """رقم باسورد الموظف (ترتيبه في القايمة) — بيظهر في «مين لغى» بدل اسم ويندوز. 0 لو مش معروف."""
+    try:
+        legacy = hashlib.sha256((val or "").strip().lower().encode("utf-8")).hexdigest()
+        lst = sorted(EMPLOYEE_HASHES)
+        return lst.index(legacy) + 1 if legacy in lst else 0
+    except Exception:
+        return 0
+
+
+# ================= v119 (B1): جلسة المشرف بتخلص =================
+# باسورد المشرف: 15 دقيقة من غير استخدام. كود المشرف البديل: 30 دقيقة. والاتنين بيخلصوا كمان مع:
+# «رجوع للميني» / X / التصغير (يدوي أو تلقائي) / الرجوع من الصينية / نص الليل / «🔒 خروج».
+SUP_IDLE_MAIN_SEC = 15 * 60
+SUP_IDLE_CODE_SEC = 30 * 60
+SUP_END_REASONS = {
+    "mini": ("رجوع للميني", "back to mini"), "close": ("قفل الشاشة (X)", "window closed (X)"),
+    "minimize": ("تصغير الشاشة", "window minimized"), "tray": ("الصينية", "tray"),
+    "idle": ("من غير استخدام", "idle"), "midnight": ("نص الليل", "midnight"),
+    "logout": ("🔒 خروج", "logout"), "role": ("دخول موظف", "employee login"), "quit": ("خروج من البرنامج", "program exit"),
+}
+
+
+DATE_USER_GRACE_SEC = 5 * 60   # v119b (A3): اختيار تاريخ تاني بإيد الموظف من أقل من 5 دقايق ← مانغيّروش لوحده
+
+
+def date_autoswitch_decide(shown, today, prev_today, user_set_at, now, grace=DATE_USER_GRACE_SEC):
+    """v119b (A3): "ok" (المعروض = النهارده) / "switch" (اليوم اتغير ← يرجع للنهارده لوحده) / "chip" (يفضل زي ما هو
+    مع شارة «⚠️ التاريخ مش النهارده»). اليوم اتغير + الموظف مختار تاريخ تاني من أقل من grace ثانية ← chip بس."""
+    if shown == today:
+        return "ok"
+    if prev_today is not None and prev_today != today:
+        if user_set_at and (now - user_set_at) < grace:
+            return "chip"
+        return "switch"
+    return "chip"
+
+
+class SupSession:
+    """حالة وضع المشرف — من غير واجهة عشان تتجرب. الوقت بيتحسب بـ monotonic (تغيير ساعة الويندوز مابيمدّش الجلسة)،
+    ونص الليل بتاريخ اليوم. on_end(reason) بتتنده مرة واحدة لما الجلسة تخلص (من أي خيط)."""
+
+    def __init__(self, clock=None, today=None, on_end=None):
+        self._clock = clock or time.monotonic
+        self._today = today or datetime.date.today
+        self.on_end = on_end
+        self._lock = threading.RLock()
+        self.kind = ""          # "main" باسورد المشرف / "code" كود مشرف بديل / "" مفيش
+        self.label = ""         # «#S12» لكود المشرف
+        self.started_day = None
+        self.started_at = 0.0
+        self.last = 0.0
+        self.last_end = ""
+
+    def start(self, kind="main", label=""):
+        with self._lock:
+            self.kind = "code" if kind == "code" else "main"
+            self.label = str(label or "")
+            self.started_day = self._today()
+            self.started_at = self.last = self._clock()
+            self.last_end = ""
+        try: logging.warning("Supervisor session started (%s%s)", self.kind, (" " + self.label) if self.label else "")
+        except Exception as _e: _log_silent("sup_session_start", _e)
+
+    def touch(self):
+        with self._lock:
+            if self.kind:
+                self.last = self._clock()
+
+    def idle_limit(self):
+        return SUP_IDLE_CODE_SEC if self.kind == "code" else SUP_IDLE_MAIN_SEC
+
+    def expired_reason(self):
+        with self._lock:
+            if not self.kind:
+                return ""
+            if self._today() != self.started_day:
+                return "midnight"
+            if self._clock() - self.last >= self.idle_limit():
+                return "idle"
+            return ""
+
+    def idle_left(self):
+        with self._lock:
+            if not self.kind:
+                return 0
+            return max(0, int(self.idle_limit() - (self._clock() - self.last)))
+
+    def active(self):
+        with self._lock:
+            if not self.kind:
+                return False
+            why = self.expired_reason()
+            if not why:
+                return True
+        self.end(why)
+        return False
+
+    def end(self, reason="logout"):
+        with self._lock:
+            if not self.kind:
+                return False
+            kind, label = self.kind, self.label
+            self.kind, self.label, self.started_day = "", "", None
+            self.last_end = reason
+        try: logging.warning("Supervisor session ended (%s%s): %s", kind, (" " + label) if label else "", reason)
+        except Exception as _e: _log_silent("sup_session_end", _e)
+        cb = self.on_end
+        if cb:
+            try: cb(reason)
+            except Exception as _e: _log_silent("sup_session_on_end", _e)
+        return True
+
+    def role_label(self):
+        if self.kind == "code":
+            return "مشرف بكود" + ((" " + self.label) if self.label else "")
+        return "مشرف" if self.kind else "موظف"
+
+
+def session_actor_label(app=None, sidebar_sup=False):
+    """v119 (B4): «مين» في الإلغاء والسجل — الدور (موظف/مشرف/مشرف بكود) + رقم الجهاز + جلسة الموظف."""
+    app = app if app is not None else globals().get("_A2R_MAIN")
+    role = "موظف"
+    try:
+        sess = getattr(app, "_sup_sess", None) if app is not None else None
+        if sess is not None and sess.active():
+            role = sess.role_label()
+        elif sidebar_sup:
+            role = "مشرف (الشريط)"
+        elif app is not None and getattr(app, "emp_session_label", ""):
+            role = "موظف (" + app.emp_session_label + ")"
+    except Exception as _e:
+        _log_silent("session_actor_label", _e)
+    pc = ""
+    try:
+        i = otp_info()
+        pc = i.get("pcid", "") if i.get("set") else ""
+    except Exception as _e:
+        _log_silent("session_actor_pc", _e)
+    return f"{role} • جهاز {pc}" if pc else role
+
+
+VOID_REASON_MIN = 3
+
+
+def void_reason_ok(reason):
+    """v119 (B4 — قرار أحمد): سبب الإلغاء إجباري، 3 حروف على الأقل بعد شيل المسافات."""
+    return len((reason or "").strip()) >= VOID_REASON_MIN
+
+
+def void_allowed_day(rec, is_sup):
+    """الموظف يلغي إيصالات النهارده بس؛ المشرف أي يوم."""
+    if is_sup:
+        return True
+    try:
+        d = _day_iso((rec or {}).get("actual_date"))
+    except Exception:
+        d = ""
+    return (not d) or d == datetime.date.today().isoformat()
+
+
+def reprint_allowed(rec, is_sup):
+    """v119 (B2): الإيصال الملغي مايتطبعش تاني للموظف (المشرف يقدر، وبيتسجل)."""
+    if is_sup:
+        return True
+    rec = rec or {}
+    if rec.get("is_void"):
+        return False
+    try:
+        p = rec.get("path") or rec.get("file") or ""
+        if p and void_info(p, rec.get("actual_date")):
+            return False
+    except Exception as _e:
+        _log_silent("reprint_allowed", _e)
+    return True
+
+
 EMPLOYEE_HASHES = {
     "05f4864771acdcc7eace3db592b2a46be867e28332dbd78e34752e51f446c1f1",
     "05c8bd5d4dcdb18b690e160fd7a5c5190ee9ce7eb565d88f8e7b1f81b5f25bf6",
@@ -5177,7 +6952,7 @@ def _dump_parse_debug(path, method, txt, dbg):
             r = subprocess.run([PDFTOTEXT_EXE, "-v"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", errors="ignore", creationflags=flags)
             _PDFTOTEXT_VER = ((r.stderr or "") + (r.stdout or "")).strip().replace("\n", " | ")
-        fn = os.path.join(DOCUMENTS_DIR, "parse_debug.txt")
+        fn = ensure_dir(os.path.join(DOCUMENTS_DIR, "parse_debug.txt"))
         with open(fn, "a", encoding="utf-8") as fh:
             fh.write("=" * 70 + "\n")
             fh.write(f"{datetime.datetime.now():%d-%m-%Y %H:%M:%S} | {os.path.basename(path)} | method={method}\n")
@@ -5557,7 +7332,7 @@ def collect_records(folder_path, target_date, progress=None):
     arch_day = archive_day_dir(folder_path, target_date)
     if os.path.isdir(arch_day):
         for f in glob.glob(os.path.join(arch_day, "*.pdf")):
-            if not os.path.basename(f).startswith("Samary_") and not f.endswith("_cropped.pdf"):
+            if not os.path.basename(f).startswith(("Samary_", "Insurance_Report_")) and not f.endswith(("_cropped.pdf", "_Summary.pdf")):
                 pdf_files.append(f)
 
     txt_files = [f for f in glob.glob(os.path.join(folder_path, "*.txt")) if os.path.basename(f) != "Copy_Slip.txt"]
@@ -5967,6 +7742,12 @@ def pay_add(d):
     if period and not _PAY_PERIOD_RX.match(period):
         period = ""
     now = time.time()
+    # v119b (A6): «دفع» تاني لنفس العربية بنفس المبلغ النهارده بعد ما قراءتها اتعمل بيها يدوي ← نفس القراءة (اللي اتستخدمت)
+    # مش قراءة جديدة، فمايبقاش فيه يدوي تاني ممكن
+    used = pay_used_same(amt, plate, ch, mo, now)
+    if used:
+        logging.warning("pay_add: second «دفع» for a car already done manually today → reused reading #%s", used)
+        return used
     with _PAY_LOCK:
         for row in _PAY["rows"].values():
             if (row["state"] == "pending" and row["amount"] == amt and now - row["ts"] < 180
@@ -5999,6 +7780,25 @@ def pay_add(d):
                              "state": "pending", "manual_file": "", "pdf_file": "", "warned": 0,
                              "make": make, "model": model, "period": period}
     return rid
+
+
+def pay_used_same(amt, plate, chassis, motor, now=None):
+    """v119b (A6): id قراءة النهارده اللي اتعمل بيها يدوي لنفس العربية (شاسيه/موتور/لوحة) ونفس المبلغ، أو 0."""
+    _pay_load()
+    today = datetime.date.fromtimestamp(now).isoformat() if now else datetime.date.today().isoformat()
+    probe = {"plate": plate, "chassis": chassis, "motor": motor}
+    with _PAY_LOCK:
+        rows = [dict(r) for r in _PAY["rows"].values() if r["state"] == "manual" and r["day"] == today]
+    rows.sort(key=lambda r: r["ts"], reverse=True)
+    for row in rows:
+        try:
+            if round(float(row["amount"]), 2) != round(float(amt), 2):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if _pay_same_car(row, probe) is True:
+            return row["id"]
+    return 0
 
 
 def pay_list(limit=_PAY_LIST_MAX):
@@ -6163,7 +7963,7 @@ def pay_match(records):
                 cur.update(state=p["state"], pdf_file=p["pdf_file"], warned=p["warned"])
         _pay_save(p)
     for p in notify:
-        fn = _PAY_NOTIFY[0]
+        fn = _PAY_NOTIFY[0] if hub_get("dup_notify") else None   # v119b phase 4 (7.4): افتراضي شغال
         if fn:
             try:
                 fn(T2(f"إيصال PDF وصل لعربية اتعمل لها يدوي ({p['amount']:,.2f}) — راجع السجل وألغي واحد منهم",
@@ -6249,6 +8049,11 @@ _CLOCK = {"off": 0.0, "n": 0, "at": 0.0}
 _CLOCK_LIMIT = 120
 
 
+_CLOCK_N = 7                 # v119b (A13): الوسيط لآخر 7 إيصالات (كان آخر 3 بس)
+_CLOCK_LATE_SEC = 15 * 60    # v119b (A13): ملف اتحفظ بعد طباعته بأكتر من 15 دقيقة = تنزيل متأخر (نسخة للعميل) مش فرق ساعة
+_CLOCK_APPLY_MAX = 30 * 60   # v119b (A13): فرق أكبر من 30 دقيقة ← تنبيه بس، مايتطبقش على مطابقة «الإيصال مجاش»
+
+
 def _clock_offset_of(recs, today=None):
     today = today or datetime.date.today()
     pts = []
@@ -6265,15 +8070,29 @@ def _clock_offset_of(recs, today=None):
         except (OSError, TypeError, ValueError):
             continue
         pts.append((dk, mt - dk.timestamp()))
-    if len(pts) < 3:
-        return None
-    pts.sort(key=lambda x: x[0])
-    last = [o for _dk, o in pts[-3:]]
+    return clock_offset_from_points(pts)
+
+
+def clock_offset_from_points(pts):
+    """v119b (A13): pts = [(وقت الطباعة, وقت الحفظ − وقت الطباعة)]. بيتجاهل التنزيلات المتأخرة (+15 دقيقة) وياخد الوسيط
+    لآخر 7. None لو أقل من 3 نقط صالحة، 0.0 لو الساعة مظبوطة، وإلا الفرق بالثواني (+ = الجهاز قدام)."""
+    good = [(dk, o) for dk, o in pts if o <= _CLOCK_LATE_SEC]
+    if len(good) < 3:
+        # كل آخر الإيصالات متأخرة بنفس الفرق تقريبًا (±3 دقايق) ← ده فرق ساعة حقيقي كبير، مش تنزيلات متأخرة
+        tail = [o for _dk, o in sorted(pts, key=lambda x: x[0])[-_CLOCK_N:]]
+        if len(tail) >= 3 and min(tail) > _CLOCK_LATE_SEC and max(tail) - min(tail) <= 180:
+            good = [(dk, o) for dk, o in pts if o > _CLOCK_LATE_SEC]
+        else:
+            return None
+    good.sort(key=lambda x: x[0])
+    last = sorted(o for _dk, o in good[-_CLOCK_N:])
+    n = len(last)
+    med = last[n // 2] if n % 2 else (last[n // 2 - 1] + last[n // 2]) / 2.0
     # وقت الطباعة بالدقيقة بس (من غير ثواني) + التحميل بياخد شوية ← الطبيعي من 0 لحد ~دقيقة ونص
-    if min(last) > _CLOCK_LIMIT + 30:
-        return min(last) - 30
-    if max(last) < -_CLOCK_LIMIT:
-        return max(last)
+    if med > _CLOCK_LIMIT + 30:
+        return med - 30
+    if med < -_CLOCK_LIMIT:
+        return med
     return 0.0
 
 
@@ -6282,19 +8101,25 @@ def clock_skew_update(recs):
         off = _clock_offset_of(recs)
         if off is None:
             return
-        _CLOCK.update(off=float(off), n=3, at=time.time())
+        _CLOCK.update(off=float(off), n=_CLOCK_N, at=time.time())
     except Exception as e:
         _log_silent("clock_skew_update", e)
 
 
-def _clock_skew_sec():
+def _clock_skew_raw():
     return _CLOCK["off"] if abs(_CLOCK["off"]) > _CLOCK_LIMIT else 0.0
+
+
+def _clock_skew_sec():
+    """الفرق اللي بيتطبق على المطابقة ووقت اليدوي — فرق أكبر من 30 دقيقة مايتطبقش (تنبيه بس)."""
+    off = _clock_skew_raw()
+    return off if abs(off) <= _CLOCK_APPLY_MAX else 0.0
 
 
 def clock_skew():
     """None لو الساعة مظبوطة/مش معروفة، وإلا {"min": N, "ahead": bool, "text": ...}."""
-    off = _clock_skew_sec()
-    if not off:
+    off = _clock_skew_raw()
+    if not off or not hub_get("clock_warn"):   # v119b phase 4 (7.3): التحذير بس — المطابقة مابتتأثرش
         return None
     n = max(1, int(round(abs(off) / 60.0)))
     if off > 0:
@@ -6336,6 +8161,35 @@ def ext_note_version(ver, now=None):
     _EXT_SEEN["old_ver"] = ver
 
 
+CLOCK_SETTINGS_URI = "ms-settings:dateandtime"   # v119b phase 3 (C13)
+
+
+def ext_token_msg():
+    return T2("الإضافة قديمة أو محتاجة ↻ — اعمل ↻ في كروم أو شيلها وضيفها",
+                   "The extension is old or needs ↻ — press ↻ in Chrome or remove and re-add it")
+_EXT_TOKEN = {"ts": 0.0, "n": 0}
+
+
+def ext_token_problem(app=None, path="", now=None):
+    """v119b (A9): الإضافة بعتت طلب بتوكن غلط (401/403) ← إشعار من البرنامج بالسبب الحقيقي (مرة كل دقيقتين)
+    بدل ما الشريط يفهمها «كلمة المرور غير صحيحة». بيرجّع True لو اتبعت إشعار."""
+    now = time.time() if now is None else now
+    _EXT_TOKEN["n"] += 1
+    if now - _EXT_TOKEN["ts"] < 120:
+        return False
+    _EXT_TOKEN["ts"] = now
+    try:
+        logging.warning("Bridge token mismatch on %s → old/stale extension", path)
+    except Exception as _e:
+        _log_silent("ext_token_log", _e)
+    if app is not None:
+        try:
+            app.run_on_main(lambda: app._tray_notify(ext_token_msg(), "A2R SYSTEM"))
+        except Exception as _e:
+            _log_silent("ext_token_notify", _e)
+    return True
+
+
 def ext_stale(now=None):
     """None لو الإضافة اللي بتكلم البرنامج هي نفس نسخته، وإلا {"seen": X ("" = أقدم من 2.9.24), "expected": Y, ...}."""
     now = time.time() if now is None else now
@@ -6361,7 +8215,7 @@ def pay_hint():
         return {"count": 0}
     age = int(time.time() - rows[0]["ts"])
     lim = pay_alert_sec()   # v113d: نفس وقت التنبيه (الافتراضي 60 ثانية)
-    return {"count": len(pay_list()), "age": age, "label": pay_label(rows[0]), "show": lim <= age <= 3600,
+    return {"count": len(pay_list(10 ** 6)), "age": age, "label": pay_label(rows[0]), "show": lim <= age <= 3600,
             "overdue": len(pay_overdue())}
 
 
@@ -6430,16 +8284,92 @@ def pay_alert_set(sec):
 
 
 def pay_overdue(now=None):
-    """القراءات المستنية (نفس قايمة ▾: النهارده، آخر 3 ساعات، آخر 5) اللي عدّى عليها وقت التنبيه — الأقدم الأول."""
+    """القراءات المستنية (النهارده، آخر 3 ساعات — v119b A16-4: كلهم مش آخر 5 بس) اللي عدّى عليها وقت التنبيه — الأقدم الأول."""
     try:
         now = time.time() if now is None else now
         lim = pay_alert_sec()
-        rows = [r for r in pay_list() if now - r["ts"] >= lim]
+        rows = [r for r in pay_list(10 ** 6) if now - r["ts"] >= lim]
         rows.sort(key=lambda r: r["ts"])
         return rows
     except Exception as e:
         _log_silent("pay_overdue", e)
         return []
+
+
+# ================= v119b (A1/A2): قفل «توليد» للموظف + الحجز للمشرف =================
+def pay_manual_wait_left(pay, now=None):
+    """v119b (A1): الموظف مايقدرش يولّد يدوي من قراءة «دفع» غير لما عمرها يعدّي وقت التنبيه (الافتراضي 60 ث) —
+    «دفع» ≠ إن الدفع نجح، والإيصال الحقيقي ممكن لسه جاي. بيرجّع الثواني الباقية (0 = مسموح)."""
+    if not pay:
+        return 0
+    now = time.time() if now is None else now
+    try:
+        left = float(pay_alert_sec()) - (now - float(pay.get("ts") or 0))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, int(left + 0.999))
+
+
+def pay_wait_text(left):
+    m, sec = divmod(max(0, int(left)), 60)
+    return T2(f"استنى {m}:{sec:02d} — الإيصال ممكن لسه جاي", f"Wait {m}:{sec:02d} — the receipt may still arrive")
+
+
+def pay_pdf_arrived_msg():
+    return T2("✓ الإيصال وصل — مش محتاج يدوي", "✓ The receipt arrived — no manual needed")
+
+
+# ================= v119b phase 3 (C2): «إضافة يدوي» على أقدم قراءة متأخرة + «1 من 3 ◀ ▶» =================
+def manual_pager(rows, now=None, lim=None):
+    """rows = القراءات المستنية (أي ترتيب). بيرجّع (القايمة من الأقدم للأحدث، رقم اللي تفتح عليه):
+    أقدم قراءة عدّى عليها وقت التنبيه، ولو مفيش متأخر ← الأحدث (زي الأول)."""
+    now = time.time() if now is None else now
+    lim = pay_alert_sec() if lim is None else lim
+    out = sorted([dict(r) for r in (rows or [])], key=lambda r: float(r.get("ts") or 0))
+    if not out:
+        return [], -1
+    for i, r in enumerate(out):
+        if now - float(r.get("ts") or 0) >= lim:
+            return out, i
+    return out, len(out) - 1
+
+
+def pay_age_text(sec):
+    """عمر القراءة: «من 45 ث» / «من 3 د» / «من 1:05 س»."""
+    sec = max(0, int(sec))
+    if sec < 60:
+        return T2(f"من {sec} ث", f"{sec}s ago")
+    if sec < 3600:
+        return T2(f"من {sec // 60} د", f"{sec // 60} min ago")
+    h, m = divmod(sec // 60, 60)
+    return T2(f"من {h}:{m:02d} س", f"{h}:{m:02d} h ago")
+
+
+def manual_pager_text(i, n):
+    return T2(f"{i + 1} من {n}", f"{i + 1} of {n}")
+
+
+def pay_precheck_pdf(pid, folder, wait=8.0):
+    """v119b (A1): قبل توليد اليدوي على طول ← مطابقة PDF مرة للقراءة دي. True = الإيصال الحقيقي وصل (مايتعملش يدوي)."""
+    t_end = time.time() + max(0.0, wait)
+    while _PAYQ["busy"] and time.time() < t_end:   # فحص الخلفية شغال ← نستناه يخلص بدل ما نتخطى المطابقة
+        time.sleep(0.1)
+    try:
+        pay_quick_match(folder)
+    except Exception as e:
+        _log_silent("pay_precheck_pdf", e)
+    r = pay_get(pid)
+    return bool(r and r["state"] == "pdf")
+
+
+def manual_claim_decide(mode, pay, amt, unit_val, plate_val, name_val):
+    """v119b (A2): أي قراءة تتحجز للإيصال اليدوي. الموظف (pay) ← قراءته. المشرف (sup) ← القراءة اللي اتملت لوحدها
+    تتحجز بس لو بيانات البوابة ماتغيرتش (المبلغ/الوحدة/اللوحة/الاسم)، وإلا يدوي عادي من غير حجز. الكود ← ولا قراءة."""
+    if not pay or mode not in ("pay", "sup"):
+        return None
+    if mode == "pay":
+        return pay
+    return pay if manual_portal_look(pay, amt, unit_val, plate_val, name_val) else None
 
 
 # ================= أكواد اليدوي لمرة واحدة (v113) — أوف لاين بالكامل =================
@@ -8437,7 +10367,7 @@ def _otp_next_idx(conn, pcid, kind="L"):
         mm = re.fullmatch(kind + r"\d{2}-(\d{4})", k or "")
         if mm:
             best = max(best, int(mm.group(1)))
-    return best + 1
+    return max(best, otp_hw_get(kind, pcid)) + 1   # v119 (B7): أعلى كود اتستعمل محفوظ برّه القاعدة كمان
 
 
 def _otp_lock_get(conn, ns="otp"):
@@ -8559,6 +10489,8 @@ def otp_v2_active(conn, pcid):
     """v118: الجهاز ده اتنقل للأكواد الجديدة؟ (أول كود جديد اتستخدم عليه، أو المشرف قفل القديم بإيده)."""
     if _otp_meta_get(conn, "otp_v2_only") == "1":
         return True
+    if otp_hw_get("v2", pcid):   # v119 (B7): الجهاز اتنقل للجديد قبل كده (حتى لو القاعدة اتمسحت/اترجعت قديمة)
+        return True
     return bool(conn.execute("SELECT 1 FROM otp_req WHERE state IN ('used','skip') AND code LIKE ? LIMIT 1",
                              (f"M{pcid}-%",)).fetchone())
 
@@ -8577,6 +10509,34 @@ def _otp6_match(d, pcid, kind):
     finally:
         conn.close()
     return idx, used, nxt
+
+
+def otp_next_code_no():
+    """v119b phase 3 (C11): رقم الكود اللي عليه الدور على الجهاز ده (الرقم بس — الكود نفسه عمره ما بيظهر).
+    بيرجّع (رقم الجهاز، رقم الكود) أو None. الأكواد الجديدة (6 علامات) لو متسجّلة، وإلا القديمة."""
+    try:
+        info = otp_info()
+        if not info.get("set"):
+            return None
+        pcid = info["pcid"]
+        has_new = bool(_otp6_list(pcid, "M"))
+        if not has_new and not _otp_list(pcid):
+            return None
+        conn = _otp_db()
+        try:
+            idx = _otp_next_idx(conn, pcid, "M" if has_new else "L")
+        finally:
+            conn.close()
+        return pcid, int(idx)
+    except Exception as e:
+        _log_silent("otp_next_code_no", e)
+        return None
+
+
+def otp_next_code_text(nx):
+    if not nx:
+        return ""
+    return T2(f"الكود اللي عليه الدور: رقم {nx[1]}", f"Next code: no. {nx[1]}")
 
 
 def otp_check(text):
@@ -8690,9 +10650,13 @@ def sup_code_login(text):
     if not otp_burn(key, "sup_login"):
         return False, T2("الكود ده اتستخدم قبل كده", "This code was already used")
     _otp_right("sotp")
+    sup_code_login.last_label = otp_fmt(key)   # v119: بيظهر في شريط «وضع المشرف» وفي «مين لغى»
     try: logging.warning("دخول مشرف بكود: %s at %s", otp_fmt(key), datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S"))
     except Exception as _e: _log_silent("sup_code_log", _e)
     return True, ""
+
+
+sup_code_login.last_label = ""
 
 
 def sup_code_history(limit=10):
@@ -8735,6 +10699,9 @@ def otp_burn(key, file_name):
                         conn.execute("INSERT OR REPLACE INTO otp_req (code, ts, state, file_name, used_at) VALUES (?, ?, 'skip', ?, ?)",
                                      (kk, now, "skip:" + key, now))
                 conn.commit()
+                otp_hw_bump(kind, pcid, idx)   # v119 (B7)
+                if kind == "M":
+                    otp_hw_bump("v2", pcid, 1)
                 return True
             finally:
                 conn.close()
@@ -8761,6 +10728,9 @@ def otp_unburn(key):
                 conn.execute("DELETE FROM otp_req WHERE code=? AND state='used'", (key,))
                 conn.execute("DELETE FROM otp_req WHERE state='skip' AND file_name=?", ("skip:" + str(key),))
                 conn.commit()
+                mm = re.fullmatch(r"([LMS])(\d{2})-(\d{4})", str(key or ""))
+                if mm and otp_hw_get(mm.group(1), mm.group(2)) == int(mm.group(3)):   # v119 (B7): الكود اترجع ← العلامة ترجع
+                    otp_hw_set(mm.group(1), mm.group(2), _otp_db_best(conn, mm.group(2), mm.group(1)))
             finally:
                 conn.close()
     except Exception as e:
@@ -8779,6 +10749,181 @@ def otp_file_map():
     except Exception as e:
         _log_silent("otp_file_map", e)
         return {}
+
+# ================= v119 (B7): أعلى كود اتستعمل محفوظ في 3 أماكن غير القاعدة =================
+# config.json («otp_hw») + الريجستري HKCU\Software\A2R\A2R_SYSTEM («otp_hw») + مرايا v119 (vault_mirror\otp_hw.json).
+# بناخد الأكبر من الكل ومن القاعدة، فمسح a2r_vault.db أو رجوع نسخة قديمة منه مابيرجّعش أكواد اتستعملت.
+# المفتاح: "<نوع><رقم الجهاز>" (L07 / M07 / S07) = أعلى رقم اتحرق، و"v2<رقم الجهاز>"=1 لو الجهاز اتنقل للأكواد الجديدة.
+# ⚠️ المسح الكامل (v119 لاحقًا) لازم يسيب الأماكن دي زي ما هي.
+OTP_HW_REG_KEY = r"Software\A2R\A2R_SYSTEM"
+OTP_HW_FILE = os.path.join(VAULT_MIRROR_DIR, "otp_hw.json")
+_OTP_HW_LOCK = threading.RLock()
+_OTP_HW_CACHE = {"d": None}
+
+
+def _otp_hw_clean(d):
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            try:
+                if re.fullmatch(r"(?:[LMS]|v2)\d{2}", str(k)):
+                    out[str(k)] = max(0, int(v))
+            except Exception:
+                continue
+    return out
+
+
+def _otp_hw_sources():
+    """[(اسم، قاموس)] من كل مكان بنعرف نقراه."""
+    res = []
+    try:
+        res.append(("config", _otp_hw_clean(_read_app_config().get("otp_hw"))))
+    except Exception as _e:
+        _log_silent("otp_hw_cfg", _e)
+    try:
+        if os.path.isfile(OTP_HW_FILE):
+            with open(OTP_HW_FILE, "r", encoding="utf-8") as fh:
+                res.append(("mirror", _otp_hw_clean(json.load(fh))))
+    except Exception as _e:
+        _log_silent("otp_hw_file", _e)
+    if sys.platform == "win32":
+        try:
+            import winreg as _wr
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, OTP_HW_REG_KEY) as k:
+                v, _t = _wr.QueryValueEx(k, "otp_hw")
+            res.append(("registry", _otp_hw_clean(json.loads(v))))
+        except FileNotFoundError:
+            pass
+        except Exception as _e:
+            _log_silent("otp_hw_reg", _e)
+    return res
+
+
+def _otp_hw_merge(*dicts):
+    out = {}
+    for d in dicts:
+        for k, v in (d or {}).items():
+            out[k] = max(out.get(k, 0), int(v))
+    return out
+
+
+def _otp_hw_write_all(d):
+    d = _otp_hw_clean(d)
+    ok = 0
+    try:
+        if _save_app_prefs(otp_hw=d):
+            ok += 1
+    except Exception as _e:
+        _log_silent("otp_hw_w_cfg", _e)
+    try:
+        os.makedirs(VAULT_MIRROR_DIR, exist_ok=True)
+        tmp = OTP_HW_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        os.replace(tmp, OTP_HW_FILE)
+        ok += 1
+    except Exception as _e:
+        _log_silent("otp_hw_w_file", _e)
+    if sys.platform == "win32":
+        try:
+            import winreg as _wr
+            with _wr.CreateKey(_wr.HKEY_CURRENT_USER, OTP_HW_REG_KEY) as k:
+                _wr.SetValueEx(k, "otp_hw", 0, _wr.REG_SZ, json.dumps(d))
+            ok += 1
+        except Exception as _e:
+            _log_silent("otp_hw_w_reg", _e)
+    _OTP_HW_CACHE["d"] = dict(d)
+    return ok
+
+
+def otp_hw_read(refresh=False):
+    with _OTP_HW_LOCK:
+        if _OTP_HW_CACHE["d"] is None or refresh:
+            _OTP_HW_CACHE["d"] = _otp_hw_merge(*[d for _n, d in _otp_hw_sources()])
+        return dict(_OTP_HW_CACHE["d"])
+
+
+def otp_hw_get(kind, pcid):
+    try:
+        return int(otp_hw_read().get(f"{kind}{pcid}", 0))
+    except Exception as _e:
+        _log_silent("otp_hw_get", _e)
+        return 0
+
+
+def otp_hw_bump(kind, pcid, idx):
+    """بيعلّي العلامة بس (عمره ما بينزّلها)."""
+    try:
+        with _OTP_HW_LOCK:
+            d = otp_hw_read(refresh=True)
+            k = f"{kind}{pcid}"
+            if int(idx) > d.get(k, 0):
+                d[k] = int(idx)
+                _otp_hw_write_all(d)
+    except Exception as e:
+        log_exception("otp_hw_bump", e)
+
+
+def otp_hw_set(kind, pcid, idx):
+    """قيمة مظبوطة (بتستخدم بس لما إيصال فشل والكود اترجع — otp_unburn)."""
+    try:
+        with _OTP_HW_LOCK:
+            d = otp_hw_read(refresh=True)
+            d[f"{kind}{pcid}"] = max(0, int(idx))
+            _otp_hw_write_all(d)
+    except Exception as e:
+        log_exception("otp_hw_set", e)
+
+
+def _otp_db_best(conn, pcid, kind):
+    best = 0
+    for (k,) in conn.execute("SELECT code FROM otp_req WHERE state IN ('used','skip') AND code LIKE ?", (f"{kind}{pcid}-%",)):
+        mm = re.fullmatch(kind + r"\d{2}-(\d{4})", k or "")
+        if mm:
+            best = max(best, int(mm.group(1)))
+    return best
+
+
+def otp_hw_sync():
+    """عند الفتح: الأكبر من القاعدة ومن كل الأماكن ← يتكتب في كل الأماكن."""
+    try:
+        with _OTP_HW_LOCK:
+            db = {}
+            conn = _otp_db()
+            try:
+                for (code,) in conn.execute("SELECT code FROM otp_req WHERE state IN ('used','skip')"):
+                    mm = re.fullmatch(r"([LMS])(\d{2})-(\d{4})", code or "")
+                    if mm:
+                        k = mm.group(1) + mm.group(2)
+                        db[k] = max(db.get(k, 0), int(mm.group(3)))
+                        if mm.group(1) == "M":
+                            db["v2" + mm.group(2)] = 1
+                pc = _otp_meta_get(conn, "otp_pcid")
+                if _otp_pc_ok(pc) and _otp_meta_get(conn, "otp_v2_only") == "1":
+                    db["v2" + pc] = 1
+            finally:
+                conn.close()
+            srcs = _otp_hw_sources()
+            merged = _otp_hw_merge(db, *[d for _n, d in srcs])
+            if any(d != merged for _n, d in srcs) or len(srcs) < (3 if sys.platform == "win32" else 2):
+                _otp_hw_write_all(merged)
+            else:
+                _OTP_HW_CACHE["d"] = dict(merged)
+            revived = {k: v for k, v in merged.items() if v > db.get(k, 0)}
+            if revived:
+                try: logging.warning("[codes] used-code marks restored from outside the DB: %s", ", ".join(sorted(revived)))
+                except Exception as _e: _log_silent("otp_hw_sync_log", _e)
+            return merged
+    except Exception as e:
+        log_exception("otp_hw_sync", e)
+        return {}
+
+
+try:
+    otp_hw_sync()
+except Exception as _e:
+    _log_silent("otp_hw_sync_startup", _e)
+
 
 def status_filter_kind(r):
     """v108: نوع السجل لفلتر الحالة — «سليم» بيتقسم: جديدة (من غير لوحة) / تعديل بيانات (من غير اسم مؤمن له)."""
@@ -8829,7 +10974,8 @@ def auto_void_same(records):
                 continue
             reason = AUTO_VOID_TAG + " (اتعملت تاني " + str(newest.get("time") or "-")[-5:] + ")"
             try:
-                add_void(key, r["amount"], r.get("plate", "-"), reason, path=r.get("path"), day=r.get("actual_date"))
+                add_void(key, r["amount"], r.get("plate", "-"), reason, path=r.get("path"), day=r.get("actual_date"),
+                         by="تلقائي (البرنامج)")
             except Exception as e:
                 log_exception("auto_void", e)
                 continue
@@ -9068,13 +11214,39 @@ def write_report(records, out_file):
     ws.column_dimensions['M'].width = 30
     ws.column_dimensions['N'].width = 28
     
+    out_file = ensure_dir(out_file)   # v119: الفولدر بيتعمل تاني لو اتمسح
     try:
         wb.save(out_file)
+        _REPORT_ALT[out_file] = False
     except Exception:
-        alt_path = out_file.replace(".xlsx", f"_{int(time.time())}.xlsx")
-        try: wb.save(alt_path)
-        except Exception as _e: _log_silent("write_report#1", _e)
+        # v119b (A7): الملف مفتوح في إكسيل ← نسخة واحدة ثابتة «_live» (مش ملف جديد مع كل إيصال)، ولو هي كمان مفتوحة ← بالوقت
+        _REPORT_ALT[out_file] = True
+        saved = False
+        for alt_path in (report_alt_path(out_file), out_file.replace(".xlsx", f"_{int(time.time())}.xlsx")):
+            try:
+                wb.save(alt_path)
+                out_file = alt_path   # v119: يرجّع الملف اللي اتحفظ فعلاً
+                saved = True
+                break
+            except Exception as _e: _log_silent("write_report#1", _e)
+        if not saved:
+            _REPORT_ALT[out_file] = None
     return out_file
+
+
+_REPORT_ALT = {}   # v119b (A7): base path → False (اتحفظ في مكانه) / True (اتحفظ في البديل) / None (فشل خالص)
+
+
+def report_alt_path(base):
+    """v119b (A7): الاسم البديل الثابت لإكسيل اليوم لما الأصلي يكون مفتوح."""
+    return base[:-5] + "_live.xlsx" if base.lower().endswith(".xlsx") else base + "_live.xlsx"
+
+
+def report_base_path(path):
+    """v119b (A7): من «…_live.xlsx» أو «…_<وقت>.xlsx» يرجّع اسم إكسيل اليوم الأصلي."""
+    p = str(path or "")
+    m = re.match(r"^(.*Insurance_Report_\d{2}-\d{2}-\d{4})(?:_live|_\d{9,})?\.xlsx$", p, re.I)
+    return (m.group(1) + ".xlsx") if m else p
 
 def _content_stream_bytes(data, page_body):
     m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", page_body)
@@ -9159,6 +11331,7 @@ def create_test_print_pdf(filepath, w_mm, h_mm):
         return False
     pt = 72.0 / 25.4
     pw, ph = float(w_mm) * pt, float(h_mm) * pt
+    ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(pw, ph))
     m = 4.0
     c.setStrokeColorRGB(0, 0, 0)
@@ -9345,29 +11518,45 @@ class ConsoleLogic:
         stage(i, n, name): بتبلّغ تقدّم مرحلة بناء الملخصات/الإكسيل (بعد ما النقل يخلص)."""
         if not _SWEEP_LOCK.acquire(blocking=False): return None
         moved = 0
+        _touched = []
         try:
             moved, touched = archive_sweep(folder_path, progress)
+            got = set(touched)                                  # أيام وصلها إيصالات ← تتبني كلها
+            try: touched |= move_docs_day_files(folder_path)   # v119: تقرير اليوم + ملخصه لفولدر يومه
+            except Exception as e: log_exception("move_docs_day_files", e)
+            try: touched |= _day_take_dirty(folder_path)       # v119: اللي فشل/اتغيّر فيه ملغي أو يدوي/قديم
+            except Exception as e: log_exception("day_take_dirty", e)
             _touched = sorted(touched)
             for _i, d_folder in enumerate(_touched, 1):
                 d_name = os.path.basename(d_folder)
                 if stage:
                     try: stage(_i, len(_touched), d_name)
                     except Exception as _e: _log_silent("run_archive_sweep#stage", _e)
-                parent_m = os.path.basename(os.path.dirname(d_folder))
-                parent_y = os.path.basename(os.path.dirname(os.path.dirname(d_folder)))
-                tag = f"{d_name}-{parent_m.split('-')[0]}-{parent_y}"
-                self._generate_day_summary_pdf(d_folder, tag, archive_day_records(d_folder))
                 try:
-                    _dd = datetime.date(int(parent_y), int(parent_m.split("-")[0]), int(d_name))
-                    archive_write_day_excel(d_folder, _dd)
+                    build_day_files(d_folder, force=(d_folder in got))
                 except Exception as _e:
-                    log_exception("archive_day_excel", _e)
+                    log_exception("archive_day_files", _e)
         except Exception as e:
             log_exception("run_archive_sweep", e)
         finally:
             _SWEEP_LOCK.release()
+        self._sweep_upkeep(folder_path)
         if moved: self._start_archive_maintenance(folder_path)
+        if _touched and not moved:   # v119b phase 3 (C6): «سجل الأرشيف» المفتوح يتحدث لوحده (لو اتنقل ملفات ← بعد الفهرسة)
+            try: self.run_on_main(self._refresh_archive_window)
+            except Exception as _e: _log_silent("sweep_archive_refresh", _e)
         return moved
+
+    def _sweep_upkeep(self, folder_path):
+        """v119: مع كل كنسة: مرايا القاعدة + فولدر الإضافة + النسخة الاحتياطية للأرشيف لو اتمسحت."""
+        try: vault_mirror_refresh()
+        except Exception as e: log_exception("upkeep_mirror", e)
+        try: ensure_ext_folder()
+        except Exception as e: log_exception("upkeep_ext", e)
+        try:
+            if archive_backup_missing(folder_path):
+                threading.Thread(target=lambda: archive_backup(folder_path), daemon=True).start()
+        except Exception as e: log_exception("upkeep_backup", e)
 
     def _archive_tick(self):
         """كل 10 دقايق: أي ملف مش بتاع النهارده يتأرشف (يغطي تغيير اليوم والملفات اللي فشلت قبل كده)."""
@@ -9378,7 +11567,7 @@ class ConsoleLogic:
         except Exception as e:
             log_exception("archive_tick", e)
         finally:
-            self.after(600000, self._archive_tick)
+            self.after(hub_archive_ms(), self._archive_tick)
 
     def _cancel_auto_minimize(self):
         if self._auto_minimize_timer:
@@ -9393,13 +11582,215 @@ class ConsoleLogic:
         self._auto_minimize_timer = self.after(delay_ms, self._auto_minimize_to_taskbar)
 
     def _on_user_interaction(self, event=None):
+        try:
+            s = getattr(self, "_sup_sess", None)
+            if s is not None:
+                s.touch()   # v119 (B1): أي استخدام بيمدّ جلسة المشرف
+        except Exception as _e: _log_silent("_on_user_interaction#sup", _e)
         if not self.is_mini_mode and self.state() == "normal":
-            self._schedule_auto_minimize(30000)
+            self._schedule_auto_minimize(hub_auto_min_ms())
+        elif self.is_mini_mode and self._auto_minimize_timer:
+            # v119b (A16-13): الميني كان بيصغّر بعد 5 ثواني حتى لو الموظف لسه شغال عليه — أي استخدام بيأجّله
+            self._schedule_auto_minimize(5000)
+
+    # ================= v119 (B1): جلسة المشرف =================
+    def _sup_session(self):
+        s = getattr(self, "_sup_sess", None)
+        if s is None:
+            s = SupSession(on_end=self._sup_session_ended)
+            self._sup_sess = s
+        return s
+
+    @property
+    def is_supervisor(self):
+        """الدور الحالي — بيتقري من الجلسة كل مرة (خمول/نص الليل بيقفلوها لوحدهم)، مش علامة ثابتة."""
+        s = getattr(self, "_sup_sess", None)
+        return bool(s is not None and s.active())
+
+    @is_supervisor.setter
+    def is_supervisor(self, val):
+        if val:
+            self._sup_session().start("main")
+        else:
+            s = getattr(self, "_sup_sess", None)
+            if s is not None:
+                s.end("role")
+
+    @property
+    def sup_kind(self):
+        s = getattr(self, "_sup_sess", None)
+        return s.kind if (s is not None and s.active()) else ""
+
+    def end_sup_session(self, reason="logout"):
+        s = getattr(self, "_sup_sess", None)
+        if s is not None:
+            s.end(reason)
+
+    def _sup_session_ended(self, reason):
+        # ممكن تتنده من خيط الجسر ← الشغل على الخيط الرئيسي
+        try:
+            self.run_on_main(lambda r=reason: self._on_sup_session_end(r))
+        except Exception as _e: _log_silent("_sup_session_ended", _e)
+
+    def _sup_windows(self):
+        """الشبابيك اللي بتتقفل لما وضع المشرف يخلص (B10-1)."""
+        out = []
+        for attr in ("_arch_win", "_wipe_win", "_otp_win", "_paper_win", "_hub_win", "_reset_win"):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            if attr == "_arch_win" and not getattr(self, "_arch_win_admin", False):
+                continue
+            out.append(w)
+        w = getattr(self, "_manual_win", None)
+        if w is not None and getattr(w, "_a2r_sup_mode", False):
+            out.append(w)
+        try:
+            for tw in QApplication.topLevelWidgets():
+                if getattr(tw, "_a2r_sup_win", False) and tw not in out:
+                    out.append(tw)
+        except Exception as _e: _log_silent("_sup_windows", _e)
+        return out
+
+    def _on_sup_session_end(self, reason):
+        if self.is_supervisor:   # جلسة جديدة اتفتحت قبل ما ننفّذ
+            return
+        for w in self._sup_windows():
+            try:
+                if w.winfo_exists():
+                    w.destroy()
+            except Exception as _e: _log_silent("sup_end_close", _e)
+        try:
+            self.btn_excel.pack_forget()
+            self.btn_arch_full.pack_forget()
+            if getattr(self, "btn_settings_hub", None) is not None: self.btn_settings_hub.pack_forget()
+            self.badge_role.configure(text="● USER", text_color="#059669")
+            self.f_role_btn.configure(border_color="#059669")
+        except Exception as _e: _log_silent("sup_end_ui", _e)
+        self._sup_ui_refresh()
+        if reason == "role":
+            return   # دخول موظف: الشاشة الكاملة بتاعته بتكمّل
+        try:
+            if not self.is_mini_mode:
+                hidden = (not self.isVisible()) or self.isMinimized()
+                self.switch_to_mini_view(show=not hidden)
+        except Exception as _e: _log_silent("sup_end_mini", _e)
+        if reason in ("idle", "midnight"):
+            try:
+                self._tray_notify(T2("🔒 وضع المشرف خلص (" + SUP_END_REASONS[reason][0] + ") — ادخل تاني للشاشة الكاملة",
+                                     "🔒 Supervisor mode ended (" + SUP_END_REASONS[reason][1] + ") — log in again for the full view"))
+            except Exception as _e: _log_silent("sup_end_notify", _e)
+
+    def _sup_ui_refresh(self):
+        """«🔒 خروج» + شريط «وضع المشرف شغال» — بيظهروا بس في الشاشة الكاملة وجلسة المشرف شغالة."""
+        try:
+            on = bool(self.is_supervisor) and not self.is_mini_mode
+            chip = getattr(self, "f_sup_chip", None)
+            btn = getattr(self, "btn_sup_logout", None)
+            if chip is None or btn is None:
+                return
+            if on:
+                s = self._sup_session()
+                txt = T2("وضع المشرف شغال", "Supervisor mode on")
+                if s.kind == "code":
+                    txt += T2(" • بكود ", " • code ") + (s.label or "")
+                self.lbl_sup_chip.configure(text=txt)
+                chip.setToolTip(T2(f"بيقفل لوحده بعد {s.idle_limit() // 60} دقيقة من غير استخدام، أو مع الميني/X/التصغير/نص الليل",
+                                   f"Locks after {s.idle_limit() // 60} idle minutes, or on mini/X/minimize/midnight"))
+                chip.show(); btn.show()
+            else:
+                chip.hide(); btn.hide()
+        except Exception as _e: _log_silent("_sup_ui_refresh", _e)
+
+    def _sup_tick(self):
+        try:
+            _ = self.is_supervisor   # بيقفل الجلسة لو الوقت خلص أو اليوم اتغير
+        except Exception as _e: _log_silent("_sup_tick", _e)
+        try:
+            self._date_guard_tick()   # v119b (A3)
+        except Exception as _e: _log_silent("_date_guard_tick", _e)
+        try:
+            self._arch_alert_tick()   # v119b phase 4 (7.6) — الافتراضي متوقف
+        except Exception as _e: _log_silent("_arch_alert_tick", _e)
+        try:
+            alive_touch()   # v119b phase 3 (C14): آخر مرة البرنامج كان شغال (عشان «كان مقفول قد إيه»)
+        except Exception as _e: _log_silent("alive_touch", _e)
+        # v119b phase 3: الجدولة هنا (في phase 2 كانت اتحطت غلط جوه _date_guard_ui ← كانت بتتكرر مع كل تغيير تاريخ)
+        try: self.after(15000, self._sup_tick)
+        except Exception as _e: _log_silent("_sup_tick#2", _e)
+
+    # ---------- v119b (A3): التاريخ يرجع للنهارده لوحده ----------
+    def _mark_date_user(self, *_):
+        self._date_user_at = time.monotonic()
+        self._date_guard_ui()
+
+    def _date_back_today(self, *_):
+        self._date_user_at = 0.0
+        self.set_today()
+        self._date_guard_ui()
+        if not self.is_processing:
+            self.start_thread(auto=True)
+
+    def _date_guard_tick(self):
+        today = datetime.date.today()
+        prev = getattr(self, "_date_guard_prev", None)
+        self._date_guard_prev = today
+        act = date_autoswitch_decide(self._shown_date(), today, prev,
+                                     getattr(self, "_date_user_at", 0.0), time.monotonic())
+        if act == "switch":
+            logging.warning("Day changed → date auto-switched to %s", today.isoformat())
+            self._date_user_at = 0.0
+            self.set_today()
+            if not self.is_processing:
+                self.start_thread(auto=True)
+        self._date_guard_ui()
+
+    def _date_guard_ui(self):
+        chip = getattr(self, "f_date_chip", None)
+        if chip is None:
+            return
+        try:
+            d = self._shown_date()
+            chip.setVisible(d is not None and d != datetime.date.today())
+        except Exception as _e: _log_silent("_date_guard_ui", _e)
+
+    def _ask_main_sup_password(self, parent=None, title=None, why=""):
+        """v119 (B6/B8): باسورد المشرف الأساسي (كود المشرف البديل مش كفاية). True لو صح.
+        نفس عدّاد القفل بتاع المشرف. الحروف بتظهر نقط."""
+        title = title or T2("باسورد المشرف", "Supervisor password")
+        while True:
+            rem = sup_lock_remaining()
+            if rem > 0:
+                messagebox.showerror(T2("مقفول مؤقتًا", "Locked"),
+                                     T2(f"محاولات كتير غلط — استنى {rem} ثانية.", f"Too many wrong attempts — wait {rem}s."), parent=parent)
+                return False
+            pw = simpledialog.askstring(title, (why + "\n" if why else "") + T2("اكتب باسورد المشرف:", "Enter the supervisor password:"),
+                                        parent=parent, show="*")
+            if pw is None:
+                return False
+            if not pw.strip():
+                continue
+            if is_supervisor_password(pw):
+                sup_register_success()
+                return True
+            sup_register_fail()
+            messagebox.showerror(T2("غلط", "Wrong"), T2("الباسورد غلط", "Wrong password"), parent=parent)
+
+    def _mouse_over_window(self):
+        try:
+            from PySide6.QtGui import QCursor as _QC
+            return bool(self.frameGeometry().contains(_QC.pos()))
+        except Exception:
+            return False
 
     def _auto_minimize_to_taskbar(self):
+        self._auto_minimize_timer = None   # v119b: المؤقت خلص (عشان الاستخدام بعد كده مايعيدش جدولته)
         try:
             if self._has_open_child_windows():
                 self._schedule_auto_minimize(15000)
+                return
+            if self.is_mini_mode and self._mouse_over_window():   # v119b (A16-13): الماوس فوق الميني = لسه بيستخدمه
+                self._schedule_auto_minimize(5000)
                 return
             if self.state() == "normal":
                 self.iconify()
@@ -9410,6 +11801,17 @@ class ConsoleLogic:
         return f"⚙️ {print_paper_label()}"
 
     def reprint_receipt_record(self, rec):
+        # v119 (B2): الإيصال الملغي ← الموظف لأ، المشرف بعد تأكيد. وكل إعادة طباعة بتتسجل
+        is_sup = bool(self.is_supervisor)
+        if not reprint_allowed(rec, False):
+            if not is_sup:
+                messagebox.showwarning(T2("إيصال ملغي", "Voided receipt"),
+                                       T2("الإيصال ده ملغي — إعادة طباعته للمشرف بس.", "This receipt is voided — only the supervisor can reprint it."))
+                log_reprint(rec.get("path") or rec.get("file"), session_actor_label(self), True, blocked=True)
+                return
+            if not messagebox.askyesno(T2("إيصال ملغي", "Voided receipt"),
+                                       T2("الإيصال ده ملغي. تطبعه تاني برضه؟", "This receipt is voided. Reprint anyway?"), default="no"):
+                return
         fpath = rec.get("path", "")
         if not fpath or not os.path.exists(fpath):
             candidates = [
@@ -9422,19 +11824,39 @@ class ConsoleLogic:
                     break
 
         if fpath and os.path.exists(fpath):
-            if self.send_to_thermal_printer_57x90(fpath):
-                play_sound_matched()
-                messagebox.showinfo(tr("done"), tr("reprint_success"))
-            else:
-                messagebox.showerror("Error", T2("تعذرت الطباعة. اتأكد من الطابعة وحاول تاني.",
-                                                 "Printing failed. Check the printer and try again."))
+            log_reprint(fpath, session_actor_label(self), bool(rec.get("is_void")))
+            # v119b (A12): الطباعة في الخلفية — الشاشة ماتهنجش لو الطابعة بطيئة/مفصولة؛ ضغطة تانية والأولى شغالة بتتجاهل
+            if getattr(self, "_reprint_busy", False):
+                self._tray_notify(T2("إعادة الطباعة شغالة… استنى ثواني", "Reprint already running…"))
+                return
+            self._reprint_busy = True
+
+            def _work(_fp=fpath):
+                try:
+                    ok = bool(self.send_to_thermal_printer_57x90(_fp))
+                except Exception as e_:
+                    log_exception("reprint_receipt_record", e_)
+                    ok = False
+
+                def _done():
+                    self._reprint_busy = False
+                    if ok:
+                        play_sound_matched()
+                        messagebox.showinfo(tr("done"), tr("reprint_success"))
+                    else:
+                        messagebox.showerror(T2("خطأ", "Error"), T2("تعذرت الطباعة. اتأكد من الطابعة وحاول تاني.",
+                                                                  "Printing failed. Check the printer and try again."))
+                self.run_on_main(_done)
+            threading.Thread(target=_work, daemon=True).start()
         else:
-            messagebox.showerror("Error", f"File not found: {rec.get('file', '')}")
+            messagebox.showerror(T2("خطأ", "Error"), T2(f"الملف مش موجود: {rec.get('file', '')}", f"File not found: {rec.get('file', '')}"))
 
     def reprint_last_receipt(self):
         """إعادة طباعة آخر إيصال تم طباعته (أو أحدث إيصال في المجلد اليوم لو البرنامج لسه مفتوح)."""
         self._cancel_auto_minimize()
         target = self.last_printed_pdf if (self.last_printed_pdf and os.path.exists(self.last_printed_pdf)) else None
+        if target and void_info(target):   # v119 (B2): آخر إيصال اتلغى ← ندوّر على اللي قبله
+            target = None
         if not target:
             p = self.get_clean_path() or DEFAULT_RECEIPTS_DIR
             if p and os.path.isdir(p):
@@ -9480,7 +11902,7 @@ class ConsoleLogic:
                     self._tray_notify(T2(f"تمت إعادة طباعة: {os.path.basename(target)}",
                                          f"Reprinted: {os.path.basename(target)}"))
                 else:
-                    messagebox.showerror("Error", T2("تعذرت الطباعة. اتأكد من الطابعة وحاول تاني.",
+                    messagebox.showerror(T2("خطأ", "Error"), T2("تعذرت الطباعة. اتأكد من الطابعة وحاول تاني.",
                                                      "Printing failed. Check the printer and try again."))
                 if self.is_mini_mode:
                     self._schedule_auto_minimize(5000)
@@ -9501,10 +11923,16 @@ class ConsoleLogic:
                 old.lift(); old.focus_force(); return
         except Exception as _e: _log_silent("request_full_console#exists", _e)
         self._cancel_auto_minimize()
-        self._login_win = ElevateLoginGate(self, self.unlock_full_console)
+        self._login_win = core.ElevateLoginGate(self, self.unlock_full_console)
 
-    def unlock_full_console(self, is_supervisor, a2r_user=False):
-        self.is_supervisor = is_supervisor
+    def unlock_full_console(self, is_supervisor, a2r_user=False, sup_kind="main", sup_label="", emp_label=""):
+        # v119 (B1): الجلسة بتبدأ هنا — «main» باسورد المشرف (15 دقيقة) / «code» كود بديل (30 دقيقة)
+        if is_supervisor:
+            self._sup_session().start(sup_kind, sup_label)
+            self.emp_session_label = ""
+        else:
+            self.is_supervisor = False
+            self.emp_session_label = emp_label or ""
         # v98: استلام إيصالات كروم: للمستخدم A2R بس، والافتراضي دايمًا متوقف
         self.a2r_ingest_user = bool(a2r_user)
         if not self.a2r_ingest_user:
@@ -9527,11 +11955,17 @@ class ConsoleLogic:
         self.btn_excel.pack_forget()
         self.btn_arch_full.pack_forget()
         self.btn_chrome.pack_forget()
+        try: self.btn_settings_hub.pack_forget()
+        except Exception as _e: _log_silent("hub_btn_hide", _e)
         if is_supervisor:
             self.badge_role.configure(text="● ADMIN", text_color="#DC2626")
             self.f_role_btn.configure(border_color="#DC2626")
             self.btn_arch_full.pack(side="left", padx=2)
             self.btn_excel.pack(side="left", padx=2)   # زر الإكسيل حصري للمشرف — كان مضروب pack_forget من غير ما يترجع
+            try: self.btn_settings_hub.pack(side="left", padx=2)   # v119b phase 4: «⚙️ الإعدادات» للمشرف (أساسي أو كود)
+            except Exception as _e: _log_silent("hub_btn_show", _e)
+            try: logging.warning("Supervisor login (%s)", session_actor_label(self))
+            except Exception as _e: _log_silent("unlock_log", _e)
         else:
             self.badge_role.configure(text="● USER", text_color="#059669")
             self.f_role_btn.configure(border_color="#059669")
@@ -9545,10 +11979,19 @@ class ConsoleLogic:
         self.after(400, self.auto_archive_on_login)
         if not getattr(self, "_archive_tick_started", False):
             self._archive_tick_started = True
-            self.after(600000, self._archive_tick)
+            self.after(hub_archive_ms(), self._archive_tick)
+
+    def _archive_done_cached(self, today_tag):
+        """v119b (A16-16): حالة «الأرشفة مكتملة النهارده» في الذاكرة — شاشة الميني بتسأل كل شوية من الخيط الرئيسي،
+        وقراية القاعدة وهي مشغولة (أرشفة/فهرسة) كانت ممكن تهنّج الشاشة لحد 15 ثانية. القاعدة بتتقري مرة واحدة بس في اليوم."""
+        c = getattr(self, "_arch_done_cache", None)
+        return c if (c and c[0] == today_tag) else None
 
     def _archive_done_today(self):
         today_tag = datetime.date.today().strftime("%Y-%m-%d")
+        c = self._archive_done_cached(today_tag)
+        if c is not None:
+            return c[1]
         try:
             conn = db_connect()
             c = conn.cursor()
@@ -9556,7 +11999,9 @@ class ConsoleLogic:
             c.execute("SELECT meta_value FROM system_meta WHERE meta_key = 'last_full_archive_date'")
             row = c.fetchone()
             conn.close()
-            return bool(row) and row[0] == today_tag
+            done = bool(row) and row[0] == today_tag
+            self._arch_done_cache = (today_tag, done, "")
+            return done
         except Exception as e:
             log_exception("archive_done_today", e)
             return False
@@ -9568,15 +12013,21 @@ class ConsoleLogic:
             c = conn.cursor()
             c.execute("CREATE TABLE IF NOT EXISTS system_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT)")
             c.execute("INSERT OR REPLACE INTO system_meta (meta_key, meta_value) VALUES ('last_full_archive_date', ?)", (today_tag,))
+            _now_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
             c.execute("INSERT OR REPLACE INTO system_meta (meta_key, meta_value) VALUES ('last_full_archive_time', ?)",
-                      (datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),))
+                      (_now_s,))
             conn.commit()
             conn.close()
+            self._arch_done_cache = (today_tag, True, _now_s[11:16])
         except Exception as e:
             log_exception("mark_archive_done_today", e)
 
     def _archive_done_time(self):
         """وقت آخر أرشفة ناجحة على الجهاز ده (HH:MM) لو اتعملت النهارده، وإلا نص فاضي."""
+        _tt = datetime.date.today().strftime("%Y-%m-%d")
+        _c = self._archive_done_cached(_tt)
+        if _c is not None and (_c[2] or not _c[1]):
+            return _c[2]
         try:
             conn = db_connect()
             c = conn.cursor()
@@ -9585,7 +12036,8 @@ class ConsoleLogic:
             row = c.fetchone()
             conn.close()
             val = row[0] if row else ""
-            if val.startswith(datetime.date.today().strftime("%Y-%m-%d")):
+            if val.startswith(_tt):
+                self._arch_done_cache = (_tt, True, val[11:16])
                 return val[11:16]
         except Exception as e:
             log_exception("archive_done_time", e)
@@ -9599,26 +12051,10 @@ class ConsoleLogic:
         if not _ARCHIVE_LOCK.acquire(timeout=120): return None
         built = 0
         try:
-            todo = []
-            for dp, _dn, fns in os.walk(root):
-                parts = os.path.relpath(dp, root).split(os.sep)
-                if len(parts) != 3: continue
-                try: d = datetime.date(int(parts[0]), int(parts[1].split("-")[0]), int(parts[2]))
-                except Exception: continue
-                if not any(f.lower().endswith((".pdf", ".txt")) and not f.startswith(("Samary_", "Details_"))
-                           and not f.endswith(("_cropped.pdf", "_Summary.pdf")) for f in fns): continue
-                need_pdf = REPORTLAB_AVAILABLE and not any(f.startswith("Samary_") and f.lower().endswith(".pdf") for f in fns)
-                need_xlsx = OPENPYXL_AVAILABLE and not os.path.exists(archive_day_excel_path(dp, d))
-                if need_pdf or need_xlsx: todo.append((dp, d, need_pdf, need_xlsx))
-            for dp, d, need_pdf, need_xlsx in sorted(todo, key=lambda x: x[1]):
+            vm = _db_all_vm()    # v119: الناقص أو القديم (إيصال وصل بعد السمري/الإكسيل، أو اتغيّر ملغي/يدوي)
+            for dp, d in archive_day_folders(folder_path):
                 try:
-                    tag = d.strftime("%d-%m-%Y")
-                    if need_pdf:
-                        recs = archive_day_records(dp)
-                        if recs: self._generate_day_summary_pdf(dp, tag, recs)
-                    if need_xlsx: archive_write_day_excel(dp, d)
-                    if (need_pdf and os.path.exists(os.path.join(dp, f"Samary_{tag}.pdf"))) or \
-                       (need_xlsx and os.path.exists(archive_day_excel_path(dp, d))):
+                    if build_day_files(dp, d, vm=vm):
                         built += 1
                 except Exception as e:
                     log_exception(f"archive_fill_missing:{dp}", e)
@@ -9626,13 +12062,97 @@ class ConsoleLogic:
             _ARCHIVE_LOCK.release()
         return built
 
+    def _archive_upgrade_once(self, folder_path):
+        """v119 (طلب أحمد): أول تشغيل على أي جهاز (كونسول قديم / نسخة أقدم / جهاز جديد) ← أرشيف كامل بآخر التعديلات
+        مرة واحدة في الخلفية: كنس + نقل تقارير الأيام + بناء كل ملفات كل يوم + النسخة الاحتياطية + المرايا.
+        لو البرنامج اتقفل في النص بيكمّل من آخر يوم خلص."""
+        def meta_get(k):
+            try:
+                conn = db_connect()
+                try:
+                    r = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key=?", (k,)).fetchone()
+                    return r[0] if r else None
+                finally:
+                    conn.close()
+            except Exception as e:
+                log_exception("upgrade_meta_get", e)
+                return None
+
+        def meta_set(k, v):
+            try:
+                conn = db_connect()
+                try:
+                    if v is None:
+                        conn.execute("DELETE FROM system_meta WHERE meta_key=?", (k,))
+                    else:
+                        conn.execute("INSERT OR REPLACE INTO system_meta (meta_key, meta_value) VALUES (?,?)", (k, v))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as e:
+                log_exception("upgrade_meta_set", e)
+
+        if meta_get("a2r_layout") == A2R_LAYOUT_VER:
+            return None
+        self._upgrade_running = True
+        self.run_on_main(self._refresh_mini_archive_label)
+        t0 = time.time()
+        moved = days = built = 0
+        try:
+            try: vault_mirror_refresh(force=True)      # نسخة في المرايا قبل أي حاجة
+            except Exception as e: log_exception("upgrade_mirror0", e)
+            for _ in range(60):                        # كنسة كاملة (لو في كنسة تانية شغالة نستنى)
+                r = self._run_archive_sweep(folder_path)
+                if r is not None:
+                    moved = r
+                    break
+                time.sleep(5)
+            try: move_docs_day_files(folder_path, min_age=0)
+            except Exception as e: log_exception("upgrade_docs", e)
+            prog = meta_get("a2r_layout_prog") or ""
+            vm = _db_all_vm()
+            for dp, d in archive_day_folders(folder_path):
+                iso = d.isoformat()
+                if prog and iso <= prog:
+                    continue
+                try:
+                    built += build_day_files(dp, d, force=True, vm=vm)
+                except Exception as e:
+                    log_exception(f"upgrade_day:{dp}", e)
+                days += 1
+                meta_set("a2r_layout_prog", iso)
+                time.sleep(0.05)                       # أولوية قليلة: البرنامج يفضل خفيف
+            try: archive_backup(folder_path)
+            except Exception as e: log_exception("upgrade_backup", e)
+            try: ensure_ext_folder()
+            except Exception as e: log_exception("upgrade_ext", e)
+            meta_set("a2r_layout", A2R_LAYOUT_VER)
+            meta_set("a2r_layout_prog", None)
+            try: vault_mirror_refresh(force=True)
+            except Exception as e: log_exception("upgrade_mirror1", e)
+            try: logging.warning(f"[upgrade {A2R_LAYOUT_VER}] archive ready: moved={moved} days={days} files={built} "
+                                 f"in {int(time.time() - t0)}s")
+            except Exception: pass
+            self._upgrade_done_at = time.time()
+            return days
+        except Exception as e:
+            log_exception("archive_upgrade_once", e)
+            return None
+        finally:
+            self._upgrade_running = False
+            self.run_on_main(self._refresh_mini_archive_label)
+
     def _refresh_mini_archive_label(self):
         lbl = getattr(self, "lbl_mini_archive", None)
         if lbl is None:
             return
         try:
             t = THEMES[self.current_theme_name]
-            if getattr(self, "_auto_archive_running", False):
+            if getattr(self, "_upgrade_running", False):   # v119
+                lbl.configure(text=T2("⏳ بيجهز الأرشيف…", "⏳ Preparing the archive…"), text_color=t["warning"])
+            elif time.time() - getattr(self, "_upgrade_done_at", 0) < 120:
+                lbl.configure(text=T2("● الأرشيف جاهز ✓", "● Archive ready ✓"), text_color=t["success"])
+            elif getattr(self, "_auto_archive_running", False):
                 lbl.configure(text=T2("⏳ الأرشفة التلقائية: جاري التحديث...", "⏳ Auto-Archive: Updating..."),
                               text_color=t["warning"])
             elif self._archive_done_today():
@@ -9662,6 +12182,8 @@ class ConsoleLogic:
         def work():
             swept, ok, filled = 0, False, 0
             try:
+                try: self._archive_upgrade_once(folder)   # v119: مرة واحدة على كل جهاز
+                except Exception as e: log_exception("archive_upgrade_call", e)
                 if not done_today:
                     r = self._run_archive_sweep(folder)
                     if r is not None:             # None = كنسة تانية شغالة، هنحاول تاني في الدورة الجاية
@@ -9798,6 +12320,12 @@ class ConsoleLogic:
             ex = ext_stale()
             if ex:
                 out.append(ex["text"])
+            if time.time() - _VAULT_STATE.get("restored_at", 0) < 1800:   # v119
+                out.append(T2("ℹ️ اتسترجعت بيانات البرنامج من النسخة الاحتياطية — فولدر التقارير كان اتمسح أو اتغيّر",
+                              "ℹ️ Program data was restored from the backup copy — the reports folder was missing"))
+            if time.time() - _EXT_STATE.get("recreated_at", 0) < 1800:
+                out.append(T2("⚠️ فولدر الإضافة اتعمل تاني — اعمل ↻ من chrome://extensions أو «🔄 ظبط الإضافة»",
+                              "⚠️ Extension folder was recreated — press ↻ in chrome://extensions or «🔄 Fix extension»"))
         except Exception as e:
             _log_silent("sys_warn_texts", e)
         return out
@@ -9820,7 +12348,12 @@ class ConsoleLogic:
                     short = [m.split(" — ")[0] for m in msgs]
                     txt = "  •  ".join(short)
                 lbl.configure(text=txt)
-                lbl.setToolTip("\n".join(msgs))
+                _tip = "\n".join(msgs)
+                try:
+                    if clock_skew():   # v119b phase 3 (C13)
+                        _tip += "\n" + T2("دوس هنا تفتح إعدادات الوقت في ويندوز", "Click to open Windows date & time settings")
+                except Exception as _e: _log_silent("sys_warn_tip", _e)
+                lbl.setToolTip(_tip)
                 lbl.show()
         except Exception as e:
             _log_silent("sys_warn_refresh", e)
@@ -9832,6 +12365,12 @@ class ConsoleLogic:
                 os.startfile(CHROME_EXT_DIR)
         except Exception as e:
             _log_silent("sys_warn_click", e)
+        # v119b phase 3 (C13): ساعة الجهاز مختلفة عن البوابة ← إعدادات الوقت في ويندوز على طول
+        try:
+            if clock_skew() and hasattr(os, "startfile"):
+                os.startfile(CLOCK_SETTINGS_URI)
+        except Exception as e:
+            _log_silent("sys_warn_click#clock", e)
 
     def toggle_mute(self):
         global SOUND_MUTED
@@ -9897,15 +12436,78 @@ class ConsoleLogic:
         self.update_toggle_appearance()
 
     def toggle_autoprint(self):
-        self.auto_print_enabled = bool(self.sw_autoprint.get())
+        _new = bool(self.sw_autoprint.get())
+        _old = bool(self.auto_print_enabled)
+        if _new != _old:   # v119 (B10-4): متاح للكل، بس بيتسجل
+            log_autoprint_change(_new, "البرنامج")
+        self.auto_print_enabled = _new
         self.update_toggle_appearance()
-        if self.auto_print_enabled:
+        self._autoprint_after_change(_old, _new)
+
+    def _autoprint_after_change(self, old, new):
+        """v119b phase 3 (C7): الطباعة اتقفلت ← نسجّل الوقت. رجعت تشتغل ← «وصل N إيصال والطباعة مقفولة، أطبعهم؟»
+        (قايمة بعلامات، والمختار بس يتطبع). أي ملف موجود دلوقتي بيتعلّم «اتطبع» زي الأول عشان مايتطبعش لوحده."""
+        try:
+            if not new:
+                if old or not getattr(self, "_autoprint_off_at", 0):
+                    self._autoprint_off_at = time.time()
+                return
+            since = getattr(self, "_autoprint_off_at", 0) if not old else 0
+            self._autoprint_off_at = 0
             p = self.get_clean_path()
-            if os.path.exists(p):
+            missed = missed_prints(p, set(self.printed_receipts_set), since) if since else []
+            if p and os.path.exists(p):
                 for f in glob.glob(os.path.join(p, "*.pdf")):
                     fn = os.path.basename(f)
                     self.printed_receipts_set.add(fn)
                     self.printed_receipts_set.add(clean_download_filename(fn))
+            if missed:
+                logging.info("Auto-print back on: %d receipt(s) arrived while it was off", len(missed))
+                QTimer.singleShot(50, lambda m=missed: self._offer_missed_prints(m))
+        except Exception as e:
+            log_exception("autoprint_after_change", e)
+
+    def _offer_missed_prints(self, missed):
+        old_w = getattr(self, "_missed_win", None)
+        try:
+            if old_w is not None and old_w.winfo_exists():
+                old_w.destroy()
+        except Exception as _e: _log_silent("missed_win#old", _e)
+        win = Window(self, title=T2("🖨 إيصالات ماتطبعتش", "🖨 Receipts not printed"))
+        self._missed_win = win
+        lay = QVBoxLayout(win); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(6)
+        lay.addWidget(Label(T2(f"وصل {len(missed)} إيصال والطباعة مقفولة — أطبعهم؟",
+                               f"{len(missed)} receipt(s) arrived while printing was off — print them?"),
+                            size=9.5, color_key="acc", wrap=True))
+        box = QWidget(); bl = QVBoxLayout(box); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(2)
+        checks = []
+        for pth, fname, mt in missed[:40]:
+            cbx = QCheckBox(datetime.datetime.fromtimestamp(mt).strftime("%H:%M") + "  —  " + clean_download_filename(fname))
+            cbx.setChecked(True)
+            bl.addWidget(cbx)
+            checks.append((cbx, pth))
+        if len(missed) > 40:
+            bl.addWidget(Label(T2(f"و {len(missed) - 40} كمان (مش معروضين)", f"and {len(missed) - 40} more (not shown)"),
+                               size=8, color_key="muted"))
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(QFrame.NoFrame); sc.setWidget(box)
+        sc.setStyleSheet("QScrollArea{background:transparent;}")
+        lay.addWidget(sc, 1)
+
+        def go():
+            n = 0
+            for cbx, pth in checks:
+                if cbx.isChecked() and os.path.exists(pth):
+                    try:
+                        self._print_queue.put(pth); n += 1
+                    except Exception as _e: _log_silent("missed_print_put", _e)
+            logging.info("Missed receipts sent to printer: %d", n)
+            win.destroy()
+            if n:
+                self._tray_notify(T2(f"اتبعت {n} إيصال للطابعة", f"{n} receipt(s) sent to the printer"))
+        b_go = Button(T2("🖨 اطبع المختار", "🖨 Print selected"), command=go, role="primary", big=True)
+        b_no = Button(T2("لا", "No"), command=win.destroy, big=True)
+        lay.addLayout(hbox(b_go, b_no, spacing=8))
+        win.show_centered(self, 420, min(520, 150 + 26 * min(len(missed), 40)))
 
     def toggle_language(self):
         global CURRENT_LANG
@@ -9938,6 +12540,8 @@ class ConsoleLogic:
         self.btn_pdf_export.configure(text=L["export_pdf"])
         self.btn_print_slip.configure(text=L["print_slip"])
         self.btn_excel.configure(text=L["open_excel"])
+        try: self.btn_settings_hub.configure(text=T2("⚙️ الإعدادات", "⚙️ Settings"))   # v119b phase 4
+        except Exception as _e: _log_silent("hub_btn_text", _e)
         self.btn_arch_full.configure(text=L["arch_hist_btn"])
         self.btn_chrome.configure(text=L["open_chrome"])
         self.btn_ins_calc.configure(text=L["ins_calc"])
@@ -9956,7 +12560,7 @@ class ConsoleLogic:
             annotate_records(self.last_detailed_records)
 
     def confirm_and_reset(self):
-        if messagebox.askyesno(tr("confirm_reset"), tr("confirm_reset")):
+        if messagebox.askyesno(tr("confirm_reset"), tr("confirm_reset"), default="no"):   # v119 (B10-3)
             self.reset_all()
 
     def clear_results(self):
@@ -9984,42 +12588,56 @@ class ConsoleLogic:
         self.cb_d.set(f"{t.day:02d}")
         self.cb_m.set(f"{t.month:02d}")
         self.cb_y.set(str(t.year))
+        self._date_user_at = 0.0
+        try: self._date_guard_ui()
+        except Exception as _e: _log_silent("set_today#chip", _e)
 
     def set_yesterday(self):
         y = datetime.date.today() - datetime.timedelta(days=1)
         self.cb_d.set(f"{y.day:02d}")
         self.cb_m.set(f"{y.month:02d}")
         self.cb_y.set(str(y.year))
+        self._mark_date_user()   # v119b (A3): اختيار مقصود ← مايرجعش للنهارده لوحده في الدقايق الجاية
 
     def browse_folder(self):
-        f = filedialog.askdirectory(initialdir=self.get_clean_path())
+        # v119b phase 3 (C14): الشباك بيفتح على آخر فولدر اتختار في التشغيلة دي (فولدر الإيصالات نفسه بيرجع Downloads مع كل تشغيل)
+        start = getattr(self, "_last_browse_dir", "") or ""
+        if not (start and os.path.isdir(start)):
+            start = self.get_clean_path()
+        f = filedialog.askdirectory(initialdir=start)
         if f:
+            self._last_browse_dir = f
             self.set_path_with_icon(f)
 
     def open_current_folder(self):
         p = self.get_clean_path()
         if os.path.exists(p): os.startfile(p)
 
-    def check_pos(self):
+    def check_pos(self, sound=True):
+        """بيرجّع True لو شغّل صوت (v119b A16-14: عشان مايتشغلش صوت تاني ورا بعض)."""
         raw = self.e_pos.get().strip().replace(",", "")
         if not raw or not self.last_detailed_records:
             self.lbl_diff.configure(text="")
-            return
+            return False
         try:
             val = float(raw)
             diff = round(val - self.system_total_sum, 2)
             t = THEMES[self.current_theme_name]
             if abs(diff) < 0.01:
                 self.lbl_diff.configure(text=tr("pos_matched"), text_color=t["success"])
-                play_sound_matched()
+                snd = play_sound_matched
             elif diff < 0:
                 self.lbl_diff.configure(text=f"{tr('pos_shortage')} -{abs(diff):,.2f}", text_color=t["danger"])
-                play_sound_diff()
+                snd = play_sound_diff
             else:
                 self.lbl_diff.configure(text=f"{tr('pos_excess')} +{diff:,.2f}", text_color=t["warning"])
-                play_sound_diff()
+                snd = play_sound_diff
+            if sound:
+                snd()
+            return bool(sound)
         except Exception:
-            self.lbl_diff.configure(text="⚠️ Error", text_color="#EF4444")
+            self.lbl_diff.configure(text=T2("⚠️ رقم غلط", "⚠️ Error"), text_color="#EF4444")
+            return False
 
     def open_chrome_browser(self):
         target_url = "http://192.168.235.50/traffic"
@@ -10083,6 +12701,7 @@ class ConsoleLogic:
                         self._printed_count_day = today_d
                         self.printed_count_today = 0
                         self.last_printed_pdf = None
+                        self.run_on_main(self._date_guard_tick)   # v119b (A3): التاريخ يرجع للنهارده
                         self.run_on_main(lambda: self.lbl_mini_counter.configure(
                             text=tr("mini_printed_count", count=0)))
                         pdfs_now, _ = _scan_dir(p)
@@ -10132,7 +12751,7 @@ class ConsoleLogic:
                                 self.last_pdf_state_sig = current_sig
                             elif current_sig != self.last_pdf_state_sig:
                                 self.last_pdf_state_sig = current_sig
-                                self.run_on_main(self.start_thread)
+                                self.run_on_main(lambda: self.start_thread(auto=True))
                         except Exception as _e: _log_silent("_routine#2", _e)
                 except Exception as e:
                     log_exception("watchdog_loop", e)
@@ -10163,7 +12782,7 @@ class ConsoleLogic:
         threading.Thread(target=_print_worker, daemon=True).start()
         threading.Thread(target=_routine, daemon=True).start()
 
-    def send_to_thermal_printer_57x90(self, pdf_file_path, is_test=False):
+    def send_to_thermal_printer_57x90(self, pdf_file_path, is_test=False, paper_name=None):
         """يطبع إيصال على المقاس المختار. بيرجّع True لو الطباعة اتبعتت، False لو فشلت أو الطابعة معلّقة."""
         temp_copy = None
         scaled_copy = None
@@ -10197,8 +12816,8 @@ class ConsoleLogic:
                 if os.path.exists(sumatra_path):
                     cmd = [
                         sumatra_path,
-                        "-print-to-default",
-                        "-print-settings", print_settings_arg(scaled=use_noscale),
+                        *sumatra_printer_args(),
+                        "-print-settings", print_settings_arg(scaled=use_noscale, paper_name=paper_name),
                         "-silent",
                         target
                     ]
@@ -10225,61 +12844,66 @@ class ConsoleLogic:
         return ok
 
     def _generate_day_summary_pdf(self, day_folder_path, date_str, records_list):
-        if not REPORTLAB_AVAILABLE or not records_list: return
-        pdf_path = os.path.join(day_folder_path, f"Samary_{date_str}.pdf")
-        try:
-            total_sum, total_cnt = counted_totals(records_list)
-            pdf_cnt = sum(1 for r in records_list if not r.get('is_manual') and not r.get('is_void'))
-            manual_cnt = sum(1 for r in records_list if r.get('is_manual') and not r.get('is_void'))
-            void_cnt = sum(1 for r in records_list if r.get('is_void'))
-            units_set = set(r['unit'] for r in records_list if not r.get('is_void'))
-            unit_name = " + ".join(units_set) if units_set else "وحدة غير محددة"
+        # v119: الرسم زي ما هو؛ بيتكتب في ملف مؤقت ويستبدل القديم، ولو فشل يتعلّم ويتعاد في الكنسة الجاية
+        r = write_day_samary(day_folder_path, date_str, records_list)
+        if r == "ok":
+            try: archive_backup_day(day_folder_path)
+            except Exception as e: log_exception("day_samary_backup", e)
+        return r
 
-            _su = summary_unit_load(_day_iso_from_label(date_str))
-            render_summary_slip(   # v96: نفس الرسم الموحّد (عنوان الأرشيف ومقاساته زي ما كانت)
-                pdf_path, title="ملخص الفحص المؤرشف", subtitle=f"Date: {date_str}",
-                unit_label=unit_name, date_label=date_str, total_count=total_cnt, pdf_count=pdf_cnt,
-                manual_count=manual_cnt, void_count=void_cnt, total_sum=total_sum,
-                chosen_unit=(_su[0] if _su else ""), chosen_tid=(_su[1] if _su else ""),
-                total_label="إجمالي المبالغ:",
-                footer_top=f"Archived: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
-                footer_bottom=f"A2R Console {APP_VERSION} • {APP_OWNER}",
-                show_date_row=False, big=False)
-        except Exception as e:
-            log_exception("generate_day_summary_pdf", e)
+    def _run_error(self, msg, auto, title=None):
+        """v119b (A16-15): غلطة في الفحص التلقائي ← إشعار ساكت مرة واحدة (مش رسالة فوق البوابة مع كل ملف).
+        الفحص بإيد الموظف ← رسالة زي الأول."""
+        if auto:
+            seen = getattr(self, "_auto_err_seen", None)
+            if seen is None:
+                seen = self._auto_err_seen = {}
+            now = time.time()
+            if now - seen.get(msg, 0) < 600:
+                return
+            seen[msg] = now
+            log_exception("auto_sync_error", msg)
+            try: self._tray_notify(msg, "A2R SYSTEM")
+            except Exception as _e: _log_silent("run_error#tray", _e)
+            return
+        messagebox.showerror(title or T2("خطأ", "Error"), msg)
 
-    def start_thread(self):
+    def start_thread(self, auto=False):
         L = LANGUAGES[self.current_lang]
+        quiet = bool(getattr(self, "_quiet_run", False))
+        self._quiet_run = False
+        auto = bool(auto or quiet)
         if not self.processing_lock.acquire(blocking=False): return
 
         try:
             target_date = datetime.date(int(self.cb_y.get()), int(self.cb_m.get()), int(self.cb_d.get()))
         except Exception:
             self.processing_lock.release()
-            messagebox.showerror("Error", L["invalid_date"])
+            self._run_error(L["invalid_date"], auto)
             return
 
         folder_path = self.get_clean_path()
         if not os.path.exists(folder_path):
             self.processing_lock.release()
-            messagebox.showerror("Error", L["dir_missing"])
+            self._run_error(L["dir_missing"], auto)
             return
 
         if not os.path.exists(PDFTOTEXT_EXE):
             self.processing_lock.release()
-            messagebox.showerror("Error", f"{L['pdf_missing']}{BASE_DIR}")
+            self._run_error(f"{L['pdf_missing']}{BASE_DIR}", auto)
             return
 
         if not OPENPYXL_AVAILABLE:
             self.processing_lock.release()
-            messagebox.showerror("Error", "openpyxl is not installed.")
+            self._run_error(T2("مكتبة openpyxl مش موجودة.", "openpyxl is not installed."), auto)
             return
 
         self.btn_run.configure(state="disabled")
         self.is_processing = True
-        threading.Thread(target=self.process_files, args=(folder_path, target_date), daemon=True).start()
+        threading.Thread(target=self.process_files, args=(folder_path, target_date),
+                         kwargs={"auto": auto, "quiet": quiet}, daemon=True).start()
 
-    def process_files(self, folder_path, target_date):
+    def process_files(self, folder_path, target_date, auto=False, quiet=False):
         date_for_filename = target_date.strftime("%d-%m-%Y")
         date_label = target_date.strftime("%d.%m.%Y")
 
@@ -10291,20 +12915,22 @@ class ConsoleLogic:
                 self.run_on_main(lambda i=i, t=total, f=fname, p=pct: [
                     self.progress_bar.set(i / max(1, t)),
                     self.lbl_progress_pct.configure(text=f"{p}%"),
-                    self.lbl_current_file.configure(text=f"Reading: {f}")
+                    self.lbl_current_file.configure(text=T2(f"بيقرا: {f}", f"Reading: {f}"))
                 ])
 
             records = collect_records(folder_path, target_date, _progress)
 
             if not records:
                 self.run_on_main(self.clear_results)
-                if not self.auto_sync_enabled:
-                    self.run_on_main(lambda: messagebox.showinfo("Done", f"No receipts found for: {date_label}"))
+                if not self.auto_sync_enabled and not auto:
+                    self.run_on_main(lambda: messagebox.showinfo(T2("تم", "Done"), T2(f"مفيش إيصالات بتاريخ: {date_label}",
+                                                                                      f"No receipts found for: {date_label}")))
+                self.run_on_main(self._refresh_records_windows)
                 return
 
             device_unit = annotate_records(records)
             info, units_summary = build_summary(records, device_unit, date_label)
-            
+
             report_file_path = os.path.join(DOCUMENTS_DIR, f"Insurance_Report_{date_for_filename}.xlsx")
             out_file = write_report(records, report_file_path)
 
@@ -10317,20 +12943,24 @@ class ConsoleLogic:
             def _finish():
                 self.progress_bar.set(1.0)
                 self.lbl_progress_pct.configure(text="100%")
-                last_f = records[-1]["file"] if records else "None"
-                self.lbl_current_file.configure(text=f"Done · {last_f}")
+                last_f = records[-1]["file"] if records else "-"
+                self.lbl_current_file.configure(text=T2(f"تم · {last_f}", f"Done · {last_f}"))
                 self.lbl_cnt.configure(text=f"{info['total_count']:,}")
                 self.lbl_sum.configure(text=f"{info['total_sum']:,.2f} {tr('currency')}")
                 self._render_status_bar(info['total_count'], info['total_sum'])
-                self.check_pos()
-                play_sound_matched()
+                # v119b (A16-14): صوت واحد بس — لو check_pos شغّل صوت المطابقة/الفرق مانشغلش صوت تاني
+                played = self.check_pos(sound=not quiet)
+                if not played and not quiet:
+                    play_sound_matched()
+                self._refresh_records_windows()   # v119b (A4/C6): «عرض السجلات» المفتوح ياخد القايمة الجديدة
 
             self.run_on_main(_finish)
 
         except Exception as ex:
             log_exception("process_critical", ex)
             err_msg = str(ex)
-            self.run_on_main(lambda: messagebox.showerror("System Error", err_msg))
+            self.run_on_main(lambda: self._run_error(T2(f"غلطة في الفحص: {err_msg}", f"System Error: {err_msg}"), auto,
+                                                     T2("خطأ في النظام", "System Error")))
         finally:
             self.is_processing = False
             if self.processing_lock.locked(): self.processing_lock.release()
@@ -10338,12 +12968,21 @@ class ConsoleLogic:
 
     def open_excel(self):
         if not self.is_supervisor:
-            messagebox.showwarning("Restricted", tr("restricted_admin"))
+            messagebox.showwarning(T2("للمشرف بس", "Restricted"), tr("restricted_admin"))
             return
-        if self.last_generated_file and os.path.exists(self.last_generated_file):
-            os.startfile(self.last_generated_file)
+        # v119b (A7): بيفتح آخر ملف اتحفظ فعلاً (الأصلي أو «_live» لو الأصلي كان مفتوح)
+        fp = self.last_generated_file
+        if fp and not os.path.exists(fp):
+            b = report_base_path(fp)
+            fp = next((c for c in (b, report_alt_path(b)) if os.path.exists(c)), fp)
+        if fp and os.path.exists(fp):
+            try:
+                os.startfile(fp)
+            except Exception as e:
+                log_exception("open_excel", e)
+                messagebox.showerror(T2("خطأ", "Error"), T2("مقدرناش نفتح ملف الإكسيل:\n", "Could not open the Excel file:\n") + fp)
         else:
-            messagebox.showinfo("Notice", "Run extraction first!")
+            messagebox.showinfo(T2("تنبيه", "Notice"), T2("دوس «تشغيل» الأول!", "Run extraction first!"))
 
     def refresh_after_void_change(self):
         recs = self.last_detailed_records
@@ -10358,15 +12997,64 @@ class ConsoleLogic:
         self.lbl_cnt.configure(text=f"{info['total_count']:,}")
         self.lbl_sum.configure(text=f"{info['total_sum']:,.2f} {tr('currency')}")
         self._render_status_bar(info['total_count'], info['total_sum'])
-        self.check_pos()
+        self.check_pos(sound=False)
         try:
             rp = self.last_generated_file
-            if rp and os.path.exists(rp):
-                with open(rp, "ab"):
-                    pass
-                write_report(recs, rp)
+            if rp and recs and OPENPYXL_AVAILABLE:
+                base = report_base_path(rp)   # v119b (A7): دايمًا نحاول الأصلي الأول، والبديل الثابت لو مفتوح
+                saved = write_report(recs, base)
+                self.last_generated_file = saved
+                if _REPORT_ALT.get(base) and self.is_supervisor:
+                    self._tray_notify(T2("الإكسيل مفتوح — اتحفظت النسخة الجديدة باسم: " + os.path.basename(saved)
+                                         + "\nاقفل الإكسيل عشان يتحدث الأصلي.",
+                                         "Excel is open — the update was saved as: " + os.path.basename(saved)))
         except Exception as e:
             log_exception("regen_report_after_void", e)
+        try:
+            self._refresh_records_windows()   # v119b (A4): الشباك المفتوح يتحدث على طول
+        except Exception as e:
+            _log_silent("refresh_records_windows", e)
+
+    def _sync_void_to_live(self, rec):
+        """v119b (A4): الإلغاء/الاسترجاع اتعمل من شباك ماسك نسخة قديمة من القايمة ← نفس الإيصال في القايمة الحالية
+        (اللي الإجمالي والإكسيل بيتحسبوا منها) ياخد نفس الحالة. بيرجّع الإيصال اللي في القايمة الحالية أو None."""
+        return sync_void_to_list(self.last_detailed_records, rec)
+
+    def _refresh_archive_window(self):
+        """v119b phase 3 (C6): بعد الكنسة/الفهرسة ← «سجل الأرشيف» المفتوح يعيد تحميل الأيام (من غير ما يتقفل)."""
+        aw = getattr(self, "_arch_win", None)
+        try:
+            if aw is not None and aw.winfo_exists() and callable(getattr(aw, "_a2r_reload", None)):
+                aw._a2r_reload()
+        except Exception as _e: _log_silent("_refresh_archive_window", _e)
+
+    def _refresh_records_windows(self):
+        rv = getattr(self, "_records_win", None)
+        try:
+            if rv is not None and rv.winfo_exists() and callable(getattr(rv, "_rv_refresh", None)):
+                rv._rv_refresh()
+        except Exception as _e: _log_silent("_refresh_records_windows", _e)
+
+    def _shown_date(self):
+        try:
+            return datetime.date(int(self.cb_y.get()), int(self.cb_m.get()), int(self.cb_d.get()))
+        except Exception:
+            return None
+
+    def _reextract_quiet(self, rec=None):
+        """v119b (A4): بعد إلغاء/استرجاع ← فحص تاني ساكت (من غير صوت ولا رسايل) لو الإيصال من اليوم المعروض،
+        عشان الإجمالي والإكسيل يبقوا من الفولدر نفسه مش من النسخة اللي في الذاكرة بس."""
+        try:
+            d = self._shown_date()
+            rd = (rec or {}).get("actual_date")
+            if d is None or (rd and _day_iso(rd) != d.isoformat()):
+                return
+            if self.is_processing or not os.path.exists(PDFTOTEXT_EXE) or not OPENPYXL_AVAILABLE:
+                return
+            self._quiet_run = True
+            self.start_thread()
+        except Exception as e:
+            _log_silent("reextract_quiet", e)
 
     def void_selected_record(self, rec, on_done_callback=None):
         try:
@@ -10375,28 +13063,43 @@ class ConsoleLogic:
                 return
             key = void_key(rec.get("file", "") or rec.get("path", ""))
             if not key:
-                messagebox.showerror("Error", "Unable to detect receipt key!")
+                messagebox.showerror(T2("خطأ", "Error"), T2("مش عارف أحدد الإيصال ده!", "Unable to detect receipt key!"))
                 return
 
             try:
                 parent = (self.focus_get() or self).winfo_toplevel()
             except Exception:
                 parent = self
-            reason = simpledialog.askstring(tr("void_reason_title"), tr("void_reason_prompt"), parent=parent)
-            if reason is None:
+            if not void_allowed_day(rec, self.is_supervisor):   # v119 (B4): الموظف ← إيصالات النهارده بس
+                messagebox.showwarning(T2("مش مسموح", "Not allowed"),
+                                       T2("الموظف يلغي إيصالات النهارده بس.", "Employees can void today's receipts only."), parent=parent)
                 return
-            reason = reason.strip()
+            # v119 (B4): السبب إجباري (3 حروف على الأقل) — بيسأل تاني لحد ما يكتب أو يلغي
+            prompt = tr("void_reason_prompt")
+            while True:
+                reason = simpledialog.askstring(tr("void_reason_title"), prompt, parent=parent)
+                if reason is None:
+                    return
+                reason = reason.strip()
+                if void_reason_ok(reason):
+                    break
+                prompt = T2("⚠️ سبب الإلغاء إجباري (3 حروف على الأقل).\n", "⚠️ A void reason is required (3+ characters).\n") \
+                    + tr("void_reason_prompt")
 
-            add_void(key, rec["amount"], rec.get("plate", "-"), reason, path=rec.get("path"), day=rec.get("actual_date"))
+            add_void(key, rec["amount"], rec.get("plate", "-"), reason, path=rec.get("path"), day=rec.get("actual_date"),
+                     by=session_actor_label(self))
             rec["is_void"] = True
             rec["void_reason"] = reason
+            self._sync_void_to_live(rec)   # v119b (A4): القايمة الحالية (الإجمالي والإكسيل) تاخد الإلغاء على طول
 
             self.refresh_after_void_change()
             if on_done_callback: on_done_callback()
-            messagebox.showinfo(tr("done"), f"Transaction voided: {rec['amount']:.2f} EGP.")
+            self._reextract_quiet(rec)
+            messagebox.showinfo(tr("done"), T2(f"اتلغى الإيصال: {rec['amount']:.2f} جنيه.",
+                                               f"Transaction voided: {rec['amount']:.2f} EGP."), parent=parent)
         except Exception as e:
             log_exception("void_record", e)
-            messagebox.showerror("Error", f"Void failed: {str(e)}")
+            messagebox.showerror(T2("خطأ", "Error"), T2(f"الإلغاء فشل: {str(e)}", f"Void failed: {str(e)}"))
 
     def unvoid_selected_record(self, rec, on_done_callback=None):
         try:
@@ -10408,29 +13111,33 @@ class ConsoleLogic:
 
             if basename.startswith("_"):
                 if not old_path or not os.path.exists(old_path):
-                    messagebox.showerror("Error", "File does not exist in folder!")
+                    messagebox.showerror(T2("خطأ", "Error"), T2("الملف مش موجود في الفولدر!", "File does not exist in folder!"))
                     return
                 new_path = os.path.join(os.path.dirname(old_path), basename.lstrip("_"))
                 if os.path.exists(new_path):
-                    messagebox.showerror("Error", "A file with original name already exists.")
+                    messagebox.showerror(T2("خطأ", "Error"), T2("فيه ملف بنفس الاسم الأصلي موجود بالفعل.",
+                                                                "A file with original name already exists."))
                     return
                 try:
                     os.rename(old_path, new_path)
                 except OSError as ex:
-                    messagebox.showerror("Error", f"Failed to rename file:\n{ex}")
+                    messagebox.showerror(T2("خطأ", "Error"), T2(f"مقدرناش نغيّر اسم الملف:\n{ex}", f"Failed to rename file:\n{ex}"))
                     return
                 rec["path"], rec["file"] = new_path, os.path.basename(new_path)
 
             remove_void(void_key(rec.get("file", "") or old_path), path=rec.get("path") or old_path, day=rec.get("actual_date"))
             rec["is_void"] = False
             rec["void_reason"] = ""
+            self._sync_void_to_live(rec)   # v119b (A4)
 
             self.refresh_after_void_change()
             if on_done_callback: on_done_callback()
-            messagebox.showinfo(tr("done"), f"Transaction restored: {rec['amount']:.2f} EGP.")
+            self._reextract_quiet(rec)
+            messagebox.showinfo(tr("done"), T2(f"اترجع الإيصال: {rec['amount']:.2f} جنيه.",
+                                               f"Transaction restored: {rec['amount']:.2f} EGP."))
         except Exception as e:
             log_exception("unvoid_record", e)
-            messagebox.showerror("Error", f"Restore failed: {str(e)}")
+            messagebox.showerror(T2("خطأ", "Error"), T2(f"الاسترجاع فشل: {str(e)}", f"Restore failed: {str(e)}"))
 
     def _rearchive_days(self, folder, days, progress=None, stage=None):
         """إعادة الأرشفة: كنس أي ملف لسه برا الأرشيف + إعادة قراءة إيصالات الأيام + إعادة بناء إيصال السمري وإكسيل اليوم.
@@ -10473,19 +13180,24 @@ class ConsoleLogic:
         """فهرسة + نسخ احتياطي مخفي في الخلفية (بدون تعطيل الواجهة)."""
         try:
             if folder and os.path.isdir(folder):
-                threading.Thread(target=archive_maintenance, args=(folder,), daemon=True).start()
+                def _work(f=folder):
+                    res = archive_maintenance(f)
+                    if res is not None:   # v119b phase 3 (C6): بعد الفهرسة «سجل الأرشيف» المفتوح يتحدث
+                        try: self.run_on_main(self._refresh_archive_window)
+                        except Exception as _e: _log_silent("maint_archive_refresh", _e)
+                threading.Thread(target=_work, daemon=True).start()
         except Exception as e:
             log_exception("start_archive_maintenance", e)
 
     def open_records_viewer(self):
         if not self.last_detailed_records:
-            messagebox.showinfo("Notice", tr("no_records_yet"))
+            messagebox.showinfo(T2("تنبيه", "Notice"), tr("no_records_yet"))
             return
         self._records_window(self.last_detailed_records, live=True)
 
     def reopen_summary_modal(self):
         if not self.last_summary_info:
-            messagebox.showinfo("Notice", tr("no_summary_yet"))
+            messagebox.showinfo(T2("تنبيه", "Notice"), tr("no_summary_yet"))
             return
         info = self.last_summary_info
         self.show_custom_summary(info["unit"], info["total_sum"], info["total_count"],
@@ -10512,28 +13224,990 @@ class ConsoleLogic:
 
     def export_pdf_summary(self, parent=None):
         if not REPORTLAB_AVAILABLE:
-            messagebox.showerror("Error", "ReportLab library required for PDF generation.")
+            messagebox.showerror(T2("خطأ", "Error"), T2("مكتبة ReportLab مطلوبة لعمل الـ PDF.", "ReportLab library required for PDF generation."))
             return
         if not self.last_summary_info or not self.last_generated_file:
-            messagebox.showinfo("Notice", "No records available yet. Run extraction first!")
+            messagebox.showinfo(T2("تنبيه", "Notice"), T2("مفيش سجلات لسه — دوس «تشغيل» الأول!", "No records available yet. Run extraction first!"))
             return
 
-        sel = self.ask_summary_unit(parent)          # اختيار الوحدة إجباري قبل عمل الإيصال
+        day_iso = _day_iso_from_label((self.last_summary_info or {}).get("date_label", ""))
+        sel = self.ask_summary_unit(parent, preset=summary_unit_preselect(day_iso, (self.last_summary_info or {}).get("unit", "")))
         if not sel: return
         chosen_unit, chosen_tid = sel
-        day_iso = _day_iso_from_label((self.last_summary_info or {}).get("date_label", ""))
         if day_iso:
             summary_unit_save(day_iso, chosen_unit, chosen_tid)
             self._refresh_archive_day_summary(day_iso)
 
-        pdf_path = os.path.splitext(self.last_generated_file)[0] + "_Summary.pdf"
+        pdf_path = ensure_dir(os.path.splitext(report_base_path(self.last_generated_file))[0] + "_Summary.pdf")   # v119
         try:
             info = self.last_summary_info
-            build_summary_pdf_file(info, pdf_path, chosen_unit, chosen_tid)   # v96: نفس الرسم الموحّد
-
+            pdf_path = build_summary_pdf_safe(info, pdf_path, chosen_unit, chosen_tid)   # v96 + v119b (A15)
+        except Exception as e:
+            log_exception("export_pdf_summary", e)   # v119: رسالة واضحة بدل Errno
+            messagebox.showerror(T2("خطأ", "Error"), summary_save_err_text(pdf_path))
+            return
+        try:
             os.startfile(pdf_path)
         except Exception as e:
-            messagebox.showerror("Error", str(e))
+            log_exception("export_pdf_summary_open", e)
+            messagebox.showerror(T2("خطأ", "Error"), T2("ملف الملخص اتعمل بس مقدرناش نفتحه:\n", "The summary was saved but could not be opened:\n")
+                                 + pdf_path)
+
+# ======================================================================
+# v119b phase 4: «⚙️ الإعدادات» — هَب المشرف (إعدادات + صيانة + منطقة الخطر + المسح الكامل)
+# كل إعداد جديد افتراضيه = سلوك البرنامج زي ما هو بالظبط، فمفيش حاجة بتتغير إلا لو المشرف غيّرها.
+# «جهاز» = بيفضل على الكمبيوتر ده بس — «ينتقل» = بيدخل في ملف تصدير الإعدادات.
+# ======================================================================
+HUB_CFG_KEY = "hub"
+HUB_SPECS = {
+    # المفتاح: (الافتراضي، النوع، أقل، أكبر، جهاز/ينتقل، الاسم بالعربي)
+    "auto_min_sec":    (120, "choice", (15, 30, 60, 120), None, "pc", "التصغير التلقائي (ثانية)"),
+    "autostart":       (True, "bool", None, None, "pc", "التشغيل مع الويندوز"),
+    "slip_off_x":      (0.0, "float", -5.0, 5.0, "pc", "إزاحة البون يمين/شمال (مم)"),
+    "slip_off_y":      (0.0, "float", -5.0, 5.0, "pc", "إزاحة البون فوق/تحت (مم)"),
+    "slip_scale":      (1.0, "float", 0.7, 1.5, "pc", "حجم خط البون"),
+    "slip_gap":        (0.10, "float", 0.0, 0.5, "pc", "المسافة بين الأسطر"),
+    "slip_margin":     (2.0, "float", 0.0, 6.0, "pc", "هامش البون (مم)"),
+    "slip_pad":        (8.0, "float", 0.0, 20.0, "pc", "المسافة جوه الإطار (نقطة)"),
+    "slip_max_h":      (0, "int", 0, 300, "pc", "أقصى طول للبون (مم، 0 = من غير حد)"),
+    "printer_name":    ("", "str", 0, 120, "pc", "الطابعة"),
+    "ext_sup_min":     (15, "int", 5, 30, "pc", "مدة مشرف الإضافة (دقيقة)"),
+    "manual_max":      (10_000_000, "int", 1_000, 10_000_000, "move", "أقصى مبلغ لليدوي"),
+    "archive_min":     (10, "int", 5, 30, "pc", "الأرشفة التلقائية كل (دقيقة)"),
+    "db_keep_days":    (14, "int", 7, 60, "pc", "أيام نسخ القاعدة"),
+    "emp_days":        (7, "int", 1, 31, "move", "أيام عرض الأرشيف للموظف"),
+    "clock_warn":      (True, "bool", None, None, "pc", "تحذير ساعة الجهاز"),
+    "dup_notify":      (True, "bool", None, None, "pc", "تنبيه يدوي + PDF لنفس العربية"),
+    "arch_alert":      (False, "bool", None, None, "pc", "تنبيه الأرشيف ماتعملش النهارده"),
+    "arch_alert_hour": (18, "int", 8, 23, "pc", "ساعة تنبيه الأرشيف"),
+}
+# ملف تصدير الإعدادات: البنود دي بس (اللغة والثيم محفوظين في config.json برّه «hub»)
+HUB_MOVE_KEYS = ("lang", "theme", "emp_days", "manual_max")
+# عمرها ما بتتصدّر ولا بتتستورد (رقم الجهاز، الأكواد، الحسابات، التوكن، الأقفال، علامة الأكواد، أي حاجة من الإيصالات)
+HUB_NEVER_EXPORT = ("otp_pcid", "otp_set_at", "otp_v2_only", "otp_hw", "otp_req", "emp_pw", "emp_pw_salt", "bridge_token",
+                    "gate_lock_sup", "gate_lock_emp", "otp_lock_until", "otp_fails", "otp_lock_level",
+                    "sotp_lock_until", "sotp_fails", "sotp_lock_level", "pay_alert_sec", "win_geom",
+                    "print_paper_mm", "print_paper_name", "printer_name", "slip_last", "mini_pos", "ins_calc_last")
+HUB_EXPORT_TAG = "a2r_settings"
+_HUB_CACHE = {"d": None}
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫", "01234567890123456789.")
+
+
+def _hub_num(v):
+    if isinstance(v, bool):
+        raise ValueError("bool")
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v or "").strip().translate(_AR_DIGITS).replace(",", "").replace("،", "")
+    if not s:
+        raise ValueError("empty")
+    return float(s)
+
+
+def hub_validate(key, val):
+    """(True، القيمة النظيفة) أو (False، رسالة بالعربي). مفيش قيمة برّه المدى بتتحفظ أبدًا."""
+    spec = HUB_SPECS.get(key)
+    if not spec:
+        return False, T2("إعداد مش معروف", "Unknown setting")
+    _d, kind, lo, hi, _sc, name = spec
+    try:
+        if kind == "bool":
+            if isinstance(val, bool):
+                return True, val
+            if val in (0, 1) and not isinstance(val, float):
+                return True, bool(val)
+            return False, T2(f"«{name}»: لازم تشغيل أو إيقاف", f"{key}: must be on/off")
+        if kind == "str":
+            s = str(val if val is not None else "").strip()
+            if len(s) > int(hi) or any(ord(ch) < 32 for ch in s) or '"' in s:
+                return False, T2(f"«{name}»: اسم مش مقبول", f"{key}: invalid name")
+            return True, s
+        x = _hub_num(val)
+        if x != x or x in (float("inf"), float("-inf")):
+            raise ValueError("nan")
+        if kind == "choice":
+            if x not in lo:
+                return False, T2(f"«{name}»: اختار من " + " / ".join(str(c) for c in lo), f"{key}: choose one of {lo}")
+            return True, int(x)
+        if kind == "int":
+            if x != int(x):
+                return False, T2(f"«{name}»: رقم صحيح بس", f"{key}: whole number only")
+            x = int(x)
+        else:
+            x = round(x, 2)
+        if x < lo or x > hi:
+            return False, T2(f"«{name}»: من {lo:g} لـ {hi:g}", f"{key}: {lo:g}–{hi:g}")
+        return True, x
+    except (TypeError, ValueError):
+        return False, T2(f"«{name}»: اكتب رقم", f"{key}: enter a number")
+
+
+def hub_defaults():
+    return {k: s[0] for k, s in HUB_SPECS.items()}
+
+
+def hub_all(refresh=False):
+    """كل الإعدادات (المحفوظ لو سليم، وإلا الافتراضي)."""
+    if _HUB_CACHE["d"] is None or refresh:
+        out = hub_defaults()
+        raw = _read_app_config().get(HUB_CFG_KEY)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in HUB_SPECS:
+                    ok, nv = hub_validate(k, v)
+                    if ok:
+                        out[k] = nv
+        _HUB_CACHE["d"] = out
+    return dict(_HUB_CACHE["d"])
+
+
+def hub_get(key):
+    try:
+        return hub_all()[key]
+    except Exception:
+        return HUB_SPECS[key][0]
+
+
+def hub_set_many(updates):
+    """(True، {المتغير}) أو (False، أول رسالة غلط) — لو أي قيمة غلط مفيش حاجة بتتحفظ."""
+    clean = {}
+    for k, v in (updates or {}).items():
+        ok, nv = hub_validate(k, v)
+        if not ok:
+            return False, nv
+        clean[k] = nv
+    cur = _read_app_config().get(HUB_CFG_KEY)
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    changed = {}
+    for k, v in clean.items():
+        if hub_get(k) != v:
+            changed[k] = v
+        if v == HUB_SPECS[k][0]:
+            cur.pop(k, None)          # الافتراضي مابيتكتبش (الملف يفضل نضيف)
+        else:
+            cur[k] = v
+    if not _save_app_prefs(**{HUB_CFG_KEY: cur}):
+        return False, T2("ماتحفظش — شوف app_log.txt", "Not saved — see app_log.txt")
+    hub_all(refresh=True)
+    hub_apply_globals()
+    if changed:
+        try: logging.warning("[settings] changed: %s", ", ".join(f"{k}={changed[k]!r}" for k in sorted(changed)))
+        except Exception as _e: _log_silent("hub_set_log", _e)
+    return True, changed
+
+
+def hub_set(key, val):
+    return hub_set_many({key: val})
+
+
+_HUB_GLOBALS = (("manual_max", "MANUAL_MAX_AMOUNT"), ("slip_off_x", "SLIP_OFFSET_X_MM"), ("slip_off_y", "SLIP_OFFSET_Y_MM"),
+                ("slip_scale", "SLIP_TEXT_SCALE"), ("slip_gap", "SLIP_GAP_FACTOR"), ("slip_margin", "SLIP_MARGIN_MM"),
+                ("slip_pad", "SLIP_PAD_PT"), ("slip_max_h", "SLIP_MAX_H_MM"))
+_HUB_ORIG = {}
+
+
+def hub_apply_globals():
+    """الثوابت اللي الكود القديم بيقراها وقت الاستخدام (البون + حد مبلغ اليدوي).
+    القيمة الافتراضية = الثابت الأصلي نفسه (نفس النوع والقيمة) — يعني مفيش أي فرق لحد ما المشرف يغيّر."""
+    g = globals()
+    a = hub_all()
+    for key, name in _HUB_GLOBALS:
+        if name not in _HUB_ORIG:
+            _HUB_ORIG[name] = g.get(name)
+        v = a[key]
+        g[name] = _HUB_ORIG[name] if v == HUB_SPECS[key][0] else v
+
+
+def hub_auto_min_ms():
+    return int(hub_get("auto_min_sec")) * 1000
+
+
+def hub_archive_ms():
+    return int(hub_get("archive_min")) * 60_000
+
+
+def sumatra_printer_args():
+    """«-print-to-default» زي الأول، أو اسم الطابعة اللي المشرف اختارها."""
+    n = hub_get("printer_name")
+    return ["-print-to", n] if n else ["-print-to-default"]
+
+
+def arch_alert_due(on, hour, now, done_today, last_alert_day):
+    """7.6: تنبيه واحد في اليوم بعد الساعة المختارة لو الأرشفة الكاملة ماتعملتش النهارده."""
+    if not on or done_today:
+        return False
+    if now.hour < int(hour):
+        return False
+    return last_alert_day != now.date().isoformat()
+
+
+# ---------- تصدير / استيراد الإعدادات (8.6 / 8.7) ----------
+def _hub_move_value(key, val, theme_ok=None):
+    if key == "lang":
+        return (True, val) if val in ("ar", "en") else (False, None)
+    if key == "theme":
+        if not isinstance(val, str) or not re.fullmatch(r"[A-Za-z0-9_\- ]{1,40}", val):
+            return False, None
+        if theme_ok is not None and not theme_ok(val):
+            return False, None
+        return True, val
+    if key in HUB_SPECS and HUB_SPECS[key][4] == "move":
+        ok, nv = hub_validate(key, val)
+        return (ok, nv if ok else None)
+    return False, None
+
+
+def hub_export_dict():
+    cfg = _read_app_config()
+    a = hub_all()
+    s = {}
+    for k in HUB_MOVE_KEYS:
+        if k in ("lang", "theme"):
+            v = cfg.get(k)
+            if v is not None:
+                ok, nv = _hub_move_value(k, v)
+                if ok:
+                    s[k] = nv
+        else:
+            s[k] = a[k]
+    return {HUB_EXPORT_TAG: 1, "app": "A2R SYSTEM", "version": APP_VERSION,
+            "exported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "settings": s}
+
+
+def hub_export_file(path):
+    try:
+        d = hub_export_dict()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        try: logging.warning("[settings] exported (%d items) → %s", len(d["settings"]), os.path.basename(path))
+        except Exception as _e: _log_silent("hub_export_log", _e)
+        return True, path
+    except Exception as e:
+        log_exception("hub_export_file", e)
+        return False, T2("ماتصدّرش — شوف app_log.txt", "Export failed — see app_log.txt")
+
+
+def hub_import_parse(src, theme_ok=None):
+    """(True، التغييرات [(مفتاح، اسم، قديم، جديد)]، المتجاهل [مفاتيح]) أو (False، رسالة، []).
+    بيقبل البنود «ينتقل» بس؛ أي حاجة تانية (رقم جهاز/أكواد/حسابات/توكن/أقفال...) بتتجاهل."""
+    try:
+        if isinstance(src, dict):
+            d = src
+        else:
+            if os.path.getsize(src) > 200_000:
+                return False, T2("الملف كبير أوي — ده مش ملف إعدادات", "File too large"), []
+            with open(src, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+    except Exception:
+        return False, T2("الملف ده مش ملف إعدادات A2R", "Not an A2R settings file"), []
+    if not isinstance(d, dict) or d.get(HUB_EXPORT_TAG) != 1 or not isinstance(d.get("settings"), dict):
+        return False, T2("الملف ده مش ملف إعدادات A2R", "Not an A2R settings file"), []
+    cfg = _read_app_config()
+    a = hub_all()
+    names = {"lang": "اللغة", "theme": "الشكل"}
+    changes, ignored = [], []
+    for k, v in d["settings"].items():
+        if k not in HUB_MOVE_KEYS:
+            ignored.append(str(k)[:40])
+            continue
+        ok, nv = _hub_move_value(k, v, theme_ok)
+        if not ok:
+            ignored.append(str(k)[:40])
+            continue
+        old = cfg.get(k) if k in ("lang", "theme") else a[k]
+        if old != nv:
+            changes.append((k, names.get(k) or HUB_SPECS[k][5], old, nv))
+    for k in d:
+        if k not in (HUB_EXPORT_TAG, "app", "version", "exported_at", "settings"):
+            ignored.append(str(k)[:40])
+    return True, changes, ignored
+
+
+def hub_import_apply(changes):
+    """بيطبّق التغييرات اللي اتعرضت واتوافق عليها. بيرجّع (True، {lang/theme اللي محتاجة الواجهة}) أو (False، رسالة)."""
+    hub_upd, ui_upd = {}, {}
+    for k, _n, _old, new in changes:
+        if k not in HUB_MOVE_KEYS:
+            continue
+        if k in ("lang", "theme"):
+            ui_upd[k] = new
+        else:
+            hub_upd[k] = new
+    if hub_upd:
+        ok, info = hub_set_many(hub_upd)
+        if not ok:
+            return False, info
+    if ui_upd:
+        _save_app_prefs(**ui_upd)
+    try: logging.warning("[settings] imported: %s", ", ".join(sorted(list(hub_upd) + list(ui_upd))) or "-")
+    except Exception as _e: _log_silent("hub_import_log", _e)
+    return True, ui_upd
+
+
+# ---------- الصيانة (8.x) ----------
+def log_tail(n=500, query=""):
+    """آخر n سطر من السجل (من الملف الحالي، ولو أقل بيكمّل من app_log.txt.1). query = بحث بسيط."""
+    lines = []
+    for fp in (LOG_FILE + ".1", LOG_FILE):
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                lines.extend(fh.read().splitlines())
+        except OSError:
+            continue
+    q = (query or "").strip().lower()
+    if q:
+        lines = [l for l in lines if q in l.lower()]
+    return lines[-int(n):]
+
+
+def _zip_add(zf, fp, arc):
+    if os.path.isfile(fp):
+        zf.write(fp, arc)
+        return 1
+    return 0
+
+
+def log_export_zip(dest_path):
+    """8.2: ZIP محلي بالسجل (app_log.txt + القديم) + parse_debug — مفيش رفع لأي مكان."""
+    import zipfile
+    try:
+        tmp = dest_path + ".tmp"
+        n = 0
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for x in ("", ".1", ".2", ".3"):
+                n += _zip_add(zf, LOG_FILE + x, "app_log.txt" + x)
+            n += _zip_add(zf, os.path.join(DOCUMENTS_DIR, "parse_debug.txt"), "parse_debug.txt")
+            zf.writestr("about.txt", f"A2R SYSTEM {APP_VERSION} • ext {EXT_VERSION} • "
+                                     f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+        os.replace(tmp, dest_path)
+        return True, n
+    except Exception as e:
+        log_exception("log_export_zip", e)
+        return False, 0
+
+
+PARSE_DEBUG_FILE_NAME = "parse_debug.txt"
+
+
+def parse_debug_path():
+    return os.path.join(DOCUMENTS_DIR, PARSE_DEBUG_FILE_NAME)
+
+
+def parse_debug_clear():
+    try:
+        p = parse_debug_path()
+        if os.path.exists(p):
+            os.remove(p)
+        return True
+    except Exception as e:
+        log_exception("parse_debug_clear", e)
+        return False
+
+
+def _tree_size(p):
+    if os.path.isfile(p):
+        try: return os.path.getsize(p)
+        except OSError: return 0
+    tot = 0
+    for root, _dirs, files in os.walk(p):
+        for f in files:
+            try: tot += os.path.getsize(os.path.join(root, f))
+            except OSError: pass
+    return tot
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return (f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}")
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+def data_sizes(receipts_dir=""):
+    """8.9: [(الاسم، المسار، الحجم بالبايت)]."""
+    db = sum(_tree_size(DB_FILE + x) for x in ("", "-wal", "-shm"))
+    out = [(T2("قاعدة البيانات", "Database"), DB_FILE, db)]
+    if receipts_dir:
+        out.append((T2("الأرشيف", "Archive"), os.path.join(receipts_dir, ARCHIVE_DIRNAME),
+                    _tree_size(os.path.join(receipts_dir, ARCHIVE_DIRNAME))))
+    out.append((T2("النسخة الاحتياطية للأرشيف", "Archive backup"), ARCHIVE_BACKUP_DIR, _tree_size(ARCHIVE_BACKUP_DIR)))
+    out.append((T2("نسخ القاعدة", "DB backups"), os.path.join(ARCHIVE_BACKUP_DIR, "_db"),
+                _tree_size(os.path.join(ARCHIVE_BACKUP_DIR, "_db"))))
+    out.append((T2("مرايا القاعدة", "DB mirror"), VAULT_MIRROR_DIR, _tree_size(VAULT_MIRROR_DIR)))
+    out.append((T2("السجل", "Log"), LOG_FILE, sum(_tree_size(LOG_FILE + x) for x in ("", ".1", ".2", ".3"))))
+    out.append((T2("مؤقت الطباعة", "Print temp"), PRINT_TEMP_DIR, _tree_size(PRINT_TEMP_DIR)))
+    return out
+
+
+def temp_cleanup(min_age=600, now=None):
+    """8.8: مؤقت الطباعة (أقدم من 10 دقايق) + Copy_Slip القديم في فولدر التقارير. (عدد، حجم)."""
+    now = time.time() if now is None else now
+    n = size = 0
+    cands = []
+    try:
+        if os.path.isdir(PRINT_TEMP_DIR):
+            cands += [os.path.join(PRINT_TEMP_DIR, f) for f in os.listdir(PRINT_TEMP_DIR)]
+    except OSError:
+        pass
+    for nm in ("Copy_Slip.pdf", "Copy_Slip.txt"):
+        cands.append(os.path.join(DOCUMENTS_DIR, nm))
+    for fp in cands:
+        try:
+            if os.path.isfile(fp) and now - os.path.getmtime(fp) >= min_age:
+                s_ = os.path.getsize(fp)
+                os.remove(fp)
+                n += 1; size += s_
+        except OSError as _e:
+            _log_silent("temp_cleanup", _e)
+    return n, size
+
+
+def bridge_token_present():
+    """3.7: التوكن بيتعرض «موجود ✓» بس — عمر قيمته ما بتتقري هنا."""
+    try:
+        conn = db_connect()
+        try:
+            r = conn.execute("SELECT 1 FROM system_meta WHERE meta_key='bridge_token' AND IFNULL(meta_value,'') != ''").fetchone()
+        finally:
+            conn.close()
+        return bool(r)
+    except Exception:
+        return False
+
+
+def emp_accounts_count():
+    try:
+        conn = db_connect()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS emp_pw (h TEXT PRIMARY KEY, a2r INTEGER, at REAL)")
+            return int(conn.execute("SELECT COUNT(*) FROM emp_pw").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception as e:
+        _log_silent("emp_accounts_count", e)
+        return 0
+
+
+def emp_accounts_clear():
+    """6.3: كل موظف بيدخل تاني (بيتسجّل من القايمة اللي في البرنامج لوحده). الباسوردات نفسها مابتتلمسش."""
+    try:
+        conn = db_connect()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS emp_pw (h TEXT PRIMARY KEY, a2r INTEGER, at REAL)")
+            n = conn.execute("DELETE FROM emp_pw").rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        return True, int(n or 0)
+    except Exception as e:
+        log_exception("emp_accounts_clear", e)
+        return False, 0
+
+
+def manual_code_history(limit=1000):
+    """4.4: [(الوقت، رقم الكود «07-#12»، الملف، المبلغ)] — الأحدث الأول. المستعمل والمحروق (اتعدّى عليه).
+    الكود نفسه عمره ما بيتعرض (otp_req مفيهوش غير رقم الكود)."""
+    out = []
+    try:
+        conn = _otp_db()
+        try:
+            rows = conn.execute("SELECT code, state, used_at, ts, file_name FROM otp_req WHERE state IN ('used','skip') AND "
+                                "(code LIKE 'L%' OR code LIKE 'M%') ORDER BY IFNULL(used_at, ts) DESC LIMIT ?",
+                                (int(limit),)).fetchall()
+        finally:
+            conn.close()
+        for code, state, t, ts, fn in rows:
+            fn = str(fn or "")
+            m = re.match(r"^_?(\d+(?:\.\d{1,2})?)_", fn)
+            amt = f"{float(m.group(1)):,.2f}" if m else "-"
+            tt = t or ts
+            when = datetime.datetime.fromtimestamp(float(tt)).strftime("%d-%m-%Y %H:%M") if tt else "-"
+            if state == "skip":
+                fn = T2("(اتحرق — اتعدّى عليه)", "(burned — skipped)")
+            out.append((when, otp_fmt(code), fn or "-", amt))
+    except Exception as e:
+        _log_silent("manual_code_history", e)
+    return out
+
+
+def db_backup_now():
+    """5.8: نسخة فورية من القاعدة في .archive_backup\\_db (نفس الصيانة)."""
+    try:
+        d = os.path.join(ARCHIVE_BACKUP_DIR, "_db")
+        os.makedirs(d, exist_ok=True)
+        return bool(_backup_db_safely(d, keep_days=hub_get("db_keep_days")))
+    except Exception as e:
+        log_exception("db_backup_now", e)
+        return False
+
+
+CODE_LOCK_NS = ("otp", "sotp")
+CODE_LOCK_META = tuple(f"{ns}_{s}" for ns in CODE_LOCK_NS for s in ("lock_until", "fails", "lock_level"))
+
+
+def code_locks_status():
+    return {ns: otp_lock_remaining(ns) for ns in CODE_LOCK_NS}
+
+
+def code_locks_clear():
+    """9.11: يصفّر قفل كود اليدوي + كود المشرف البديل + قفل محاولات الدخول (مشرف/موظف). الأكواد المستعملة زي ما هي."""
+    try:
+        with _OTP_LOCK:
+            conn = _otp_db()
+            try:
+                for k in CODE_LOCK_META:
+                    _otp_meta_set(conn, k, "0")
+                conn.commit()
+            finally:
+                conn.close()
+        gate_register_success("sup")
+        gate_register_success("emp")
+        return True
+    except Exception as e:
+        log_exception("code_locks_clear", e)
+        return False
+
+
+def db_restore_candidates():
+    """9.3: النسخ الاحتياطية السليمة + المرايا (الأحدث الأول)."""
+    out = list(db_backup_candidates())
+    seen = {os.path.normcase(p) for p, _l in out}
+    mir = [VAULT_MIRROR_FILE] + sorted(glob.glob(os.path.join(VAULT_MIRROR_DIR, "vault_*.db")), reverse=True)
+    for pth in mir:
+        if not os.path.isfile(pth) or os.path.normcase(pth) in seen:
+            continue
+        ok, _d = db_quick_ok(pth)
+        if not ok:
+            continue
+        try:
+            mt = datetime.datetime.fromtimestamp(os.path.getmtime(pth)).strftime("%d-%m-%Y %H:%M")
+        except OSError:
+            mt = "?"
+        out.append((pth, T2("المرايا", "Mirror") + f" {os.path.basename(pth)} — {mt}"))
+    return out
+
+
+# ---------- منطقة الخطر: حماية موحّدة ----------
+DANGER_KEEP = 5
+
+
+def danger_check(sup_kind, pw):
+    """(True، \"\") أو (False، السبب). كود المشرف البديل مقفول؛ باسورد المشرف الأساسي بنفس قفل المحاولات."""
+    if sup_kind != "main":
+        return False, T2("منطقة الخطر مقفولة في دخول المشرف بكود — ادخل بباسورد المشرف الأساسي",
+                         "Danger zone is locked for a code login — log in with the main supervisor password")
+    rem = sup_lock_remaining()
+    if rem > 0:
+        return False, T2(f"مقفول مؤقتًا. حاول بعد {rem} ثانية.", f"Locked. Try again in {rem}s.")
+    if not (pw or "").strip():
+        return False, T2("اكتب باسورد المشرف", "Enter the supervisor password")
+    if not is_supervisor_password(pw):
+        sup_register_fail()
+        return False, T2("باسورد المشرف غلط", "Wrong supervisor password")
+    sup_register_success()
+    return True, ""
+
+
+def danger_backup(tag):
+    """نسخة قبل أي بند خطر: القاعدة (sqlite backup) + config.json في .a2r_sys. بيرجّع المسار أو بيرمي Exception."""
+    os.makedirs(WIPE_COPY_DIR, exist_ok=True)
+    _hide_path(WIPE_COPY_DIR)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = re.sub(r"[^a-z0-9_]", "", str(tag).lower())[:20] or "x"
+    dst = os.path.join(WIPE_COPY_DIR, f"danger_{tag}_{stamp}.db")
+    if os.path.isfile(DB_FILE):
+        _vault_copy(DB_FILE, dst)
+        ok, det = db_quick_ok(dst)
+        if not ok:
+            raise RuntimeError("backup check failed: " + str(det))
+    else:
+        with open(dst, "wb"):
+            pass
+    if os.path.isfile(CONFIG_FILE):
+        shutil.copy2(CONFIG_FILE, dst[:-3] + ".config.json")
+    olds = sorted(glob.glob(os.path.join(WIPE_COPY_DIR, "danger_*.db")))
+    for fp in olds[:-DANGER_KEEP]:
+        for x in (fp, fp[:-3] + ".config.json"):
+            try:
+                if os.path.exists(x): os.remove(x)
+            except OSError as _e: _log_silent("danger_backup_prune", _e)
+    return dst
+
+
+def danger_log(item, actor, result):
+    """سطر في السجل من غير أي باسورد/كود."""
+    try:
+        logging.warning("[danger] %s | by %s | %s", item, actor or "-", result)
+    except Exception as _e:
+        _log_silent("danger_log", _e)
+
+
+def danger_run(item, sup_kind, pw, actor, action, tag="x", backup=True):
+    """الحماية كلها في مكان واحد: باسورد أساسي ← نسخة (لو فشلت مفيش تنفيذ) ← تنفيذ ← سطر سجل.
+    action() بترجع (True/False، رسالة). النتيجة (True/False، رسالة)."""
+    ok, why = danger_check(sup_kind, pw)
+    if not ok:
+        if sup_kind == "main":
+            danger_log(item, actor, "refused: " + ("locked" if "مقفول" in why else "password"))
+        else:
+            danger_log(item, actor, "refused: code session")
+        return False, why
+    if backup:
+        try:
+            danger_backup(tag)
+        except Exception as e:
+            log_exception("danger_backup", e)
+            danger_log(item, actor, "aborted: backup failed")
+            return False, T2("النسخة الاحتياطية قبل التنفيذ فشلت — ماتنفّذش حاجة.", "Safety backup failed — nothing was done.")
+    try:
+        res = action()
+        ok2, msg = (res if isinstance(res, tuple) else (bool(res), ""))
+    except Exception as e:
+        log_exception("danger_action:" + str(tag), e)
+        ok2, msg = False, T2("حصل خطأ — شوف app_log.txt", "Error — see app_log.txt")
+    danger_log(item, actor, "done" if ok2 else "failed")
+    return ok2, msg
+
+
+# ---------- 🧨 المسح الكامل (9.2 / القسم 10) ----------
+FULL_RESET_WORD = "امسح"
+FULL_RESET_COUNTDOWN = 10
+RESET_ZIP_DIRNAME = "A2R_Reset_Backups"
+FULL_RESET_FLAG_KEY = "full_reset_at"
+FULL_RESET_KEEP_META = ("otp_v2_only",) + CODE_LOCK_META
+_RESET_STATE = {"busy": False}
+
+
+def reset_zip_dir():
+    return os.path.join(os.getenv("USERPROFILE") or os.path.expanduser("~"), RESET_ZIP_DIRNAME)
+
+
+def full_reset_lists():
+    """القوايم اللي بتظهر في الشاشة بالظبط: (هيتمسح، هيفضل، مع الخانة كمان)."""
+    erase = [
+        "قاعدة البيانات كلها (السجلات، القراءات، المستني، الفهرس، الإلغاءات، اليدوي، حسابات الموظفين، رقم الجهاز، التنبيهات)",
+        "نسخ القاعدة المؤرخة في .archive_backup\\_db",
+        "مرايا القاعدة (vault_mirror) — عشان مايرجعش منها حاجة",
+        "النسخ المخفية في .a2r_sys",
+        "إعدادات البرنامج على الجهاز (config.json)",
+        "الخطوط والملفات المؤقتة",
+        "السجل (app_log.txt) وملف parse_debug",
+        "تقارير اليوم في Documents\\A2R_Reports (Insurance_Report والملخص) وإيصال التصوير Copy_Slip",
+    ]
+    keep = [
+        "سجل الأكواد اللي اتستخدمت أو اتحرقت (يدوي ومشرف بديل) + علامة الأكواد في الريجستري والمرايا — عشان الأكواد القديمة ماترجعش تشتغل",
+        "الإيصالات في فولدر الإيصالات وفولدر الأرشيف ونسخته الاحتياطية (من غير _db)",
+        "ملفات إضافة كروم (بتتكتب تاني على طول — اعمل ↻ في كروم)",
+        "البرنامج نفسه، والتشغيل مع الويندوز، وتخزين الإضافة جوه كروم، والباسوردات اللي في البرنامج",
+        "⚠️ بعد المسح الإلغاءات واليدوي كسجلات بيروحوا: لو يوم قديم اتعاد بناؤه، الملغي هيرجع يتحسب في إجماليه",
+    ]
+    extra = [
+        "مع «امسح الإيصالات والأرشيف كمان»: فولدر الأرشيف كله، ومحتوى .archive_backup، والإيصالات اللي البرنامج يعرفها بس "
+        "(بوابة/يدوي/Samary/Details/Insurance_Report/يدوي_وملغي/_cropped) — أي PDF تاني في الفولدر مابيتلمسش",
+    ]
+    return erase, keep, extra
+
+
+def _rm(p, failed):
+    try:
+        if os.path.isdir(p) and not os.path.islink(p):
+            def _onerr(fn, path, _exc):
+                try:
+                    os.chmod(path, 0o666)
+                    fn(path)
+                except Exception:
+                    failed.append(path)
+            shutil.rmtree(p, onerror=_onerr)
+            return 1
+        if os.path.lexists(p):
+            try:
+                os.remove(p)
+            except PermissionError:
+                os.chmod(p, 0o666)
+                os.remove(p)
+            return 1
+    except Exception as e:
+        failed.append(p)
+        _log_silent("full_reset_rm", e)
+    return 0
+
+
+def _indexed_receipt_paths():
+    try:
+        conn = sqlite3.connect(DB_FILE, timeout=10)
+        try:
+            return {os.path.normcase(r[0]) for r in conn.execute("SELECT path FROM archive_index WHERE is_receipt = 1")}
+        finally:
+            conn.close()
+    except Exception:
+        return set()
+
+
+def is_known_receipt_file(path, indexed=None):
+    """ملف البرنامج يعرفه: إيصال بوابة/يدوي (بالاسم أو علامة اليدوي أو نص الإيصال أو الفهرس)، أو ملف من ملفات البرنامج
+    (Samary/Details/Insurance_Report/يدوي_وملغي/_cropped/.a2r_day). أي PDF تاني ← False (مابيتمسحش)."""
+    name = os.path.basename(path)
+    fl = name.lower()
+    if name.startswith(("Samary_", "Details_", "Insurance_Report_", DAYREC_PREFIX, ".a2r_day_")):
+        return True
+    if fl.endswith("_cropped.pdf"):
+        return True
+    base = clean_download_filename(name.lstrip("_"))
+    if fl.endswith(".pdf"):
+        if base.lower().startswith("quote_receipt_") or MANUAL_NAME_RE.match(base) or MANUAL_NAME_RE.match(name):
+            return True
+        if indexed and os.path.normcase(path) in indexed:
+            return True
+        try:
+            if os.path.getsize(path) <= 5_000_000:
+                if is_a2r_manual_pdf(path):
+                    return True
+                if is_receipt_text(run_pdftotext(path)):
+                    return True
+        except Exception as _e:
+            _log_silent("known_receipt_pdf", _e)
+        return False
+    if fl.endswith(".txt") and name not in ("Copy_Slip.txt",):
+        try:
+            if os.path.getsize(path) <= 64_000:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    return is_receipt_text(fh.read())
+        except Exception as _e:
+            _log_silent("known_receipt_txt", _e)
+    return False
+
+
+def full_reset_receipt_targets(receipt_dirs, indexed=None):
+    """(ملفات، فولدرات) هتتمسح مع الخانة. فولدر الأرشيف بتاع البرنامج كله + محتوى .archive_backup (من غير الإضافة)
+    + الملفات المعروفة في أول مستوى من فولدر الإيصالات. عمرها ما بتنزل جوه فولدرات تانية في Downloads."""
+    files, dirs = [], []
+    seen = set()
+    for d in receipt_dirs or []:
+        if not d or not os.path.isdir(d):
+            continue
+        key = os.path.normcase(os.path.abspath(d))
+        if key in seen:
+            continue
+        seen.add(key)
+        ar = os.path.join(d, ARCHIVE_DIRNAME)
+        if os.path.isdir(ar):
+            dirs.append(ar)
+        try:
+            names = os.listdir(d)
+        except OSError:
+            names = []
+        for n in names:
+            fp = os.path.join(d, n)
+            if os.path.isfile(fp) and is_known_receipt_file(fp, indexed):
+                files.append(fp)
+    if os.path.isdir(ARCHIVE_BACKUP_DIR):
+        for n in os.listdir(ARCHIVE_BACKUP_DIR):
+            fp = os.path.join(ARCHIVE_BACKUP_DIR, n)
+            if os.path.normcase(fp) == os.path.normcase(CHROME_EXT_DIR):
+                continue
+            (dirs if os.path.isdir(fp) else files).append(fp)
+    return files, dirs
+
+
+def full_reset_zip(now=None, dest_dir=None):
+    """الـ ZIP الأخير برّه فولدرات البرنامج: القاعدة + config.json + السجل (مفيش إيصالات). بيرجّع المسار أو بيرمي Exception."""
+    import zipfile
+    now = now or datetime.datetime.now()
+    dest_dir = dest_dir or reset_zip_dir()
+    os.makedirs(dest_dir, exist_ok=True)
+    base = os.path.join(dest_dir, "A2R_reset_" + now.strftime("%Y%m%d_%H%M"))
+    dst, i = base + ".zip", 2
+    while os.path.exists(dst):
+        dst = f"{base}_{i}.zip"; i += 1
+    tmp_db = os.path.join(dest_dir, ".a2r_reset_db.tmp")
+    tmp = dst + ".tmp"
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            if os.path.isfile(DB_FILE):
+                _vault_copy(DB_FILE, tmp_db)
+                zf.write(tmp_db, "a2r_vault.db")
+            if os.path.isfile(CONFIG_FILE):
+                zf.write(CONFIG_FILE, "config.json")
+            for x in ("", ".1", ".2", ".3"):
+                _zip_add(zf, LOG_FILE + x, "app_log.txt" + x)
+            zf.writestr("about.txt", f"A2R SYSTEM {APP_VERSION} full reset backup {now.strftime('%Y-%m-%d %H:%M')}\n")
+        with zipfile.ZipFile(tmp) as zf:
+            if zf.testzip() is not None:
+                raise RuntimeError("zip test failed")
+        os.replace(tmp, dst)
+        return dst
+    finally:
+        for x in (tmp_db, tmp):
+            try:
+                if os.path.exists(x): os.remove(x)
+            except OSError:
+                pass
+
+
+def _full_reset_read_codes():
+    rows, meta = [], {}
+    if not os.path.isfile(DB_FILE):
+        return rows, meta
+    conn = sqlite3.connect(DB_FILE, timeout=15)
+    try:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "otp_req" in names:
+            rows = conn.execute("SELECT code, ts, state, file_name, used_at FROM otp_req WHERE state IN ('used','skip')").fetchall()
+        if "system_meta" in names:
+            q = ",".join("?" * len(FULL_RESET_KEEP_META))
+            meta = dict(conn.execute(f"SELECT meta_key, meta_value FROM system_meta WHERE meta_key IN ({q})",
+                                     FULL_RESET_KEEP_META).fetchall())
+    finally:
+        conn.close()
+    return rows, meta
+
+
+def full_reset_program(wipe_receipts=False, make_zip=True, receipt_dirs=None, zip_dir=None, now=None):
+    """🧨 المسح الكامل. (True، رسالة، تفاصيل) أو (False، السبب، تفاصيل). لو الـ ZIP متعلّم وفشل ← مفيش مسح خالص.
+    بيفضل بس: سجل الأكواد المستعملة/المحروقة + otp_v2_only + أقفال الأكواد (في القاعدة الجديدة) وعلامة الأكواد otp_hw
+    في config.json والريجستري و vault_mirror\\otp_hw.json."""
+    now = now or datetime.datetime.now()
+    info = {"zip": "", "failed": [], "deleted": 0, "receipts": 0}
+    if _RESET_STATE["busy"]:
+        return False, T2("المسح شغال بالفعل", "Already running"), info
+    _RESET_STATE["busy"] = True
+    try:
+        # 1) ZIP أخير (قبل أي مسح)
+        if make_zip:
+            try:
+                info["zip"] = full_reset_zip(now, zip_dir)
+            except Exception as e:
+                log_exception("full_reset_zip", e)
+                return False, T2("نسخة الـ ZIP الأخيرة فشلت — ماتمسحش حاجة.", "Final ZIP failed — nothing was erased."), info
+        # 2) اللي هيفضل: سجل الأكواد + علامة الأكواد
+        try:
+            codes, meta = _full_reset_read_codes()
+        except Exception as e:
+            log_exception("full_reset_codes", e)
+            codes, meta = [], {}
+        hw = otp_hw_read(refresh=True)
+        try:
+            otp_hw_sync()          # الأكبر من القاعدة والأماكن كلها ← في الأماكن كلها قبل ما القاعدة تتمسح
+            hw = _otp_hw_merge(hw, otp_hw_read(refresh=True))
+        except Exception as _e:
+            _log_silent("full_reset_hw", _e)
+        targets = ([], [])
+        if wipe_receipts:
+            targets = full_reset_receipt_targets(receipt_dirs or [DEFAULT_RECEIPTS_DIR], _indexed_receipt_paths())
+        try:
+            logging.warning("[danger] FULL RESET starting (receipts=%s, zip=%s)", bool(wipe_receipts), bool(info["zip"]))
+        except Exception:
+            pass
+        failed = info["failed"]
+        n = 0
+        # 3) المرايا الأول (عشان القاعدة مايترجعش منها) — otp_hw.json بيفضل
+        with _VAULT_LOCK:
+            _VAULT_STATE["busy"] = True
+            try:
+                t = _VAULT_STATE.get("timer")
+                if t:
+                    t.cancel(); _VAULT_STATE["timer"] = None
+            except Exception:
+                pass
+            if os.path.isdir(VAULT_MIRROR_DIR):
+                for f in os.listdir(VAULT_MIRROR_DIR):
+                    if f == os.path.basename(OTP_HW_FILE):
+                        continue
+                    n += _rm(os.path.join(VAULT_MIRROR_DIR, f), failed)
+            # 4) القاعدة + نسخها
+            dbdir, dbname = os.path.dirname(DB_FILE), os.path.basename(DB_FILE)
+            try:
+                for f in os.listdir(dbdir):
+                    if f == dbname or f.startswith(dbname + "-") or f.startswith(dbname + "."):
+                        n += _rm(os.path.join(dbdir, f), failed)
+            except OSError:
+                pass
+            n += _rm(os.path.join(ARCHIVE_BACKUP_DIR, "_db"), failed)
+            n += _rm(WIPE_COPY_DIR, failed)
+            # 5) القاعدة الجديدة + سجل الأكواد بس
+            init_local_database()
+            try:
+                conn = sqlite3.connect(DB_FILE, timeout=15)
+                try:
+                    conn.execute("CREATE TABLE IF NOT EXISTS otp_req (code TEXT PRIMARY KEY, ts REAL, state TEXT, file_name TEXT, used_at REAL)")
+                    conn.executemany("INSERT OR REPLACE INTO otp_req (code, ts, state, file_name, used_at) VALUES (?,?,?,?,?)", codes)
+                    conn.executemany("INSERT OR REPLACE INTO system_meta (meta_key, meta_value) VALUES (?, ?)", list(meta.items()))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as e:
+                log_exception("full_reset_keep_codes", e)
+                failed.append("otp_req")
+            _VAULT_STATE["busy"] = False
+            _VAULT_STATE["last"] = time.time()
+        # 6) الإعدادات (config.json) — بيفضل otp_hw + علامة المسح الكامل (أول سطر في السجل الجديد)
+        for x in (CONFIG_FILE, CONFIG_FILE + ".tmp"):
+            n += _rm(x, failed)
+        _HUB_CACHE["d"] = None
+        _save_app_prefs(**{"otp_hw": _otp_hw_clean(hw), FULL_RESET_FLAG_KEY: now.strftime("%Y-%m-%d %H:%M")})
+        try:
+            _otp_hw_write_all(_otp_hw_merge(hw, otp_hw_read(refresh=True)))
+            otp_hw_sync()
+        except Exception as _e:
+            _log_silent("full_reset_hw2", _e)
+        # 7) الخطوط والمؤقت + تقارير/Copy_Slip/parse_debug في فولدر التقارير
+        n += _rm(os.path.join(APPDATA_DIR, "fonts"), failed)
+        n += _rm(PRINT_TEMP_DIR, failed)
+        n += _rm(os.path.join(tempfile.gettempdir(), "a2r_pos_console_ui"), failed)
+        try:
+            for f in os.listdir(DOCUMENTS_DIR):
+                fp = os.path.join(DOCUMENTS_DIR, f)
+                if not os.path.isfile(fp):
+                    continue
+                if _DOCS_DAY_RE.match(f) or f.startswith("Copy_Slip") or f == PARSE_DEBUG_FILE_NAME:
+                    n += _rm(fp, failed)
+        except OSError:
+            pass
+        # 8) الإيصالات والأرشيف (لو الخانة متعلّمة) — المعروف بس
+        if wipe_receipts:
+            fl_, dl_ = targets
+            for p in fl_ + dl_:
+                info["receipts"] += _rm(p, failed)
+        # 9) الإضافة: لازم تفضل موجودة
+        ensure_chrome_extension_extracted()
+        # 10) الكاش في الذاكرة (البرنامج بيعيد تشغيل نفسه بعدها)
+        try:
+            load_void_map()
+        except Exception as _e: _log_silent("full_reset_void_reload", _e)
+        _PAY["loaded"] = False; _PAY["rows"] = {}
+        _TXN["loaded"] = False; _TXN.pop("vt", None)
+        for k in ("seen", "by_c", "by_m", "files"):
+            _TXN[k] = {}
+        # 11) السجل آخر حاجة (الملف مقفول عشان ويندوز يقدر يمسحه) — الجديد هيبدأ بسطر المسح الكامل بعد الفتح
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            try:
+                h.close(); root.removeHandler(h)
+            except Exception:
+                pass
+        for x in ("", ".1", ".2", ".3"):
+            n += _rm(LOG_FILE + x, failed)
+        root.addHandler(logging.NullHandler())
+        info["deleted"] = n
+        info["failed"] = [os.path.basename(str(p)) for p in failed][:20]
+        return True, "", info
+    finally:
+        _RESET_STATE["busy"] = False
+        try:
+            _VAULT_STATE["busy"] = False
+        except Exception:
+            pass
+
+
+try:
+    hub_apply_globals()
+except Exception as _e:
+    _log_silent("hub_apply_globals", _e)
+
 
 import sys as _a2r_sys
 core = ui = _a2r_sys.modules[__name__]   # ملف واحد: core و ui هما نفس الملف
@@ -10556,7 +14230,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QLine
                                QProgressBar, QFrame, QHBoxLayout, QVBoxLayout, QMessageBox, QFileDialog,
                                QInputDialog, QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView,
                                QMenu, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter, QDialog,
-                               QToolTip)
+                               QToolTip, QBoxLayout, QScrollArea)
 
 
 FONT_FAMILIES = ["Segoe UI", "Noto Sans Arabic", "Noto Sans", "Tahoma", "Arial"]
@@ -12294,6 +15968,8 @@ class simpledialog:
     @staticmethod
     def askstring(title="", prompt="", parent=None, **kw):
         dlg = QuietAsk(_parent_widget(parent), strip_emoji_title(str(title)), str(prompt))
+        if kw.get("show"):   # v119: باسورد ← نقط
+            dlg.e.setEchoMode(QLineEdit.Password)
         dlg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         return dlg.run()
 
@@ -12445,18 +16121,24 @@ class Window(QWidget, TkCompat):
 
     def show_centered(self, parent=None, w=None, h=None, focus=None):
         self.adjustSize()
+        par = parent if isinstance(parent, QWidget) and parent.isVisible() else None
         if w:
             # المقاس المطلوب، بس مش أصغر من اللي الكلام محتاجه (خط الويندوز أو تكبير الشاشة ممكن يكبّره)
             ms = self.minimumSizeHint()
-            sg = QGuiApplication.primaryScreen().availableGeometry()
+            # v119b (A16-17): الشاشة اللي الشباك هيظهر عليها (مش الأساسية دايمًا)
+            sg = ((par.screen() if par else None) or QGuiApplication.primaryScreen()).availableGeometry()
             ww = min(max(w, ms.width()), sg.width() - 16)
             hh = max(h or 0, self.sizeHint().height(), ms.height())
             if self.layout() is not None and self.layout().hasHeightForWidth():
                 hh = max(hh, self.layout().totalHeightForWidth(ww))
-            self.resize(ww, min(hh, sg.height() - 34))
+            avail = sg.height() - 34
+            if hh > avail and self._fit_in_scroll():
+                # v119b (A16-17): الشباك أطول من الشاشة (1366×768 بتكبير 125–150%) ← المحتوى جوه منطقة سكرول
+                # بدل ما الجزء التحتاني (زراير الحفظ/الطباعة) يطلع برا الشاشة. الشكل نفسه زي ما هو.
+                ww = min(ww + self.style().pixelMetric(QStyle.PM_ScrollBarExtent) + 2, sg.width() - 16)
+            self.resize(ww, min(hh, avail))
         if not self._resizable:
             self.setFixedSize(self.size())
-        par = parent if isinstance(parent, QWidget) and parent.isVisible() else None
         scr = (par.screen() if par else QGuiApplication.primaryScreen()).availableGeometry()
         ref = par.frameGeometry() if par else scr
         x = ref.center().x() - self.width() // 2
@@ -12473,6 +16155,51 @@ class Window(QWidget, TkCompat):
             # الموظف يكتب على طول من غير ما يدوس في الخانة (بنكرر عشان الويندوز أحياناً يتأخر في تفعيل الشباك)
             for ms in (0, 60, 200):
                 QTimer.singleShot(ms, lambda f=focus: self._give_focus(f))
+
+    def _fit_in_scroll(self):
+        """v119b (A16-17): نقل محتوى الشباك (QBoxLayout) جوه QScrollArea شفافة — بيحصل بس لما المحتوى أطول من
+        الشاشة. أي غلطة ← يرجع False والشباك يتعرض زي الأول."""
+        if getattr(self, "_fit_scrolled", False):
+            return True
+        old = self.layout()
+        if not isinstance(old, QBoxLayout) or old.count() == 0:
+            return False
+        try:
+            inner = QWidget()
+            inner.setObjectName("a2rFitIn")
+            nl = QBoxLayout(old.direction(), inner)
+            nl.setContentsMargins(old.contentsMargins())
+            nl.setSpacing(old.spacing())
+            taken = []
+            while old.count():
+                st = old.stretch(0)
+                taken.append((old.takeAt(0), st))
+            for it, st in taken:
+                wdg, sub, sp = it.widget(), it.layout(), it.spacerItem()
+                if wdg is not None:
+                    nl.addWidget(wdg, st, it.alignment())
+                elif sub is not None:
+                    nl.addLayout(sub, st)
+                elif sp is not None:
+                    nl.addItem(sp)
+                    nl.setStretch(nl.count() - 1, st)
+            old.setContentsMargins(0, 0, 0, 0)
+            old.setSpacing(0)
+            sa = QScrollArea()
+            sa.setObjectName("a2rFitSa")
+            sa.viewport().setObjectName("a2rFitVp")
+            sa.setStyleSheet("QScrollArea#a2rFitSa{background:transparent;border:none;}"
+                             "QWidget#a2rFitVp{background:transparent;}QWidget#a2rFitIn{background:transparent;}")
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.setWidgetResizable(True)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sa.setWidget(inner)
+            old.addWidget(sa)
+            self._fit_scrolled = True
+            return True
+        except Exception as ex:
+            core._log_silent("fit_in_scroll", ex)
+            return False
 
     def _text_fields(self):
         out = []
@@ -12532,6 +16259,8 @@ class Window(QWidget, TkCompat):
                 and not getattr(self, "_no_enter_default", False):
             fw = QApplication.focusWidget()
             if isinstance(fw, QPushButton) and fw.window() is self and fw.isEnabled():
+                if getattr(fw, "_role", "") in ("danger", "dangerfill", "tiledanger"):   # v119 (B10-3): Enter مابيدوسش الأحمر
+                    return
                 fw.click(); return
             own = getattr(fw, "_has_return", False)
             par = fw.parent() if fw is not None else None
@@ -12539,7 +16268,7 @@ class Window(QWidget, TkCompat):
                 own = True
             if not own and self._text_fields():
                 prim = [b for b in self.findChildren(Button)
-                        if b._role in ("primary", "dangerfill") and b.isVisibleTo(self) and b.isEnabled()]
+                        if b._role == "primary" and b.isVisibleTo(self) and b.isEnabled()]   # v119 (B10-3)
                 if len(prim) == 1:
                     prim[0].click(); return
         super().keyPressEvent(e)
@@ -12679,6 +16408,18 @@ class Tree(QTreeWidget, TkCompat):
             self._sel_cbs.append(fn)
         elif seq == "<Double-1>":
             self._dbl.append(fn)
+        elif seq == "<Return>":   # v119b phase 3 (C8): Enter على الصف المختار
+            if not hasattr(self, "_ret_cbs"):
+                self._ret_cbs = []
+            self._ret_cbs.append(fn)
+
+    def set_tip(self, iid, text):
+        """v119b phase 3 (C15): تلميح على صف (مثلاً «ملغي»: مين / إمتى / ليه)."""
+        it = self._items.get(str(iid))
+        if it is None:
+            return
+        for i in range(self.columnCount()):
+            it.setToolTip(i, text or "")
 
     def set_context_menu(self, fn):
         """fn(iid, global_pos) — كليك يمين على صف."""
@@ -12744,6 +16485,14 @@ class Tree(QTreeWidget, TkCompat):
     def keyPressEvent(self, e):
         if e.matches(QKeySequence.Copy):
             self.copy_cell()
+            e.accept()
+            return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and getattr(self, "_ret_cbs", None) and self.selection():
+            for fn in list(self._ret_cbs):
+                try:
+                    fn(_Ev(self))
+                except Exception as ex:
+                    core._log_silent("tree_return", ex)
             e.accept()
             return
         super().keyPressEvent(e)
@@ -12897,6 +16646,8 @@ class LoginGate(Window):
         self.lbl_err = Label("", size=8.5, color_key="bad", align=Qt.AlignCenter)
         cl.addWidget(self.lbl_err)
         btn_enter = Button(tr("btn_full_console"), command=self.check_pwd, role="primary", big=True)
+        self.btn_enter = btn_enter
+        self._checking = False
         cl.addWidget(btn_enter)
         # v118: دخول مشرف بكود لمرة واحدة (للجلسة دي بس) — باسورد المشرف الأساسي زي ما هو
         self.btn_sup_code = Button(T2("🔑 كود مشرف بديل", "🔑 Substitute supervisor code"), command=self.ask_sup_code, role="link")
@@ -12918,7 +16669,8 @@ class LoginGate(Window):
         e = Entry(placeholder="r8k3pw", justify="center"); e.setMinimumHeight(36)
         f = e.font(); f.setPointSizeF(13); e.setFont(f)
         lay.addWidget(e)
-        lay.addWidget(Label(T2("كود لمرة واحدة — بيفتح وضع المشرف لحد ما البرنامج يتقفل", "One-time code — supervisor mode until the program closes"),
+        lay.addWidget(Label(T2("كود لمرة واحدة — بيفتح وضع المشرف لحد 30 دقيقة من غير استخدام أو الرجوع للميني",
+                               "One-time code — supervisor mode until 30 idle minutes or back to mini"),
                             size=8.2, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True))
         msg = Label("", size=8.2); msg.set_color_key("bad"); lay.addWidget(msg)
 
@@ -12926,10 +16678,10 @@ class LoginGate(Window):
             ok, m = sup_code_login(e.get())
             if not ok:
                 msg.configure(text=m); e.selectAll(); return
-            sup_register_success()
             win.destroy()
             self.destroy()
-            self.on_success(is_supervisor=True)
+            # v119 (B1): جلسة «code» (30 دقيقة) — وكود المشرف البديل مش بيصفّر قفل باسورد المشرف
+            self.on_success(is_supervisor=True, sup_kind="code", sup_label=getattr(sup_code_login, "last_label", ""))
         e.bind("<Return>", go)
         lay.addLayout(hbox(Button(T2("دخول", "Enter"), command=go, role="primary", big=True),
                            Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True), spacing=8))
@@ -12946,25 +16698,54 @@ class LoginGate(Window):
             self.pwd_visible = True
 
     def check_pwd(self):
-        # نفس منطق الكونسول بالظبط (القفل المؤقت + هاش المشرف + هاشات الموظفين)
-        rem = sup_lock_remaining()
-        if rem > 0:
+        # v119 (B5): القرار في login_gate_decide — عدّادين محفوظين (مشرف/موظف)، والخانة الفاضية مابتتحسبش
+        # v119b (A8): الحساب (PBKDF2 + القاعدة) في الخلفية والزرار والخانة مقفولين لحد ما يخلص — أي Enter
+        # يتداس في النص بيتجاهل (كان بيستنى ويتحسب محاولة غلط ويقفل دخول المشرف على جهاز بطيء)
+        if getattr(self, "_checking", False):
+            return
+        val = self.e_pwd.get().strip().lower()
+        if not val:
+            return
+        self._checking = True
+        try:
+            self.btn_enter.configure(state="disabled"); self.e_pwd.setReadOnly(True)
+        except Exception as _e: _log_silent("check_pwd#lock", _e)
+
+        def _bg():
+            try:
+                out = login_gate_decide(val)
+            except Exception as e_:
+                log_exception("login_gate_decide", e_)
+                out = ("bad", 0)
+            try:
+                self.parent_app.run_on_main(lambda: self._check_done(val, *out))
+            except Exception as e_:
+                _log_silent("check_pwd#post", e_)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _check_done(self, val, res, rem):
+        self._checking = False
+        try:
+            if not self.winfo_exists():
+                return
+            self.btn_enter.configure(state="normal"); self.e_pwd.setReadOnly(False)
+        except Exception as _e: _log_silent("check_pwd#unlock", _e)
+        if res == "empty":
+            return
+        if res == "locked":
             self.lbl_err.configure(text=T2(f"مقفول مؤقتًا. حاول بعد {rem} ثانية.", f"Locked. Try again in {rem}s."))
             self.e_pwd.delete(0, 'end')
             return
-        val = self.e_pwd.get().strip().lower()
-        h_val = hashlib.sha256(val.encode('utf-8')).hexdigest()
-        if is_supervisor_password(val):
-            sup_register_success()
+        if res == "sup":
             self.destroy()
-            self.on_success(is_supervisor=True)
-        elif emp_password_check(val)[0]:
-            sup_register_success()
+            self.on_success(is_supervisor=True, sup_kind="main")
+        elif res == "emp":
             self.destroy()
+            _no = emp_password_no(val)
+            _lbl = (f"باسورد #{_no}، " if _no else "") + "دخول " + datetime.datetime.now().strftime("%H:%M")
             # v98: المستخدم اللي دخل بباسورد A2R بس (مش حساس لحالة الحروف) بيظهرله استلام الإيصالات من كروم
-            self.on_success(is_supervisor=False, a2r_user=emp_password_check.last_a2r)
+            self.on_success(is_supervisor=False, a2r_user=emp_password_check.last_a2r, emp_label=_lbl)
         else:
-            sup_register_fail()
             self.lbl_err.configure(text=tr("access_denied"))
             self.e_pwd.delete(0, 'end')
             try: winsound.MessageBeep(winsound.MB_ICONHAND)
@@ -13225,12 +17006,29 @@ class OpsList(QListView):
         self.viewport().setCursor(Qt.PointingHandCursor)
 
     def set_rows(self, rows):
-        cur = self.currentIndex().row()
-        top = self.verticalScrollBar().value()
+        # v119b (A5): التحديد بيرجع على نفس الإيصال (بالمسار) مش على نفس رقم الصف — إيصال جديد فوق كان بيخلّي
+        # Enter/القايمة/«إلغاء» تشتغل على الإيصال اللي جنبه. والكارت المحدد بيفضل في نفس مكانه على الشاشة.
+        cur = self.currentIndex()
+        old_rows = self.model_.rows
+        sb = self.verticalScrollBar()
+        top = sb.value()
+        sel_path, off = None, None
+        if cur.isValid() and 0 <= cur.row() < len(old_rows):
+            sel_path = ops_row_path(old_rows[cur.row()])
+            off = self.visualRect(cur).top()
         self.model_.set_rows(rows)
-        if 0 <= cur < len(rows):
-            self.setCurrentIndex(self.model_.index(cur))
-        self.verticalScrollBar().setValue(top)
+        new_i = ops_reselect_index(sel_path, rows)
+        if new_i >= 0:
+            idx = self.model_.index(new_i)
+            self.setCurrentIndex(idx)
+            if off is not None:
+                sb.setValue(top)
+                sb.setValue(max(0, sb.value() + self.visualRect(idx).top() - off))
+                return
+        else:
+            self.clearSelection()
+            self.setCurrentIndex(QModelIndex())
+        sb.setValue(top)
 
     def _rec(self, idx):
         # من الموديل مباشرة: idx.data() بيرجّع نسخة من القاموس، والإلغاء لازم يتعمل على السجل نفسه
@@ -13480,6 +17278,53 @@ _INS_RE_THD = re.compile(r"\.(?=[0-9]{3}([^0-9]|$))")
 _INS_RE_JUNK = re.compile(r"[^0-9.]")
 _INS_RE_PF = re.compile(r"[0-9]+\.?[0-9]*|\.[0-9]+")
 INS_YEARS_TXT = ["من غير سنين", "سنة", "سنتين", "3 سنين"]
+
+
+# ===== v119b phase 3 (C9): الحاسبة بتفتكر آخر نوع ومدة (اختيارات بس — الأرقام والقواعد زي ما هي) =====
+INS_MEM_KEY = "ins_calc_last"
+
+
+def ins_mem_clean(d, n_types=None):
+    """بيرجّع {"type","fuel","y","m","t"} سليمة أو None (أي قيمة بايظة/قديمة ← الافتراضي)."""
+    if not isinstance(d, dict):
+        return None
+    n_types = len(INS_TYPES) if n_types is None else n_types
+    try:
+        out = {"type": int(d.get("type", 0)), "fuel": int(d.get("fuel", 0)), "y": int(d.get("y", 1)),
+               "m": int(d.get("m", 0)), "t": int(d.get("t", 0))}
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= out["type"] < n_types) or out["fuel"] not in (0, 1) or not (0 <= out["y"] < len(INS_YEARS_TXT)) \
+            or not (0 <= out["m"] < 12) or not (0 <= out["t"] < 12):
+        return None
+    return out
+
+
+def ins_mem_load():
+    try:
+        return ins_mem_clean(_read_app_config().get(INS_MEM_KEY))
+    except Exception as e:
+        _log_silent("ins_mem_load", e)
+        return None
+
+
+def ins_mem_save(d):
+    c = ins_mem_clean(d)
+    if c is None:
+        return False
+    try:
+        if _read_app_config().get(INS_MEM_KEY) == c:
+            return True
+    except Exception as _e:
+        _log_silent("ins_mem_save#read", _e)
+    return _save_app_prefs(**{INS_MEM_KEY: c})
+
+
+def ins_details_text(type_name, res):
+    """«📋 انسخ التفاصيل»: النوع • الشريحة • المدة • الإجمالي (من نتيجة ins_calc زي ما هي)."""
+    if not res or not res.get("ok"):
+        return ""
+    return f"{type_name} • {res.get('desc', '')} • " + T2("الإجمالي: ", "Total: ") + f"{res.get('total', '')} " + T2("ج", "EGP")
 
 
 def ins_num(v):
@@ -13736,6 +17581,10 @@ def ins_calc(s):
         res["note"] = "المركبات الكهربائية والكهرباء & وقود اللي بلوحات جمركية ليها نفس الأسعار."
     elif k != "tmp" and int(s.get("months", 0)) > 10:
         res["note"] = "لو المدة أكتر من 10 شهور لحد 12 شهر، القسط بيبقى قسط السنة كاملة (حسب الشيت)."
+    if s.get("zero") and not int(s.get("years", 0) or 0):
+        # v119b (A16-10): «زيرو» = السنين + شهر؛ مع شهور بس مكانش بيعمل حاجة من غير ما يقول
+        res["note"] = ((res.get("note") or "") + "\n" if res.get("note") else "") + \
+            "«زيرو» بيزوّد شهر على السنين بس — مع شهور من غير سنين مالوش تأثير. اختار سنة أو أكتر."
     return res
 
 
@@ -13973,7 +17822,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         _cfg = _read_app_config()
         _saved_lang = _cfg.get("lang")
-        self.current_lang = _saved_lang if _saved_lang in LANGUAGES else "en"
+        self.current_lang = _saved_lang if _saved_lang in LANGUAGES else "ar"   # v119b (A16-12): جهاز جديد = عربي
         core.CURRENT_LANG = self.current_lang
         self.current_theme_name = ui.theme_from_config(_cfg.get("theme"))
         if "sound_muted" in _cfg:
@@ -14042,16 +17891,19 @@ class MainWindow(QWidget, core.ConsoleLogic):
         threading.Thread(target=ensure_chrome_extension_extracted, daemon=True).start()
         self._bridge_server = start_local_chrome_bridge(self)
 
-        self.after(1500, lambda: self.start_thread() if (self.auto_sync_enabled and not self.is_processing) else None)
+        self.after(1500, lambda: self.start_thread(auto=True) if (self.auto_sync_enabled and not self.is_processing) else None)
         self._refresh_mini_archive_label()
         self._archive_tick_started = True
         self.after(2500, self.auto_archive_on_login)
-        self.after(600000, self._archive_tick)
+        self.after(hub_archive_ms(), self._archive_tick)
         # «آخر العمليات» بتتحدث لوحدها لما سجلات اليوم تتغير (فحص / إلغاء / استرجاع)
         self._ops_sig = None
         self._ops_timer = QTimer(self)
         self._ops_timer.timeout.connect(self._refresh_ops)
         self._ops_timer.start(700)
+        self.emp_session_label = ""
+        self.after(15000, self._sup_tick)   # v119 (B1): خمول/نص الليل بيقفلوا وضع المشرف
+        self._startup_closed_note()          # v119b phase 3 (C14)
 
     # ---------- واجهة Tk اللي الدوال المنقولة بتستخدمها ----------
     def after(self, ms, fn):
@@ -14135,7 +17987,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             a_cons = QAction(tr("tray_console"), m)
             a_cons.triggered.connect(lambda: self.run_on_main(self.request_full_console_from_tray))
             a_exit = QAction(tr("tray_exit"), m)
-            a_exit.triggered.connect(lambda: self.quit_app_completely())
+            a_exit.triggered.connect(lambda: self.run_on_main(self.confirm_quit_from_tray))   # v119 (B9)
             m.addAction(a_open)
             m.addAction(a_cons)
             m.addSeparator()
@@ -14169,6 +18021,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def hide_to_system_tray(self):
         self._cancel_auto_minimize()
+        self.end_sup_session("close")   # v119 (B1): X بيقفل وضع المشرف
         if self.tray_icon is None:
             self._init_tray_icon()
         if self.tray_icon is None:
@@ -14178,6 +18031,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def show_from_system_tray(self, icon=None, item=None):
         def _restore():
+            # v119 (B1): لو كان مشرف والجلسة خلصت ← _on_sup_session_end حوّل للميني؛ الرجوع للكاملة = دخول تاني
             if self.is_mini_mode:
                 self.switch_to_mini_view()
             else:
@@ -14190,8 +18044,71 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.lift()
         self.request_full_console()
 
+    def confirm_quit_from_tray(self):
+        """v119 (B9): «خروج» من الصينية ← تأكيد بس (من غير باسورد) + سطر في السجل."""
+        try:
+            ok = messagebox.askyesno(T2("خروج من البرنامج", "Exit program"),
+                                     T2("البرنامج هيقفل خالص والإيصالات مش هتتطبع لحد ما يتفتح تاني. تخرج؟",
+                                        "The program will close completely and receipts will not print until it is opened again. Exit?"),
+                                     icon="warning", default="no")
+        except Exception as _e:
+            _log_silent("confirm_quit_from_tray", _e)
+            ok = False
+        try: logging.warning("Tray exit %s by %s", "CONFIRMED" if ok else "cancelled", session_actor_label(self))
+        except Exception as _e: _log_silent("confirm_quit_log", _e)
+        if ok:
+            self.quit_app_completely()
+
+    def changeEvent(self, e):
+        # v119 (B1): أي تصغير (يدوي أو التصغير التلقائي) بيقفل وضع المشرف
+        try:
+            if e.type() == QEvent.WindowStateChange and self.isMinimized():
+                self.end_sup_session("minimize")
+        except Exception as _e: _log_silent("changeEvent#sup", _e)
+        super().changeEvent(e)
+
+    def _startup_closed_note(self):
+        """v119b phase 3 (C14): البرنامج كان مقفول قد إيه ← سطر في اللوج دايمًا + إشعار صغير لو ≥ 30 دقيقة في نفس اليوم."""
+        try:
+            last = alive_read()
+            gap, note = closed_gap(last)
+            if last and gap > 60:
+                logging.warning("Program was closed from %s to %s (%d min)",
+                                datetime.datetime.fromtimestamp(last).strftime("%d-%m-%Y %H:%M"),
+                                datetime.datetime.now().strftime("%d-%m-%Y %H:%M"), gap // 60)
+            alive_touch(force=True)
+            if note:
+                QTimer.singleShot(5000, lambda n=note: self._tray_notify(n, "A2R SYSTEM"))
+        except Exception as e:
+            _log_silent("startup_closed_note", e)
+
+    def moveEvent(self, e):
+        # v119b phase 3 (C14): الميني بتفتكر مكانها (بيتحفظ بعد ما الحركة تقف)
+        super().moveEvent(e)
+        try:
+            if self.is_mini_mode and self.isVisible() and not self.isMinimized() and not getattr(self, "_placing", False):
+                t_ = getattr(self, "_mini_pos_timer", None)
+                if t_ is None:
+                    t_ = self._mini_pos_timer = QTimer(self)
+                    t_.setSingleShot(True)
+                    t_.timeout.connect(self._save_mini_pos)
+                t_.start(1500)
+        except Exception as _e: _log_silent("moveEvent#mini", _e)
+
+    def _save_mini_pos(self):
+        try:
+            if not self.is_mini_mode or self.isMinimized():
+                return
+            pos = [int(self.x()), int(self.y())]
+            if _read_app_config().get(MINI_POS_KEY) != pos:
+                _save_app_prefs(**{MINI_POS_KEY: pos})
+        except Exception as _e: _log_silent("save_mini_pos", _e)
+
     def quit_app_completely(self, icon=None, item=None):
+        try: alive_touch(force=True)   # v119b phase 3 (C14)
+        except Exception as _e: _log_silent("quit_alive", _e)
         self._cancel_auto_minimize()
+        self.end_sup_session("quit")
         if getattr(self, "_bridge_server", None):
             try: self._bridge_server.shutdown()
             except Exception as _e: _log_silent("quit_bridge", _e)
@@ -14219,7 +18136,21 @@ class MainWindow(QWidget, core.ConsoleLogic):
         w = min(max(w, ms.width()), scr.width() - 16)
         h = min(max(h, ms.height()), scr.height() - 34)
         self.setFixedSize(w, h)
-        self.move(scr.left() + (scr.width() - w) // 2, scr.top() + (scr.height() - h) // 2)
+        self._placing = True
+        try:
+            pos = None
+            if self.is_mini_mode:   # v119b phase 3 (C14): الميني ترجع لآخر مكان (لو لسه جوه شاشة)
+                try:
+                    _scr = [(g.left(), g.top(), g.right(), g.bottom())
+                            for g in (s_.availableGeometry() for s_ in QGuiApplication.screens())]
+                    pos = mini_pos_ok(_read_app_config().get(MINI_POS_KEY), _scr, w, h)
+                except Exception as _e: _log_silent("_place#mini_pos", _e)
+            if pos:
+                self.move(pos[0], pos[1])
+            else:
+                self.move(scr.left() + (scr.width() - w) // 2, scr.top() + (scr.height() - h) // 2)
+        finally:
+            QTimer.singleShot(0, lambda: setattr(self, "_placing", False))
         self._fit_defaults()
 
     def _set_density(self, compact):
@@ -14248,7 +18179,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def _rail_buttons(self):
         return (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc, self.btn_excel, self.btn_print_slip,
-                self.btn_archive_downloads)
+                self.btn_archive_downloads, self.btn_settings_hub)
 
     def _dock_logo(self, rail):
         if rail:
@@ -14263,6 +18194,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self._paint_logo()
 
     def switch_to_mini_view(self, show=True):
+        self.end_sup_session("mini")   # v119 (B1): الرجوع للميني بيقفل وضع المشرف
         self.is_mini_mode = True
         self.body_full.hide()
         self.b_bar.hide()
@@ -14271,6 +18203,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self._dock_chrome(full=False)
         self.body_mini.show()
         self._refresh_mini_archive_label()
+        self._sup_ui_refresh()
         self._place(MINI_W, MINI_H)
         if not show:
             return
@@ -14286,6 +18219,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self._dock_chrome(full=True)
         self.b_bar.show()
         self.body_full.show()
+        self._sup_ui_refresh()
         self._place(FULL_W, FULL_H)
         self.showNormal()
         self.lift()
@@ -14296,8 +18230,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                             ("F3", lambda: self.print_slip()), ("F4", lambda: self.open_cash_counter())):
                 sc = QShortcut(QKeySequence(seq), self)
                 sc.setContext(Qt.WindowShortcut)
-                sc.activated.connect(fn)
-        self._schedule_auto_minimize(30000)
+                # v119 (B1): الاختصارات في الشاشة الكاملة بس، وopen_manual بيقرا الدور الحالي وقتها
+                sc.activated.connect(lambda fn=fn: fn() if not self.is_mini_mode else None)
+        self._schedule_auto_minimize(hub_auto_min_ms())
 
     # ---------- بناء الشاشة ----------
     # الشكل الزجاجي (round3): شريط جانبي (العرض / التقارير / الطباعة + اللغة والصوت)، إجمالي كبير مع دايرة
@@ -14351,6 +18286,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.btn_ins_calc = StackButton("", command=self.open_ins_calc)   # v111: حاسبة التأمين — للكل (موظف ومشرف)
         self.btn_pdf_export = StackButton("", command=self.export_pdf_summary, role="tileaccent")
         self.btn_excel = StackButton("", command=self.open_excel)
+        self.btn_settings_hub = StackButton("", command=self.open_settings_hub)   # v119b phase 4: للمشرف بس
         self.btn_print_slip = StackButton("", command=self.print_slip)
         # «أرشفة» (كان كارت في صف الأوامر) + مفتاحين المزامنة والطباعة الفورية (كانوا في كارت المسار):
         # نفس الكائنات ونفس الأوامر ونفس الحفظ — المكان بس اللي اتغير (طلب أحمد 19:01)
@@ -14372,10 +18308,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.sw_ingest.deselect()
         self.f_ingest = RailToggle(self.sw_ingest, self.lbl_sw_ingest)
         for b in (self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc, self.btn_excel, self.btn_print_slip,
-                  self.btn_archive_downloads):
+                  self.btn_archive_downloads, self.btn_settings_hub):
             f = b.font(); f.setPointSizeF(7.2); b.setFont(f)
         _mk_group("العرض", "View", [self.btn_view_rec, self.btn_arch_full, self.btn_chrome, self.btn_ins_calc])
-        _mk_group("التقارير", "Reports", [self.btn_excel])
+        _mk_group("التقارير", "Reports", [self.btn_excel, self.btn_settings_hub])
         self._cap_reports = self._bar_captions[-1][0]   # بيستخبى لو الإكسيل مستخبي (مش مشرف)
         _mk_group("الطباعة", "Print", [self.btn_print_slip])
         _mk_group("الجهاز", "Device", [self.btn_archive_downloads, self.tg_autosync, self.tg_autoprint, self.f_ingest])
@@ -14385,6 +18321,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         # النسخة دي: زر سجل الأرشيف والإكسيل للمشرف، وبوابة المرور بعد الدخول (unlock_full_console)
         self.btn_arch_full.hide()
         self.btn_excel.hide()
+        self.btn_settings_hub.hide()
         self.btn_chrome.hide()
         self._rail_l.addWidget(self.b_bar)
         self._rail_l.addStretch(1)
@@ -14419,6 +18356,15 @@ class MainWindow(QWidget, core.ConsoleLogic):
         rl.addWidget(self.badge_role)
         self.f_role_btn.setFixedHeight(24)
         hl.addWidget(self.f_role_btn)
+        # v119 (B1): «وضع المشرف شغال» — نفس شكل شارة الدور، بيظهر بس وجلسة المشرف شغالة
+        self.f_sup_chip = RoleBadge()
+        _scl = QHBoxLayout(self.f_sup_chip)
+        _scl.setContentsMargins(9, 1, 9, 1)
+        self.lbl_sup_chip = Label("", size=7.5, color_key="warn")
+        _scl.addWidget(self.lbl_sup_chip)
+        self.f_sup_chip.setFixedHeight(24)
+        self.f_sup_chip.hide()
+        hl.addWidget(self.f_sup_chip)
         self.clock_pill = QFrame()
         self.clock_pill.setObjectName("Pill")
         cpl = QHBoxLayout(self.clock_pill)
@@ -14445,6 +18391,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
         # v101: «الافتراضي» — بيرجّع الصوت والشكل واللغة للأصل (بعد تأكيد). مش بيلمس أي بيانات
         self.btn_defaults = Button("", command=self.reset_ui_defaults, role="pill", icon="sliders")
         hl.addWidget(self.btn_defaults)
+        # v119 (B1): «🔒 خروج» من وضع المشرف (الشاشة بترجع للميني)
+        self.btn_sup_logout = Button(T2("🔒 خروج", "🔒 Log out"), command=lambda: self.end_sup_session("logout"), role="pill")
+        self.btn_sup_logout.setToolTip(T2("خروج من وضع المشرف", "Leave supervisor mode"))
+        self.btn_sup_logout.hide()
+        hl.addWidget(self.btn_sup_logout)
         self.btn_back_to_mini = Button(tr("btn_back_mini"), command=self.switch_to_mini_view, role="pill", icon="mini")
         hl.addWidget(self.btn_back_to_mini)
         right.addWidget(self.header)
@@ -14616,7 +18567,22 @@ class MainWindow(QWidget, core.ConsoleLogic):
             c.setLayoutDirection(Qt.LeftToRight)
         self.btn_today = Button("", command=self.set_today, role="soft")
         self.btn_yesterday = Button("", command=self.set_yesterday)
-        tl.addLayout(hbox(self.lbl_d, self.cb_d, self.cb_m, self.cb_y, self.btn_today, self.btn_yesterday, None))
+        # v119b (A3): «⚠️ التاريخ مش النهارده» — نفس شكل شارة الدور، بيظهر بس لما التاريخ المعروض مش النهارده، ودوسة ترجّعه
+        self.f_date_chip = RoleBadge()
+        _dcl = QHBoxLayout(self.f_date_chip)
+        _dcl.setContentsMargins(9, 1, 9, 1)
+        self.lbl_date_chip = Label(T2("⚠️ التاريخ مش النهارده", "⚠️ Date is not today"), size=7.5, color_key="warn")
+        self.lbl_date_chip.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        _dcl.addWidget(self.lbl_date_chip)
+        self.f_date_chip.setFixedHeight(24)
+        self.f_date_chip.setCursor(Qt.PointingHandCursor)
+        self.f_date_chip.setToolTip(T2("دوس هنا يرجع للنهارده", "Click to go back to today"))
+        self.f_date_chip.mousePressEvent = lambda e: self._date_back_today()
+        self.f_date_chip.hide()
+        for _c in (self.cb_d, self.cb_m, self.cb_y):
+            _c.configure(command=self._mark_date_user)
+            _c.bind("<KeyRelease>", self._mark_date_user)
+        tl.addLayout(hbox(self.lbl_d, self.cb_d, self.cb_m, self.cb_y, self.btn_today, self.btn_yesterday, self.f_date_chip, None))
         tl.addStretch(1)
         if self.auto_sync_enabled: self.sw_autosync.select()
         else: self.sw_autosync.deselect()
@@ -14754,6 +18720,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             "btn_view_rec": T2("عرض السجلات", "Records viewer"),
             "btn_pdf_export": T2("ملخص الفحص: اختار الوحدة ويتفتح إيصال الملخص PDF", "Inspection summary: pick the unit, then the summary slip PDF opens"),
             "btn_excel": T2("فتح ملف الإكسيل", "Open Excel file"),
+            "btn_settings_hub": T2("إعدادات المشرف", "Supervisor settings"),
             "btn_arch_full": T2("سجل الأرشيف الكامل (كل الأيام)", "Full archive history (all days)"),
             "btn_chrome": T2("فتح المتصفح", "Open browser"),
             "btn_ins_calc": T2("حاسبة قسط التأمين الإجباري (حاسبة بس)", "Compulsory insurance premium calculator"),
@@ -14866,7 +18833,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                  "• Language: English\n"
                  "• Size and position of the records windows\n\n"
                  "Receipts, records, archive, printer, paper size and passwords are not touched.\n\nContinue?")
-        if not messagebox.askyesno(T2("إرجاع الإعدادات الافتراضية", "Reset to defaults"), msg, parent=self):
+        if not messagebox.askyesno(T2("إرجاع الإعدادات الافتراضية", "Reset to defaults"), msg, parent=self, default="no"):
             return
         try:
             core.SOUND_MUTED = True
@@ -14925,7 +18892,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
     def _rec_open(self, rec, parent=None):
         fpath = rec.get("path", "")
         if fpath and os.path.exists(fpath): _startfile(fpath)
-        else: messagebox.showerror("Not Found", f"File not found: {rec.get('file', '')}", parent=parent or self)
+        else: messagebox.showerror(T2("مش موجود", "Not Found"), T2(f"الملف مش موجود: {rec.get('file', '')}", f"File not found: {rec.get('file', '')}"), parent=parent or self)
 
     def _rec_reprint(self, rec, parent=None):
         try: self.reprint_receipt_record(rec)
@@ -14942,7 +18909,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             return
         idx = records.index(rec)
         msg = tr("void_confirm_msg", idx=idx + 1, amt=rec['amount'])
-        if messagebox.askyesno(tr("void_confirm_title"), msg, parent=parent):
+        if messagebox.askyesno(tr("void_confirm_title"), msg, parent=parent, default="no"):
             self.void_selected_record(rec, done)
 
     def _rec_restore(self, rec, records, parent, done):
@@ -14956,8 +18923,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     @staticmethod
     def _rec_menu_items(open_fn, reprint_fn, folder_fn, void_fn=None, restore_fn=None):
-        items = [(tr("menu_open_file"), open_fn), (tr("menu_reprint"), reprint_fn),
-                 (T2("📂 فتح الفولدر", "📂 Open folder"), folder_fn)]
+        items = [(tr("menu_open_file"), open_fn), (tr("menu_reprint"), reprint_fn)]
+        if folder_fn is not None:   # v119 (B10-2): «فتح الفولدر» للمشرف بس
+            items.append((T2("📂 فتح الفولدر", "📂 Open folder"), folder_fn))
         if void_fn is not None:
             items += [None, (tr("menu_void_tx"), void_fn), (tr("menu_restore_tx"), restore_fn)]
         return items
@@ -14978,7 +18946,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         if rec not in recs:
             return
         items = self._rec_menu_items(lambda: self._rec_open(rec, self), lambda: self._rec_reprint(rec, self),
-                                     lambda: self._rec_open_folder(rec, None),
+                                     (lambda: self._rec_open_folder(rec, None)) if self.is_supervisor else None,
                                      lambda: self._rec_void(rec, recs, self, self._ops_after_change),
                                      lambda: self._rec_restore(rec, recs, self, self._ops_after_change))
         popup_menu(self, items, gpos)
@@ -15008,6 +18976,15 @@ class MainWindow(QWidget, core.ConsoleLogic):
         except Exception as _e: _log_silent("fix_printer_paper_action#0", _e)
 
         self._cancel_auto_minimize()
+        # v119 (B8): مقاس الطباعة للمشرف بس (الزرار في الميني ← باسورد المشرف الأساسي كل مرة)
+        if not self.is_supervisor and not self._ask_main_sup_password(
+                self, T2("مقاس الطباعة", "Print Size"),
+                T2("تغيير مقاس الطباعة للمشرف بس.", "Changing the print size is supervisor-only.")):
+            if self.is_mini_mode:
+                self._schedule_auto_minimize(5000)
+            return
+        try: logging.warning("Print size window opened by %s", session_actor_label(self) if self.is_supervisor else "مشرف (باسورد)")
+        except Exception as _e: _log_silent("paper_open_log", _e)
         t = THEMES[self.current_theme_name]
         win = Window(self, title=T2("مقاس الطباعة", "Print Size"))
         self._paper_win = win
@@ -15152,8 +19129,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if not (20 <= w <= 300 and 20 <= h <= 600):
                 lbl_err.configure(text=T2("المقاس خارج المدى المسموح", "Size out of range"))
                 return
-            save_print_paper(w, h, sel["name"])
-            self.btn_fix_printer.configure(text=self._paper_btn_text())
+            # v119 (A11): الطباعة التجريبية مابتحفظش حاجة — المقاس بيتحفظ بـ«حفظ» بس
+            _tname = sel["name"] or ""
             try: btn_test.configure(state="disabled", text=T2("⏳ جاري الطباعة...", "⏳ Printing..."))
             except Exception as _e: _log_silent("fp_test#dis", _e)
 
@@ -15163,7 +19140,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     os.makedirs(PRINT_TEMP_DIR, exist_ok=True)
                     tp = os.path.join(PRINT_TEMP_DIR, "a2r_test_size.pdf")
                     if create_test_print_pdf(tp, w, h):
-                        ok = self.send_to_thermal_printer_57x90(tp, is_test=True)
+                        ok = self.send_to_thermal_printer_57x90(tp, is_test=True, paper_name=_tname)
                 except Exception as e:
                     log_exception("test_print", e)
                 def _fin():
@@ -15263,7 +19240,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if st["busy"] or getattr(self, "_auto_archive_running", False): return refresh_state()
                 if self._archive_done_today(): return refresh_state()
                 if not folder or not os.path.isdir(folder):
-                    messagebox.showerror("Error", tr("dir_missing"), parent=win)
+                    messagebox.showerror(T2("خطأ", "Error"), tr("dir_missing"), parent=win)
                     return
                 st["busy"] = True
                 p_bar.set(0); p_lbl.configure(text="0%")
@@ -15337,7 +19314,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         """سجل الأرشيف: كل الأيام، واختيار يوم بيعرض كل معاملاته في نفس النافذة.
         المشرف: كل الأدوات. اليوزر: قراءة فقط لآخر USER_DAYS أيام."""
         is_admin = bool(getattr(self, "is_supervisor", False))
-        USER_DAYS = 7
+        USER_DAYS = int(hub_get("emp_days"))   # v119b phase 4: افتراضي 7 زي الأول
         _old = getattr(self, "_arch_win", None)
         try:
             if _old is not None and _old.winfo_exists():
@@ -15351,7 +19328,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         except Exception as _e: _log_silent("open_archive_history#dup", _e)
         folder = self.get_clean_path() or DEFAULT_RECEIPTS_DIR
         if not folder or not os.path.isdir(folder):
-            messagebox.showerror("Error", tr("dir_missing"))
+            messagebox.showerror(T2("خطأ", "Error"), tr("dir_missing"))
             return
         cutoff_iso = "" if is_admin else (datetime.date.today() - datetime.timedelta(days=USER_DAYS)).isoformat()
 
@@ -15429,7 +19406,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     T2(f"هتتعمل إعادة قراءة لإيصالات {what} وإعادة بناء إجمالي اليوم وإيصال السمري وإكسيل اليوم.\n"
                        "الإيصالات نفسها مش بتتغير ولا بتتمسح. تكمّل؟",
                        f"Receipts of {what} will be re-read and the day total, summary receipt and day Excel rebuilt.\n"
-                       "The receipts themselves are not changed or deleted. Continue?"), parent=win):
+                       "The receipts themselves are not changed or deleted. Continue?"), parent=win, default="no"):
                 return
             rb["running"] = True
             if silent: _set_rearch_btn(True)
@@ -15457,7 +19434,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     st["cache"].clear()
                     load_days()
                     if st["iso"] and day_tree.exists(st["iso"]): show_day(st["iso"])
-                    if silent: return
+                    if silent:
+                        _set_status(_msg)   # v119b (A16-1): السطر مايفضلش واقف على «جاري إعادة الأرشفة...»
+                        return
                     if res is None:
                         _set_status(T2("فهرسة تانية شغالة، جرّب بعد شوية.", "Another indexing job is running, try again shortly."))
                     elif res.get("error"):
@@ -15526,8 +19505,13 @@ class MainWindow(QWidget, core.ConsoleLogic):
             try: win.showFullScreen() if fs["on"] else win.showNormal()
             except Exception as _e: _log_silent("toggle_fullscreen#1", _e)
         def exit_fullscreen(event=None):
-            if fs["on"]: toggle_fullscreen()
-            else: win.close()      # Esc تاني (أو أول مرة لو مش fullscreen) = يقفل السجل
+            if fs["on"]: toggle_fullscreen(); return
+            # v119b phase 3 (C8): Esc الأول بيمسح خانة البحث (لو فيها كلام)، وبعدين يقفل السجل
+            try:
+                if _esc_clear_search():
+                    return
+            except Exception as _e: _log_silent("archive_esc_clear", _e)
+            win.close()
         win.bind("<F11>", toggle_fullscreen)
         win.bind("<Escape>", exit_fullscreen)
 
@@ -15559,9 +19543,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
             for b in (b_ref, b_zoom, btn_more): bar_l.addWidget(b)
         else:
             bar_l.insertWidget(0, Label(T2(f"📅 عرض آخر {USER_DAYS} أيام", f"📅 Last {USER_DAYS} days"), size=8.5))
-            rb["btn"] = Button(T2("♻️ إعادة أرشفة الكل", "♻️ Re-archive all"),
-                               command=lambda: run_rearchive(None, ask=False, silent=True), role="primary")
-            bar_l.addWidget(rb["btn"])
+            # v119 (B3): الموظف مالوش «إعادة أرشفة الكل» (كانت بتمسح الفهرس كله) ← «🔄 تحديث» بيضيف الجديد بس
+            bar_l.addWidget(Button(T2("🔄 تحديث", "🔄 Refresh"), command=lambda: run_maintenance(True, light=True), role="primary"))
             bar_l.addWidget(Button(T2("🗖 تكبير", "🗖 Zoom"), command=toggle_zoom))
 
         tv = QTabWidget()
@@ -15787,9 +19770,51 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if os.path.isdir(f): _startfile(f)
             else: messagebox.showerror(T2("غير موجود", "Not found"), f, parent=win)
 
+        def d_print_summary():
+            # v119b phase 3 (C4): «🖨 اطبع السمري» ← نفس ملف Samary اليوم يتبعت للطابعة 57 مم على طول (من غير عارض PDF)
+            iso = st["iso"]
+            if not iso: return
+            if st.get("printing"): return
+            dd, f = day_folder_of(iso)
+            if not os.path.isdir(f):
+                messagebox.showerror(T2("غير موجود", "Not found"), f, parent=win)
+                return
+            st["printing"] = True
+            _set_status(T2("جاري طباعة إيصال السمري...", "Printing summary receipt..."))
+            def work():
+                ok = False
+                try:
+                    pdfs = sorted(glob.glob(os.path.join(f, "Samary_*.pdf")))
+                    if not pdfs and REPORTLAB_AVAILABLE:
+                        recs = archive_day_records(f)
+                        if recs: self._generate_day_summary_pdf(f, dd.strftime("%d-%m-%Y"), recs)
+                        pdfs = sorted(glob.glob(os.path.join(f, "Samary_*.pdf")))
+                    if pdfs:
+                        ok = bool(self.send_to_thermal_printer_57x90(pdfs[0]))
+                        try: logging.info("Archive Samary printed (%s) ok=%s", iso, ok)
+                        except Exception as _e: _log_silent("arch_print_log", _e)
+                    else:
+                        ok = None
+                except Exception as e:
+                    log_exception("archive_print_summary", e)
+                def fin():
+                    st["printing"] = False
+                    if not win.winfo_exists(): return
+                    if ok is None:
+                        _set_status("")
+                        messagebox.showinfo(T2("تنبيه", "Notice"), T2("لا توجد معاملات لبناء السمري لهذا اليوم.", "No transactions to build a summary for this day."), parent=win)
+                    elif ok:
+                        _set_status(T2("اتبعت إيصال السمري للطابعة ✓", "Summary receipt sent to the printer ✓"))
+                    else:
+                        _set_status(T2("⚠️ الطباعة فشلت — شوف الطابعة أو افتح «📄 إيصال السمري» واطبع منه",
+                                       "⚠️ Printing failed — check the printer or open «📄 Summary receipt» and print from it"))
+                self.after(0, fin)
+            threading.Thread(target=work, daemon=True).start()
+
         btn_row = QHBoxLayout(); btn_row.setSpacing(6)
         if is_admin: btn_row.addWidget(Button(T2("📊 إكسيل اليوم", "📊 Day Excel"), command=d_excel))
         btn_row.addWidget(Button(T2("📄 إيصال السمري", "📄 Summary receipt"), command=d_summary, role="primary"))
+        btn_row.addWidget(Button(T2("🖨 اطبع السمري", "🖨 Print summary"), command=d_print_summary))
         if is_admin:
             btn_row.addWidget(Button(T2("📂 فولدر اليوم", "📂 Day folder"), command=d_folder))
             btn_row.addWidget(Button(T2("♻️ إعادة أرشفة اليوم", "♻️ Re-archive day"),
@@ -15856,7 +19881,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if not rec: return
             fpath = rec.get("path", "")
             if fpath and os.path.exists(fpath): _startfile(fpath)
-            else: messagebox.showerror("Not Found", f"File not found: {rec.get('file', '')}", parent=win)
+            else: messagebox.showerror(T2("مش موجود", "Not Found"), T2(f"الملف مش موجود: {rec.get('file', '')}", f"File not found: {rec.get('file', '')}"), parent=win)
 
         def reprint_receipt():
             rec = _sel_rec()
@@ -15872,6 +19897,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             else: d_folder()
 
         tx_tree.bind("<Double-1>", open_receipt)
+        tx_tree.bind("<Return>", open_receipt)   # v119b phase 3 (C8)
         def _tx_pop(iid, pos):
             items = [(tr("menu_open_file"), open_receipt), (tr("menu_reprint"), reprint_receipt)]
             if is_admin: items.append((T2("📂 فتح الفولدر", "📂 Open folder"), open_receipt_folder))
@@ -15901,6 +19927,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
                         r["make"], r["model"], r["chassis"], r["motor"], r["period"], r["file"], r["status_text"] + (T2(" • نفس العربية ونفس المبلغ النهارده", " • Same car & amount today") if r.get("same_car") else ""))
                 tag = r["kind"] if r["kind"] in ("dup", "void", "missing", "wrong") else ("samecar" if r.get("same_car") else (r["kind"] if r["kind"] == "manual" else ("odd" if shown % 2 else "")))
                 tx_tree.insert("", "end", iid=str(i), values=vals, tags=(tag,) if tag else ())
+                if r.get("is_void"):   # v119b phase 3 (C15): مين / إمتى / ليه
+                    tx_tree.set_tip(str(i), rec_void_tip(r))
                 shown += 1
             tx_tree.batch(False)
             tx_count.configure(text=T2(f"المعروض: {shown:,} سجل", f"Showing: {shown:,} rows"))
@@ -15979,6 +20007,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             items = []
             if is_admin: items.append((T2("📊 إكسيل اليوم", "📊 Day Excel"), d_excel))
             items.append((T2("📄 إيصال السمري", "📄 Summary receipt"), d_summary))
+            items.append((T2("🖨 اطبع السمري", "🖨 Print summary"), d_print_summary))
             if is_admin:
                 items.append((T2("📂 فولدر اليوم", "📂 Day folder"), d_folder))
                 items.append((T2("♻️ إعادة أرشفة اليوم ده", "♻️ Re-archive this day"),
@@ -16080,9 +20109,44 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 s_days[iid] = day
                 s_tree.insert("", "end", iid=iid, tags=(tag,) if tag else (),
                               values=(f"{d}-{m}-{y}", txn_of_file(fname) or "-", unit, plate, insured, f"{amount:,.2f}", ch, rtime, status, fname))
+                if is_void:   # v119b phase 3 (C15)
+                    try: s_tree.set_tip(iid, void_tip_text(void_info(path or fname, day)))
+                    except Exception as _e: _log_silent("search_void_tip", _e)
             s_tree.batch(False)
             s_count.configure(text=T2(f"النتائج: {len(rows):,}  |  الإجمالي (بدون الملغي): {tot:,.2f}",
                                       f"Results: {len(rows):,}  |  Total (excl. void): {tot:,.2f}"))
+            if len(rows) >= ARCHIVE_SEARCH_LIMIT:
+                # v119b (A14): الجدول وقف عند 3000 ← العدد والإجمالي الحقيقيين في الخلفية
+                st["search_gen"] = st.get("search_gen", 0) + 1
+                gen = st["search_gen"]
+                s_count.configure(text=T2(f"⚠️ أول {len(rows):,} نتيجة بس — بيحسب العدد والإجمالي الحقيقيين…",
+                                          f"⚠️ First {len(rows):,} results only — counting the real total…"))
+                _args = (q, bool(inc_void.isChecked()), min_d, max_d, u_filt, st_filt)
+
+                def _stats_bg(a=_args, gen=gen, shown_n=len(rows)):
+                    try:
+                        n_all, t_all = archive_search_stats(a[0], include_void=a[1], min_day=a[2], max_day=a[3],
+                                                            unit_filter=a[4], status_filter=a[5])
+                    except Exception as e_:
+                        log_exception("archive_search_stats", e_)
+                        n_all, t_all = None, None
+
+                    def _ui():
+                        if st.get("search_gen") != gen:
+                            return
+                        try:
+                            if n_all is None:
+                                s_count.configure(text=T2(f"⚠️ أول {shown_n:,} نتيجة بس — ضيّق البحث",
+                                                          f"⚠️ First {shown_n:,} results only — narrow the search"))
+                            else:
+                                s_count.configure(text=T2(
+                                    f"⚠️ معروض أول {shown_n:,} بس من {n_all:,} نتيجة  |  الإجمالي الحقيقي (بدون الملغي): {t_all:,.2f}",
+                                    f"⚠️ Showing first {shown_n:,} of {n_all:,}  |  Real total (excl. void): {t_all:,.2f}"))
+                        except Exception as _e: _log_silent("search_stats_ui", _e)
+                    self.run_on_main(_ui)
+                threading.Thread(target=_stats_bg, daemon=True).start()
+            else:
+                st["search_gen"] = st.get("search_gen", 0) + 1
 
         def _debounced(*_):
             if st["debounce"]:
@@ -16105,6 +20169,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if is_admin: _startfile(os.path.dirname(p))
             else: _startfile(p)
         s_tree.bind("<Double-1>", open_result)
+        s_tree.bind("<Return>", open_result)   # v119b phase 3 (C8)
 
         def view_result_day():
             sel = s_tree.selection()
@@ -16116,6 +20181,35 @@ class MainWindow(QWidget, core.ConsoleLogic):
             items.append((T2("📋 عرض كل معاملات اليوم ده", "📋 View all transactions of this day"), view_result_day))
             popup_menu(win, items + s_tree.copy_menu_items(), pos)
         s_tree.set_context_menu(_spop)
+
+        # v119b phase 3 (C8): Ctrl+F = خانة البحث في التبويب المفتوح، وEsc يمسحها الأول
+        def _focus_search(event=None):
+            w_ = s_entry if tv.currentIndex() == 1 else tx_q
+            try: w_.setFocus(); w_.selectAll()
+            except Exception as _e: _log_silent("archive_ctrl_f", _e)
+        win.bind("<Control-f>", _focus_search)
+
+        def _esc_clear_search():
+            if tv.currentIndex() == 1:
+                if s_entry.get().strip():
+                    s_entry.delete(0, "end"); do_search(); s_entry.setFocus(); return True
+                return False
+            done_ = False
+            if tx_q.get().strip():
+                tx_q.delete(0, "end"); refresh_tx(); tx_q.setFocus(); done_ = True
+            if day_q.get().strip():
+                day_q.delete(0, "end"); apply_days(); done_ = True
+            return done_
+
+        # v119b phase 3 (C6): السجل يتحدث لوحده بعد كنس/أرشفة الـ 10 دقايق (من غير ما يتقفل ويتفتح)
+        def _reload_after_sweep():
+            try:
+                if not win.winfo_exists() or rb["running"]:
+                    return
+                st["cache"].clear()
+                load_days()
+            except Exception as _e: _log_silent("archive_auto_reload", _e)
+        win._a2r_reload = _reload_after_sweep
 
         load_days()
         win.show()
@@ -16192,7 +20286,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         cb_status.set(ALL_ST)
         _vt_vals = []   # v118: أنواع العربيات في نفس القايمة (بعد الحالات)
         def _sync_vt_values():
-            vts = sorted({vehicle_type_of(r) for r in records} - {"-"})
+            vts = sorted({vehicle_type_of(r) for r in _src()} - {"-"})
             if vts != _vt_vals:
                 cur = cb_status.get()
                 _vt_vals[:] = vts
@@ -16202,10 +20296,18 @@ class MainWindow(QWidget, core.ConsoleLogic):
         sl.addWidget(search_entry); sl.addWidget(amt_entry); sl.addWidget(cb_status); sl.addStretch(1); sl.addWidget(count_lbl)
         lay.addWidget(search_row)
 
+        # v119b (A4/A5/A16-2): الشباك الحي بيقرا القايمة الحالية مع كل تحديث (مش نسخة وقت الفتح)، والترتيب على نسخة
+        # (القايمة الحقيقية بتفضل بترتيب الوقت عشان الإكسيل)، والتحديد بيرجع بالمسار
+        view = []
+        sort_state = {"col": None, "rev": False}
+
+        def _src():
+            return (self.last_detailed_records or []) if live else records
+
         def _sel_rec():
             sel = tree.selection()
             if not sel: return None
-            try: return records[int(sel[0])]
+            try: return view[int(sel[0])]
             except Exception: return None
 
         def open_selected():
@@ -16230,12 +20332,12 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def cancel_selected():
             rec = _sel_rec()
             if not rec: return
-            self._rec_void(rec, records, win, refresh)
+            self._rec_void(rec, view, win, refresh)
 
         def restore_selected_void():
             rec = _sel_rec()
             if not rec: return
-            self._rec_restore(rec, records, win, refresh)
+            self._rec_restore(rec, view, win, refresh)
 
         def export_day_excel():
             try: dd_x = datetime.date.fromisoformat(day_iso)
@@ -16285,29 +20387,42 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay.addWidget(tc, 1)
 
         sort_directions = {}
+        def _sorted(lst):
+            col, reverse = sort_state["col"], sort_state["rev"]
+            if not col:
+                return list(lst)
+            if col == "amount":
+                return sorted(lst, key=lambda r: float(r["amount"]), reverse=reverse)
+            if col in ("idx", "time"):
+                return sorted(lst, key=lambda r: r.get("dt_key") or datetime.datetime.min, reverse=reverse)
+            if col == "vtype":
+                return sorted(lst, key=lambda r: vehicle_type_of(r), reverse=reverse)
+            k = "status_text" if col == "status" else col
+            return sorted(lst, key=lambda r: str(r.get(k, "")), reverse=reverse)
+
         def sort_by(col):
             reverse = sort_directions.get(col, False)
             sort_directions[col] = not reverse
-            if col == "amount":
-                records.sort(key=lambda r: float(r["amount"]), reverse=reverse)
-            elif col in ("idx", "time"):
-                records.sort(key=lambda r: r.get("dt_key") or datetime.datetime.min, reverse=reverse)
-            elif col == "vtype":
-                records.sort(key=lambda r: vehicle_type_of(r), reverse=reverse)
-            else:
-                k = "status_text" if col == "status" else col
-                records.sort(key=lambda r: str(r.get(k, "")), reverse=reverse)
+            sort_state["col"], sort_state["rev"] = col, reverse
             refresh()
         for col in columns:
             tree.heading(col, command=lambda c=col: sort_by(c))
         tree.bind("<Double-1>", lambda e: open_selected())
 
         def show_row_menu(iid, pos):
-            items = self._rec_menu_items(open_selected, reprint_selected, open_folder,
+            items = self._rec_menu_items(open_selected, reprint_selected, open_folder if self.is_supervisor else None,
                                          cancel_selected if live else None, restore_selected_void if live else None)
             popup_menu(win, items + tree.copy_menu_items(), pos)
         tree.set_context_menu(show_row_menu)
-        win.bind("<Escape>", lambda e: win.destroy())
+        tree.bind("<Return>", lambda e: open_selected())   # v119b phase 3 (C8): Enter = فتح الإيصال المختار
+
+        def _rv_escape(e=None):
+            # v119b phase 3 (C8): Esc الأول بيمسح البحث (لو فيه كلام)، وبعدين يقفل
+            if search_entry.get().strip() or amt_entry.get().strip():
+                search_entry.delete(0, "end"); amt_entry.delete(0, "end"); refresh(); search_entry.setFocus()
+                return
+            win.destroy()
+        win.bind("<Escape>", _rv_escape)
         win.bind("<Control-f>", lambda e: search_entry.setFocus())
 
         def refresh(*_):
@@ -16317,13 +20432,17 @@ class MainWindow(QWidget, core.ConsoleLogic):
             sel_v = cb_status.get()
             kinds = status_map.get(sel_v)
             vt_f = sel_v if sel_v in _vt_vals else None   # v118: فلتر نوع العربية
+            _old = _sel_rec()
+            _old_path = str((_old or {}).get("path") or "") if _old else ""
+            src = _src()
+            view[:] = _sorted(src)
             tree.batch(True)
             tree.delete(*tree.get_children())
             shown = 0
             shown_valid_sum = 0.0
-            counted = counted_ids(records)
+            counted = counted_ids(src)
 
-            for i, r in enumerate(records):
+            for i, r in enumerate(view):
                 if kinds and status_filter_kind(r) not in kinds: continue
                 if vt_f and vehicle_type_of(r) != vt_f: continue
                 amt_str = f"{r['amount']:.2f}"
@@ -16336,16 +20455,24 @@ class MainWindow(QWidget, core.ConsoleLogic):
                         r["make"], r["model"], r["chassis"], r["motor"], r["unit"], r["period"], r["file"], r["status_text"] + (T2(" • نفس العربية ونفس المبلغ النهارده", " • Same car & amount today") if r.get("same_car") else ""))
                 tag = r["kind"] if r["kind"] in ("dup", "void", "missing", "wrong") else ("samecar" if r.get("same_car") else (r["kind"] if r["kind"] == "manual" else ("odd" if shown % 2 else "")))
                 tree.insert("", "end", iid=str(i), values=vals, tags=(tag,) if tag else ())
+                if r.get("is_void"):   # v119b phase 3 (C15): تلميح «ملغي»: مين / إمتى / ليه
+                    tree.set_tip(str(i), rec_void_tip(r))
                 shown += 1
                 if id(r) in counted:
                     shown_valid_sum += r["amount"]
             tree.batch(False)
-            tot, cnt = counted_totals(records)
+            if _old_path:
+                _ni = find_rec_by_path(view, _old_path)
+                if _ni >= 0 and tree.exists(str(_ni)):
+                    try:
+                        tree.selection_set(str(_ni)); tree.see(str(_ni))
+                    except Exception as _e: _log_silent("records_reselect", _e)
+            tot, cnt = counted_totals(src)
             card_lbls["total"].configure(text=f"{tot:,.2f}")
             card_lbls["count"].configure(text=f"{cnt:,}")
             card_lbls["shown"].configure(text=f"{shown_valid_sum:,.2f}")
-            card_lbls["void"].configure(text=str(sum(1 for r in records if r.get("is_void"))))
-            card_lbls["dup"].configure(text=str(sum(1 for r in records if r.get("kind") == "dup")))
+            card_lbls["void"].configure(text=str(sum(1 for r in src if r.get("is_void"))))
+            card_lbls["dup"].configure(text=str(sum(1 for r in src if r.get("kind") == "dup")))
             count_lbl.configure(text=T2(f"المعروض: {shown:,} سجل", f"Showing: {shown:,} rows"))
 
         search_entry.bind("<KeyRelease>", refresh)
@@ -16411,6 +20538,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         ]
         if duplicates: details.append((tr("duplicates_lbl"), f"{duplicates}", t["danger"], 10))
         if wrong: details.append((tr("wrong_lbl"), f"{wrong}", t["warning"], 10))
+        if missing: details.append((tr("missing_lbl"), f"{missing}", t["warning"], 10))   # v119b (A16-3)
         for lbl_t, val_t, val_c, val_sz in details:
             v = Label(val_t, size=val_sz); v.configure(text_color=val_c)
             cb_l.addLayout(hbox(Label(lbl_t, size=8.8), None, v))
@@ -16575,14 +20703,17 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def open_manual_menu(self):
         try:
-            rows = pay_list()
+            rows = pay_list(10 ** 6)   # v119b (A16-4): كل المستني، والقايمة بتعرض آخر 5 + «و N كمان»
             menu = QMenu(self)
             if not rows:
                 a = menu.addAction(T2("مفيش قراءات دفع مستنية إيصال", "No pending portal payments"))
                 a.setEnabled(False)
-            for r in rows:
+            for r in rows[:_PAY_LIST_MAX]:
                 a = menu.addAction(pay_label(r))
                 a.triggered.connect(lambda _=False, pid=r["id"]: self.open_manual(pay_id=pid))
+            if len(rows) > _PAY_LIST_MAX:
+                a = menu.addAction(T2(f"و {len(rows) - _PAY_LIST_MAX} كمان أقدم…", f"and {len(rows) - _PAY_LIST_MAX} more…"))
+                a.setEnabled(False)
             menu.addSeparator()   # v113d: وقت التنبيه — لأي حد (موظف أو مشرف)
             sec = pay_alert_sec()
             a = menu.addAction(T2(f"⏱ نبّهني لو الإيصال مجاش بعد {sec} ثانية…", f"⏱ Alert if no receipt after {sec} s…"))
@@ -16610,9 +20741,19 @@ class MainWindow(QWidget, core.ConsoleLogic):
                                        T2("القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها",
                                           "This reading was already used or its PDF arrived"), parent=self)
                 return
-        else:
-            _l = pay_list(1)
-            pay = _l[0] if _l else None
+        # v119b phase 3 (C2): كل القراءات المستنية من الأقدم للأحدث — بتفتح على أقدم متأخرة، و«◀ ▶» بينهم
+        try:
+            _prow, _pidx = manual_pager(pay_list(10 ** 6))
+        except Exception as _e:
+            _log_silent("open_manual#pager", _e)
+            _prow, _pidx = [], -1
+        if pay is not None:
+            _pidx = next((i for i, r in enumerate(_prow) if r["id"] == pay["id"]), -1)
+            if _pidx < 0:
+                _prow, _pidx = [pay], 0
+        elif _prow:
+            pay = _prow[_pidx]
+        pager = {"rows": _prow, "i": _pidx}
         if not is_sup and pay is None and not otp_ready():
             messagebox.showwarning(T2("تنبيه", "Notice"), PAY_EMP_BLOCK_MSG, parent=self)
             return
@@ -16620,6 +20761,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         t = THEMES[self.current_theme_name]
         win = Window(self, title=tr("manual_win_title"))
         self._manual_win = win
+        # v119 (B1/B10-1): مفتوحة بوضع المشرف بتاع البرنامج ← بتتقفل لما الجلسة تخلص (دخول الشريط ليه مدته لوحده)
+        win._a2r_sup_mode = bool(is_sup and not sup)
         lay = QVBoxLayout(win)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(10)
@@ -16631,6 +20774,18 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lbl_src_amt = Label("", size=9.5); lbl_src_amt.set_color_key("acc")
         sbl.addWidget(lbl_src, 1); sbl.addWidget(lbl_src_amt)
         lay.addWidget(src_box)
+        # v119b phase 3 (C2): «▶ 1 من 3 ◀» + عمر القراءة — يظهر بس لو في أكتر من قراءة مستنية
+        pg_row = QWidget()
+        pgl = QHBoxLayout(pg_row); pgl.setContentsMargins(4, 0, 4, 0); pgl.setSpacing(6)
+        btn_pg_prev = Button("▶", command=lambda: _pager_go(-1)); btn_pg_prev.setFixedWidth(34)
+        btn_pg_next = Button("◀", command=lambda: _pager_go(+1)); btn_pg_next.setFixedWidth(34)
+        btn_pg_prev.setToolTip(T2("القراءة الأقدم", "Older reading"))
+        btn_pg_next.setToolTip(T2("القراءة الأحدث", "Newer reading"))
+        lbl_pg = Label("", size=8.6); lbl_pg.set_color_key("muted")
+        lbl_pg.setAlignment(Qt.AlignCenter)
+        pgl.addWidget(btn_pg_prev); pgl.addWidget(lbl_pg, 1); pgl.addWidget(btn_pg_next)
+        lay.addWidget(pg_row)
+        pg_row.setVisible(len(pager["rows"]) > 1)
 
         card = Card()
         cl = QVBoxLayout(card); cl.setContentsMargins(12, 6, 12, 12); cl.setSpacing(3)
@@ -16670,14 +20825,31 @@ class MainWindow(QWidget, core.ConsoleLogic):
             for lk in locks:
                 lk.setVisible(locked)
 
-        if pay:
-            e_a.insert(0, f"{pay['amount']:.2f}")
-            e_name.insert(0, pay.get("name") or "")
-            e_p.insert(0, pay.get("plate") or "")
-            cb_u.set(pay_unit_choice(pay.get("unit")))
+        def _fill_pay(p):
+            for w in (e_a, e_name, e_p):
+                w.delete(0, "end")
+            e_a.insert(0, f"{p['amount']:.2f}")
+            e_name.insert(0, p.get("name") or "")
+            e_p.insert(0, p.get("plate") or "")
+            cb_u.set(pay_unit_choice(p.get("unit")))
             lbl_src.configure(text="📥 " + T2("من البوابة ", "From portal ")
-                              + datetime.datetime.fromtimestamp(pay["ts"]).strftime("%H:%M"))
-            lbl_src_amt.configure(text=f"{pay['amount']:,.2f} " + T2("ج", "EGP"))
+                              + datetime.datetime.fromtimestamp(p["ts"]).strftime("%H:%M"))
+            lbl_src_amt.configure(text=f"{p['amount']:,.2f} " + T2("ج", "EGP"))
+
+        def _pager_paint():
+            n = len(pager["rows"])
+            if n <= 1 or pager["i"] < 0:
+                pg_row.setVisible(False)
+                return
+            i = pager["i"]
+            cur = pager["rows"][i]
+            lbl_pg.configure(text=manual_pager_text(i, n) + "  •  " + pay_age_text(time.time() - float(cur["ts"])))
+            btn_pg_prev.configure(state="normal" if i > 0 else "disabled")
+            btn_pg_next.configure(state="normal" if i < n - 1 else "disabled")
+            pg_row.setVisible(True)
+
+        if pay:
+            _fill_pay(pay)
         elif st["mode"] == "lock":
             lbl_src.configure(text=T2("مفيش قراية دفع من البوابة — اكتب كود المشرف", "No portal payment — enter a supervisor code"))
         else:
@@ -16689,6 +20861,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         def unlocked(code):
             st["mode"], st["pay"], st["code"] = "code", None, code
+            wait["arrived"] = False
             for w in (e_a, e_name, e_p):
                 w.delete(0, "end")
             lbl_src.configure(text="✓ " + T2("مفتوحة بكود — مرة واحدة", "Unlocked by code — one time"))
@@ -16700,6 +20873,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             lbl_note.show()
             for w in code_widgets:
                 w.hide()
+            pg_row.hide()   # v119b phase 3: بالكود مفيش قراءات
             btn_gen.configure(state="normal")
             win.lift(); e_a.setFocus()
 
@@ -16707,12 +20881,131 @@ class MainWindow(QWidget, core.ConsoleLogic):
             self.open_otp_entry(win, unlocked)
 
         busy = [False]
+        gen_text = tr("manual_generate_btn")
+        wait = {"timer": None, "arrived": False}
+
+        def _wait_tick():
+            # v119b (A1): عدّاد على الزرار للموظف لحد ما عمر القراءة يعدّي وقت التنبيه + لو الـ PDF وصل في النص
+            # v119b phase 3 (C2): العدّاد بيفضل شغال طول ما الشاشة على قراءة (عشان «✓ الإيصال وصل» يبان حتى بعد الانتظار)
+            try:
+                if not win.winfo_exists():
+                    return
+                if not st["pay"] or st["mode"] not in ("pay", "sup"):
+                    if wait["timer"]: wait["timer"].stop()
+                    btn_gen.configure(text=gen_text)
+                    return
+                cur = pay_get(st["pay"]["id"])
+                if cur and cur["state"] != "pending":
+                    _pdf_arrived(cur["state"])
+                    return
+                _pager_paint()
+                if st["mode"] != "pay":
+                    return
+                left = pay_manual_wait_left(st["pay"])
+                if left > 0:
+                    btn_gen.configure(text=pay_wait_text(left), state="disabled")
+                else:
+                    btn_gen.configure(text=gen_text, state="normal" if not busy[0] else "disabled")
+            except Exception as _e: _log_silent("manual_wait_tick", _e)
+
+        def _pdf_arrived(state="pdf"):
+            # القراءة اللي معروضة اتقفلت (الـ PDF وصل، أو اتعمل بيها يدوي من الشريط) ← تتشال من «◀ ▶»
+            gone = st["pay"]
+            try:
+                pager["rows"] = [r for r in pager["rows"] if not gone or r["id"] != gone["id"]]
+                if pager["i"] >= len(pager["rows"]):
+                    pager["i"] = len(pager["rows"]) - 1
+            except Exception as _e: _log_silent("manual_pager_drop", _e)
+            msg_txt = pay_pdf_arrived_msg() if state == "pdf" else T2("القراءة دي اتعمل بيها يدوي خلاص", "This reading was already used")
+            if st["mode"] == "sup":   # المشرف: الشاشة تفضل إدخال حر (من غير حجز القراءة)
+                st["pay"] = None
+                lbl_src.configure(text=msg_txt); lbl_src_amt.configure(text="")
+                _pager_paint()
+                if not pager["rows"] and wait["timer"]: wait["timer"].stop()
+                return
+            wait["arrived"] = True
+            lbl_src.configure(text=msg_txt)
+            lbl_src_amt.configure(text="")
+            btn_gen.configure(text=gen_text, state="disabled")
+            _pager_paint()
+            if pager["rows"]:
+                lbl_pg.configure(text=T2(f"في {len(pager['rows'])} قراءة تانية مستنية — دوس ◀ ▶",
+                                         f"{len(pager['rows'])} other pending — use ◀ ▶"))
+                btn_pg_prev.configure(state="normal"); btn_pg_next.configure(state="normal")
+                pg_row.setVisible(True)
+                if wait["timer"]: wait["timer"].stop()
+            else:
+                if wait["timer"]: wait["timer"].stop()
+                pg_row.setVisible(False)
+                QTimer.singleShot(4000, lambda: (win.winfo_exists() and wait["arrived"] and not busy[0]) and win.destroy())
+
+        def _pager_go(step):
+            if busy[0] or st["mode"] not in ("pay", "sup") or not pager["rows"]:
+                return
+            rows_ = pager["rows"]
+            i = pager["i"] + step if not wait["arrived"] else max(0, min(len(rows_) - 1, pager["i"]))
+            while 0 <= i < len(rows_):
+                cur = pay_get(rows_[i]["id"])
+                if cur and cur["state"] == "pending":
+                    break
+                rows_.pop(i)   # اتقفلت في النص ← تتشال
+                if step < 0:
+                    i -= 1
+            if not (0 <= i < len(rows_)):
+                _pager_paint(); return
+            pager["i"] = i
+            p = rows_[i]
+            st["pay"] = p
+            wait["arrived"] = False
+            _fill_pay(p)
+            if st["mode"] == "pay":
+                set_locked(True)
+            _pager_paint()
+            if wait["timer"] is not None and not wait["timer"].isActive():
+                wait["timer"].start()
+            _wait_tick()
 
         def save(event=None):
-            if busy[0]:
+            if busy[0] or wait["arrived"]:
                 return
             if st["mode"] == "lock":
                 ask_code(); return
+            if st["mode"] == "sup" and getattr(win, "_a2r_sup_mode", False) and not self.is_supervisor:
+                messagebox.showwarning(T2("وضع المشرف خلص", "Supervisor mode ended"),
+                                       T2("وضع المشرف خلص — ادخل تاني.", "Supervisor mode ended — log in again."), parent=win)
+                win.destroy(); return
+            if st["mode"] == "pay" and st["pay"]:
+                if pay_manual_wait_left(st["pay"]) > 0:   # v119b (A1): Enter بدري مايولّدش
+                    _wait_tick(); return
+                busy[0] = True
+                try: btn_gen.configure(state="disabled")
+                except Exception as _e: _log_silent("manual_save_btn0", _e)
+                _pid = st["pay"]["id"]
+                _folder = self.get_clean_path() or DEFAULT_RECEIPTS_DIR
+
+                def _bg():
+                    arrived = pay_precheck_pdf(_pid, _folder)
+                    self.run_on_main(lambda: _after_check(arrived))
+
+                def _after_check(arrived):
+                    try:
+                        if not win.winfo_exists():
+                            return
+                    except Exception:
+                        return
+                    if arrived:
+                        busy[0] = False
+                        _pdf_arrived()
+                        return
+                    busy[0] = False
+                    _do_save()
+                threading.Thread(target=_bg, daemon=True).start()
+                return
+            _do_save()
+
+        def _do_save():
+            if busy[0]:
+                return
             busy[0] = True
             try: btn_gen.configure(state="disabled")
             except Exception as _e: _log_silent("manual_save_btn", _e)
@@ -16723,7 +21016,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 amt = p0["amount"] if st["mode"] == "pay" else parse_manual_amount(e_a.get())
                 if amt is None:
                     if e_a.get().strip():
-                        messagebox.showwarning("Error", "Invalid amount", parent=win)
+                        messagebox.showwarning(T2("خطأ", "Error"), T2("المبلغ مش مظبوط", "Invalid amount"), parent=win)
+                    else:
+                        messagebox.showwarning(T2("تنبيه", "Notice"), T2("اكتب المبلغ", "Enter the amount"), parent=win)
                     return
                 dest = self.get_clean_path()
                 file_base, now_dt = unique_manual_filename(dest, amt, datetime.datetime.now())
@@ -16741,11 +21036,13 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     n_val = e_name.get().strip() or "-"
 
                 if not REPORTLAB_AVAILABLE:
-                    messagebox.showerror("Error", "ReportLab is not installed!", parent=win)
+                    messagebox.showerror(T2("خطأ", "Error"), T2("مكتبة ReportLab مش موجودة!", "ReportLab is not installed!"), parent=win)
                     return
 
                 # كل قراءة لإيصال يدوي واحد، وكل كود لإيصال واحد
-                if p0 is not None and st["mode"] in ("pay", "sup"):
+                # v119b (A2): المشرف ← القراءة تتحجز بس لو بيانات البوابة زي ما هي (لو كتب معاملة تانية ← يدوي عادي)
+                p0 = manual_claim_decide(st["mode"], p0, amt, u_val, p_val, n_val)
+                if p0 is not None:
                     if pay_claim(p0["id"], file_base):
                         claimed["pay"] = p0["id"]
                     elif st["mode"] == "pay":
@@ -16753,6 +21050,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
                                                T2("القراءة دي اتعمل بيها قبل كده أو وصل الإيصال بتاعها",
                                                   "This reading was already used or its PDF arrived"), parent=win)
                         return
+                    else:   # v119b: المشرف والحجز فشل ← الشكل اليدوي العادي (مش إيصال تاني بنفس رقم القراءة)
+                        p0 = None
+                        self._tray_notify(T2("القراءة دي اتعمل بيها قبل كده — اليدوي طلع بالشكل اليدوي العادي",
+                                             "That reading was already used — the manual receipt uses the plain manual layout"))
                 if st["mode"] == "code":
                     if not otp_burn(st["code"], file_base):
                         messagebox.showwarning(T2("تنبيه", "Notice"),
@@ -16761,8 +21062,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     claimed["code"] = st["code"]
 
                 self.printed_receipts_set.add(file_base)
-                make_manual_pdf(full_path, p0 if (p0 is not None and st["mode"] in ("pay", "sup")) else None,
-                                u_val, p_val, n_val, amt, now_dt)
+                make_manual_pdf(full_path, p0, u_val, p_val, n_val, amt, now_dt)
                 claimed["pay"] = claimed["code"] = None
                 db_ok = True
                 try:
@@ -16771,25 +21071,31 @@ class MainWindow(QWidget, core.ConsoleLogic):
                         conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) VALUES (?, ?, ?, ?, ?, ?)",
                                      (u_val, p_val, n_val, amt, f"{date_tag} {t_stamp}", file_base))
                         conn.commit()
+                        vault_mirror_touch()   # v119
                     finally:
                         conn.close()
                 except Exception as ex_db:
                     db_ok = False
                     log_exception("insert_vault", ex_db)
                 if not db_ok:
-                    messagebox.showwarning("Warning", "The receipt was created, but its details (unit / plate / name) "
-                                                      "could not be saved. See app_log.txt.", parent=win)
+                    messagebox.showwarning(T2("تنبيه", "Warning"),
+                                           T2("الإيصال اتعمل، بس بياناته (الوحدة / اللوحة / الاسم) ماتحفظتش. شوف app_log.txt.",
+                                              "The receipt was created, but its details (unit / plate / name) "
+                                              "could not be saved. See app_log.txt."), parent=win)
 
                 if self.auto_print_enabled:
                     try: self._print_queue.put(full_path)
                     except Exception as _e: _log_silent("manual_print_queue", _e)
-
-                try: _startfile(full_path)
-                except Exception as _e: _log_silent("save#1", _e)
+                    # v119b phase 3 (C3): الطباعة التلقائية شغالة ← مانفتحش عارض الـ PDF (بيسرق الشاشة من البوابة)
+                    self._tray_notify(T2("✓ اتعمل اليدوي واتبعت للطابعة", "✓ Manual receipt created and sent to the printer"))
+                else:
+                    try: _startfile(full_path)
+                    except Exception as _e: _log_silent("save#1", _e)
                 done = True
                 win.destroy()
             except Exception as ex_save:
-                messagebox.showerror("Error", f"Failed to generate manual receipt:\n{str(ex_save)}", parent=win)
+                messagebox.showerror(T2("خطأ", "Error"), T2(f"مقدرناش نعمل الإيصال اليدوي:\n{str(ex_save)}",
+                                                            f"Failed to generate manual receipt:\n{str(ex_save)}"), parent=win)
             finally:
                 if claimed["pay"]:
                     pay_unclaim(claimed["pay"])
@@ -16799,9 +21105,25 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     busy[0] = False
                     try: btn_gen.configure(state="normal")
                     except Exception as _e: _log_silent("manual_save_btn2", _e)
+                    _wait_tick()
 
-        for _ent in (e_a, e_name, e_p):
-            _ent.bind("<Return>", save)
+        # v119b phase 3 (C8): الإدخال الحر (مشرف/كود) ← Enter ينقل للخانة اللي بعدها، والتوليد من آخر خانة أو Ctrl+Enter.
+        # من قراءة البوابة (الخانات مقفولة) Enter بيولّد زي الأول.
+        def _enter_from(nxt):
+            def _h(event=None):
+                if st["mode"] in ("sup", "code") and nxt is not None:
+                    try: nxt.setFocus(); nxt.selectAll()
+                    except Exception as _e: _log_silent("manual_enter_next", _e)
+                    return
+                save()
+            return _h
+        e_a.bind("<Return>", _enter_from(e_name))
+        e_name.bind("<Return>", _enter_from(e_p))
+        e_p.bind("<Return>", _enter_from(None))
+        try:
+            for _ks in ("Ctrl+Return", "Ctrl+Enter"):
+                _sc = QShortcut(QKeySequence(_ks), win); _sc.activated.connect(save)
+        except Exception as _e: _log_silent("manual_ctrl_enter", _e)
         btn_gen = Button(tr("manual_generate_btn"), command=save, role="primary", big=True, icon="pdf")
         btn_cancel = Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True)
         btn_cancel.setFixedWidth(82)
@@ -16821,7 +21143,766 @@ class MainWindow(QWidget, core.ConsoleLogic):
             h += 76
         if st["mode"] == "lock":
             btn_gen.configure(state="disabled")
+        if st["mode"] in ("pay", "sup") and st["pay"]:   # v119b (A1) + phase 3 (C2): العدّاد + متابعة وصول الـ PDF
+            _t = QTimer(win); _t.setInterval(1000); _t.timeout.connect(_wait_tick)
+            wait["timer"] = _t
+            _pager_paint()
+            _wait_tick()
+            if not wait["arrived"] and st["pay"]:
+                _t.start()
+        if len(pager["rows"]) > 1:
+            h += 36
         win.show_centered(self, 400, h, focus=(code_widgets[-1] if st["mode"] == "lock" and code_widgets else e_a))
+
+    # ======================================================================
+    # v119b phase 4: «⚙️ الإعدادات» — للمشرف بس (أساسي أو كود). نفس الشكل والأدوات الموجودة.
+    # ======================================================================
+    def open_settings_hub(self, page=0):
+        if not getattr(self, "is_supervisor", False):
+            return None
+        from PySide6.QtWidgets import QStackedWidget, QScrollArea, QPlainTextEdit
+        old = getattr(self, "_hub_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                try: old._hub_go(page)
+                except Exception as _e: _log_silent("hub_go", _e)
+                old.lift(); old.focus_force()
+                return old
+        except Exception as _e: _log_silent("hub_dup", _e)
+        win = Window(self, title=T2("⚙️ الإعدادات", "⚙️ Settings"), resizable=True)
+        win._a2r_sup_win = True
+        self._hub_win = win
+        is_main = (self.sup_kind == "main")
+        root = QHBoxLayout(win); root.setContentsMargins(10, 10, 10, 10); root.setSpacing(10)
+        side = QVBoxLayout(); side.setSpacing(4)
+        stack = QStackedWidget()
+        stack.setObjectName("a2rHubStack"); stack.setStyleSheet("QStackedWidget#a2rHubStack{background:transparent;}")
+        tabs = []
+
+        def _page(title_ar, title_en):
+            sa = QScrollArea(); sa.setFrameShape(QFrame.NoFrame); sa.setWidgetResizable(True)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            inner = QWidget(); lay = QVBoxLayout(inner); lay.setContentsMargins(4, 2, 4, 8); lay.setSpacing(8)
+            lay.addWidget(Label(T2(title_ar, title_en), size=11, color_key="acc"))
+            # نفس الشفافية اللي في _fit_in_scroll (الخلفية بتاعة الشباك والثيم زي ما هي)
+            sa.setObjectName("a2rHubSa"); sa.viewport().setObjectName("a2rHubVp"); inner.setObjectName("a2rHubIn")
+            sa.setStyleSheet("QScrollArea#a2rHubSa{background:transparent;border:none;}"
+                             "QWidget#a2rHubVp{background:transparent;}QWidget#a2rHubIn{background:transparent;}")
+            sa.setWidget(inner)
+            stack.addWidget(sa)
+            b = Button(T2(title_ar, title_en), role="soft")
+            idx = len(tabs)
+            b.configure(command=lambda i=idx: go(i))
+            tabs.append(b); side.addWidget(b)
+            return lay
+
+        def go(i):
+            i = max(0, min(int(i), stack.count() - 1))
+            stack.setCurrentIndex(i)
+            for j, b in enumerate(tabs):
+                try: b.set_role("primary" if j == i else "soft")
+                except Exception as _e: _log_silent("hub_tab_role", _e)
+        win._hub_go = go
+
+        def card(lay, title_ar, title_en):
+            c = Card(); cl = QVBoxLayout(c); cl.setContentsMargins(12, 10, 12, 10); cl.setSpacing(5)
+            cl.addWidget(Label(T2(title_ar, title_en), size=9.4))
+            lay.addWidget(c)
+            return cl
+
+        def note(cl, ar, en, key="muted"):
+            l = Label(T2(ar, en), size=8.2, bold=False, color_key=key, wrap=True)
+            cl.addWidget(l)
+            return l
+
+        def row(cl, ar, en, w):
+            cl.addLayout(hbox(Label(T2(ar, en), size=8.6, bold=False), None, w, spacing=6))
+
+        def num(key, width=90):
+            e = Entry(justify="center"); e.setFixedWidth(width); e.setMinimumHeight(28)
+            v = hub_get(key)
+            e.insert(0, f"{v:g}" if isinstance(v, float) else str(v))
+            return e
+
+        def sw(key):
+            s = Switch()
+            s.select() if hub_get(key) else s.deselect()
+            return s
+
+        def saver(cl, fields, after=None):
+            """زرار «حفظ» للكارت: {مفتاح: ودجت} ← hub_set_many (لو قيمة غلط مفيش حاجة بتتحفظ)."""
+            msg = Label("", size=8.2, bold=False, wrap=True)
+            def _save():
+                upd = {}
+                for k, w in fields.items():
+                    if isinstance(w, Switch): upd[k] = bool(w.get())
+                    elif isinstance(w, Combo): upd[k] = w.get()
+                    else: upd[k] = w.get()
+                ok, info = hub_set_many(upd)
+                if not ok:
+                    msg.set_color_key("bad"); msg.configure(text=info); return
+                msg.set_color_key("good"); msg.configure(text=T2("اتحفظ ✓", "Saved ✓") if info else T2("مفيش تغيير", "No change"))
+                if after:
+                    try: after(info)
+                    except Exception as _e: _log_silent("hub_after_save", _e)
+            def _defaults():
+                for k, w in fields.items():
+                    d = HUB_SPECS[k][0]
+                    if isinstance(w, Switch): w.select() if d else w.deselect()
+                    elif isinstance(w, Combo): w.set(str(d))
+                    else:
+                        w.delete(0, "end"); w.insert(0, f"{d:g}" if isinstance(d, float) else str(d))
+                msg.set_color_key("muted"); msg.configure(text=T2("رجعت للافتراضي — دوس «حفظ»", "Defaults filled — press Save"))
+            cl.addLayout(hbox(Button(T2("حفظ", "Save"), command=_save, role="primary"),
+                              Button(T2("↺ الافتراضي", "↺ Defaults"), command=_defaults), None, spacing=6))
+            cl.addWidget(msg)
+
+        def link(cl, ar, en, fn, role=None):
+            cl.addWidget(Button(T2(ar, en), command=fn, role=role))
+
+        def txtbox(lines, h=180):
+            t = QPlainTextEdit(); t.setReadOnly(True); t.setMinimumHeight(h)
+            t.setLayoutDirection(Qt.LeftToRight)
+            try:   # ألوان الثيم الحالي (زي خانات الكتابة)
+                p_ = ThemeState.p()
+                t.setStyleSheet(f"QPlainTextEdit{{background:{p_['input']};color:{p_['text']};border:1px solid {p_['border']};"
+                                f"border-radius:8px;selection-background-color:{p_['sel']};selection-color:{p_['sel_text']};}}")
+            except Exception as _e: _log_silent("hub_txt_style", _e)
+            t.setPlainText("\n".join(lines))
+            return t
+
+        def info(ar, en, ok=True):
+            (messagebox.showinfo if ok else messagebox.showerror)(T2("الإعدادات", "Settings"), T2(ar, en), parent=win)
+
+        folder = self.get_clean_path() or DEFAULT_RECEIPTS_DIR
+
+        # ---------------- 1) عام ----------------
+        lay = _page("🧭 عام", "🧭 General")
+        cl = card(lay, "🌐 اللغة • 🔊 الصوت • 🎨 الشكل", "🌐 Language • 🔊 Sound • 🎨 Look")
+        cl.addLayout(hbox(Button(T2("🌐 عربي / English", "🌐 عربي / English"), command=self.toggle_language),
+                          Button(T2("🔊 الصوت (تشغيل/كتم)", "🔊 Sound on/off"), command=self.toggle_mute),
+                          Button(T2("فاتح / غامق", "Light / Dark"), command=self._toggle_mode), None, spacing=6))
+        _i = 0 if self.current_lang == "ar" else 1
+        cb_pal = Combo(values=[ui.PALETTE_LABELS[k][_i] for k in ui.PALETTES], readonly=True,
+                       command=lambda v: self._theme_picked(v))
+        cb_pal.set(ui.PALETTE_LABELS[ui.theme_palette(ThemeState.key)][_i]); cb_pal.setMinimumWidth(160)
+        row(cl, "لون البرنامج:", "Palette:", cb_pal)
+        link(cl, "↺ الإعدادات الافتراضية للشكل (صوت/شكل/لغة/مقاس النوافذ)", "↺ Look defaults (sound/look/language/window sizes)",
+             self.reset_ui_defaults)
+        note(cl, "كثافة العرض بتتظبط لوحدها حسب حجم الشاشة.", "Display density adapts to the screen size automatically.")
+        cl = card(lay, "🚀 التشغيل والتصغير", "🚀 Startup & minimize")
+        s_auto = sw("autostart")
+        row(cl, "يفتح مع الويندوز (في الميني)", "Start with Windows (mini)", s_auto)
+        cb_min = Combo(values=[str(x) for x in HUB_SPECS["auto_min_sec"][2]], readonly=True); cb_min.set(str(hub_get("auto_min_sec")))
+        row(cl, "يصغّر النسخة الكاملة بعد سكون (ثانية):", "Auto-minimize after idle (s):", cb_min)
+        note(cl, "15 ث لو في شباك مفتوح و5 ث بعد الطباعة زي ما هم.", "15 s with an open window and 5 s after printing stay as they are.")
+        saver(cl, {"autostart": s_auto, "auto_min_sec": cb_min}, after=lambda ch: setup_windows_autostart() if "autostart" in ch else None)
+        cl = card(lay, "ℹ️ عن البرنامج", "ℹ️ About")
+        _pc = otp_info().get("pcid") or T2("مش متسجّل", "not set")
+        for a_, e_ in ((f"A2R SYSTEM {APP_VERSION} — التحديث يدوي", f"A2R SYSTEM {APP_VERSION} — manual updates"),
+                       (f"نسخة الإضافة المدمجة: {EXT_VERSION}", f"Embedded extension: {EXT_VERSION}"),
+                       (f"رقم الجهاز: {_pc}", f"PC number: {_pc}")):
+            note(cl, a_, e_, key="text")
+        cl.addWidget(txtbox([f"DB: {DB_FILE}", f"Config: {CONFIG_FILE}", f"Log: {LOG_FILE}", f"Reports: {DOCUMENTS_DIR}",
+                             f"Receipts: {folder}", f"Extension: {CHROME_EXT_DIR}", f"Mirror: {VAULT_MIRROR_DIR}"], h=120))
+        lay.addStretch(1)
+
+        # ---------------- 2) الطباعة ----------------
+        lay = _page("🖨 الطباعة", "🖨 Printing")
+        cl = card(lay, "🧾 مقاس الورق", "🧾 Paper size")
+        note(cl, f"المقاس الحالي: {print_paper_label()} — جوه الشباك فيه «طباعة تجربة».",
+             f"Current: {print_paper_label()} — the window has a test print.", key="text")
+        link(cl, "⚙️ مقاس الطباعة", "⚙️ Print size", self.fix_printer_paper_action, role="primary")
+        link(cl, "🧾 إيصال التصوير", "🧾 Photocopy slip", self.print_slip)
+        cl = card(lay, "↔ ظبط إيصال التصوير", "↔ Photocopy slip tuning")
+        f_slip = {k: num(k) for k in ("slip_off_x", "slip_off_y", "slip_scale", "slip_gap", "slip_margin", "slip_pad", "slip_max_h")}
+        for k, (ar, en) in (("slip_off_x", ("إزاحة يمين(+)/شمال(−) مم (−5…5):", "Offset right/left mm:")),
+                            ("slip_off_y", ("إزاحة فوق(+)/تحت(−) مم (−5…5):", "Offset up/down mm:")),
+                            ("slip_scale", ("حجم الخط (0.7…1.5):", "Text scale:")),
+                            ("slip_gap", ("المسافة بين الأسطر (0…0.5):", "Line gap:")),
+                            ("slip_margin", ("الهامش مم (0…6):", "Margin mm:")),
+                            ("slip_pad", ("المسافة جوه الإطار (0…20):", "Inner padding:")),
+                            ("slip_max_h", ("أقصى طول مم (0 = من غير حد):", "Max height mm (0 = none):"))):
+            row(cl, ar, en, f_slip[k])
+        note(cl, "ده لإيصال التصوير بس — ملخص الفحص بتاع POS2 زي ما هو.", "Photocopy slip only — the POS2 summary slip is unchanged.")
+        saver(cl, f_slip)
+        cl = card(lay, "🖨 الطابعة", "🖨 Printer")
+        names = [""]
+        try:
+            from PySide6.QtPrintSupport import QPrinterInfo
+            names += [n for n in QPrinterInfo.availablePrinterNames() if n]
+        except Exception as _e: _log_silent("hub_printers", _e)
+        cb_pr = Combo(values=names); cb_pr.set(hub_get("printer_name")); cb_pr.setMinimumWidth(220)
+        row(cl, "الطابعة (فاضي = الافتراضية في الويندوز):", "Printer (empty = Windows default):", cb_pr)
+        saver(cl, {"printer_name": cb_pr})
+        note(cl, f"عرض الطباعة بيمشي مع مقاس الورق المختار ({print_paper_label()}).",
+             f"Print width follows the chosen paper size ({print_paper_label()}).")
+        cl = card(lay, "🗂 فولدر الطباعة المؤقت", "🗂 Print temp folder")
+        cl.addLayout(hbox(Button(T2("📂 افتح", "📂 Open"), command=lambda: (os.makedirs(PRINT_TEMP_DIR, exist_ok=True), _startfile(PRINT_TEMP_DIR))),
+                          Button(T2("🧹 نضّف", "🧹 Clean"), command=lambda: _clean()), None, spacing=6))
+        def _clean():
+            n_, s_ = temp_cleanup()
+            info(f"اتمسح {n_} ملف ({fmt_bytes(s_)})", f"Removed {n_} files ({fmt_bytes(s_)})")
+        lay.addStretch(1)
+
+        # ---------------- 3) البوابة والإضافة ----------------
+        lay = _page("🌐 البوابة والإضافة", "🌐 Portal & extension")
+        cl = card(lay, "🌐 البوابة", "🌐 Portal")
+        link(cl, "🌐 فتح كروم على البوابة", "🌐 Open Chrome on the portal", self.open_chrome_browser, role="primary")
+        def _ext_folder():
+            p_ = ensure_chrome_extension_extracted()
+            if p_ and os.path.isdir(p_): _startfile(p_)
+        link(cl, "🧩 فولدر إضافة كروم", "🧩 Chrome extension folder", _ext_folder)
+        def _reextract():
+            p_ = ensure_chrome_extension_extracted()
+            info("اتكتبت ملفات الإضافة من جديد ✓ — اعمل ↻ للإضافة في chrome://extensions" if p_ else "ماتكتبتش — شوف app_log.txt",
+                 "Extension files rewritten ✓ — press ↻ in chrome://extensions" if p_ else "Failed — see app_log.txt", ok=bool(p_))
+        link(cl, "♻️ إعادة فك الإضافة من البرنامج", "♻️ Re-extract the extension", _reextract)
+        note(cl, "«🔄 ظبط الإضافة» (زوم 100% والشريط) من ⚙ جوه الشريط في كروم.", "«🔄 Fix extension» is in ⚙ inside the Chrome sidebar.")
+        cl = card(lay, "📡 الحالة", "📡 Status")
+        st_ = ext_stale()
+        cl.addWidget(Label(st_["text"] if st_ else T2(f"الإضافة: {EXT_VERSION} ✓ (مفيش نسخة قديمة اتشافت آخر 3 دقايق)",
+                                                      f"Extension: {EXT_VERSION} ✓ (no old version seen in the last 3 min)"),
+                           size=8.4, bold=False, color_key="warn" if st_ else "good", wrap=True))
+        sk = clock_skew() if hub_get("clock_warn") else None
+        cl.addWidget(Label(sk["text"] if sk else T2("ساعة الجهاز: مظبوطة أو مش معروفة لسه", "PC clock: OK or not known yet"),
+                           size=8.4, bold=False, color_key="warn" if sk else "muted", wrap=True))
+        def _clock_settings():
+            try: os.startfile(CLOCK_SETTINGS_URI)
+            except Exception as _e: _log_silent("hub_clock_settings", _e)
+        link(cl, "🕐 افتح إعدادات الوقت في الويندوز", "🕐 Open Windows time settings", _clock_settings)
+        note(cl, f"المنفذ المحلي: 127.0.0.1:{LOCAL_BRIDGE_PORT} (عرض بس)", f"Local bridge: 127.0.0.1:{LOCAL_BRIDGE_PORT} (view only)", key="text")
+        cl.addWidget(Label(T2("مفتاح الربط: موجود ✓", "Bridge key: present ✓") if bridge_token_present()
+                           else T2("مفتاح الربط: لسه", "Bridge key: not yet"), size=8.2, bold=False))
+        note(cl, "📥 استلام إيصالات كروم: سويتش «كروم» في الشريط — بيظهر لمستخدم A2R بس والافتراضي متوقف.",
+             "📥 Chrome ingest: the «Chrome» switch in the rail — A2R user only, default off.")
+        cl = card(lay, "⏳ دخول المشرف من الشريط", "⏳ Sidebar supervisor login")
+        e_ttl = num("ext_sup_min")
+        row(cl, "يقفل بعد سكون (دقيقة، 5…30):", "Locks after idle (min, 5–30):", e_ttl)
+        saver(cl, {"ext_sup_min": e_ttl})
+        lay.addStretch(1)
+
+        # ---------------- 4) اليدوي والأكواد ----------------
+        lay = _page("🔑 اليدوي والأكواد", "🔑 Manual & codes")
+        cl = card(lay, "🔑 أكواد اليدوي", "🔑 Manual codes")
+        oi = otp_info()
+        note(cl, (f"رقم الجهاز {oi.get('pcid')} — اتستخدم {int(oi.get('used') or 0)} كود" if oi.get("set") else "رقم الجهاز مش متسجّل")
+             + (" — الأكواد القديمة (4) واقفة" if oi.get("v2") else ""),
+             (f"PC {oi.get('pcid')} — {int(oi.get('used') or 0)} codes used" if oi.get("set") else "PC number not set"), key="text")
+        link(cl, "🔑 أكواد اليدوي (رقم الجهاز)", "🔑 Manual codes (PC number)", lambda: self.open_otp_settings(win), role="primary")
+        link(cl, "📋 آخر قراءات الدفع ▾", "📋 Latest payment readings ▾", self.open_manual_menu)
+        note(cl, f"قراءة الدفع بتفضل متاحة لليدوي {int(_PAY_LIST_SEC // 3600)} ساعات (عرض بس).",
+             f"A payment reading stays available for {int(_PAY_LIST_SEC // 3600)} h (view only).")
+        cl = card(lay, "💵 الحد الأقصى لمبلغ اليدوي", "💵 Manual amount limit")
+        e_max = num("manual_max", 120)
+        row(cl, "أقصى مبلغ (1,000 … 10,000,000):", "Max amount:", e_max)
+        saver(cl, {"manual_max": e_max})
+        cl = card(lay, "🧾 سجل دخول المشرف البديل", "🧾 Substitute supervisor log")
+        h1 = sup_code_history(1000)
+        cl.addWidget(txtbox([f"{t_}   {c_}" for c_, t_ in h1] or [T2("مفيش", "none")], h=110))
+        cl = card(lay, "🧾 سجل أكواد اليدوي", "🧾 Manual code log")
+        h2 = manual_code_history()
+        cl.addWidget(txtbox([f"{w_}   {c_}   {a_}   {f_}" for w_, c_, f_, a_ in h2] or [T2("مفيش", "none")], h=150))
+        note(cl, "الكود نفسه عمره ما بيظهر — رقمه بس («07-#12»).", "Code values are never shown — only their number.")
+        cl = card(lay, "🔒 قفل محاولات الكود الغلط", "🔒 Wrong-code lockout")
+        ls = code_locks_status()
+        cl.addWidget(Label(
+            T2(f"كود اليدوي: {('مقفول ' + str(ls['otp']) + ' ث') if ls['otp'] else 'مفتوح'} • "
+               f"كود المشرف البديل: {('مقفول ' + str(ls['sotp']) + ' ث') if ls['sotp'] else 'مفتوح'}",
+               f"Manual code: {ls['otp']}s • Substitute code: {ls['sotp']}s"), size=8.4, bold=False))
+        link(cl, "🔓 فك القفل (منطقة الخطر)", "🔓 Unlock (danger zone)", lambda: go(8))
+        cl = card(lay, "🧮 أدوات", "🧮 Tools")
+        cl.addLayout(hbox(Button(tr("ins_calc"), command=self.open_ins_calc),
+                          Button(T2("💵 حاسبة الكاش", "💵 Cash counter"), command=self.open_cash_counter), None, spacing=6))
+        lay.addStretch(1)
+
+        # ---------------- 5) الأرشيف والنسخ ----------------
+        lay = _page("🗄 الأرشيف والنسخ", "🗄 Archive & backup")
+        cl = card(lay, "📂 الأرشيف", "📂 Archive")
+        note(cl, f"فولدر الإيصالات: {folder} (Downloads — بيرجع له كل تشغيل)", f"Receipts folder: {folder}", key="text")
+        cl.addLayout(hbox(Button(T2("📚 سجل الأرشيف", "📚 Archive history"), command=self.open_archive_history, role="primary"),
+                          Button(T2("📦 أرشفة الآن", "📦 Archive now"), command=self.open_downloads_archiver_dialog), None, spacing=6))
+        cl.addLayout(hbox(Button(T2("📂 فولدر الأرشيف", "📂 Archive folder"), command=lambda: _startfile(ensure_archive_root(folder))),
+                          Button(T2("🗄️ النسخة الاحتياطية", "🗄️ Backup folder"),
+                                 command=lambda: _startfile(ARCHIVE_BACKUP_DIR) if os.path.isdir(ARCHIVE_BACKUP_DIR) else None),
+                          Button(T2("🔄 تحديث + نسخ", "🔄 Refresh + Backup"), command=lambda: (self._start_archive_maintenance(folder),
+                                 quiet_toast("A2R SYSTEM", T2("الفهرسة والنسخ شغالين في الخلفية", "Indexing + backup running")))),
+                          None, spacing=6))
+        note(cl, "♻️ إعادة الأرشفة من «⚙️ المزيد ▾» في سجل الأرشيف، و«كل الأيام» من منطقة الخطر.",
+             "♻️ Re-archive is in the archive window's «More ▾»; «all days» is in the danger zone.")
+        e_arch = num("archive_min")
+        row(cl, "الأرشفة التلقائية كل (دقيقة، 5…30):", "Auto-archive every (min, 5–30):", e_arch)
+        e_emp = num("emp_days")
+        row(cl, "أيام عرض الأرشيف للموظف (1…31):", "Employee archive days (1–31):", e_emp)
+        saver(cl, {"archive_min": e_arch, "emp_days": e_emp})
+        cl = card(lay, "💾 قاعدة البيانات", "💾 Database")
+        e_keep = num("db_keep_days")
+        row(cl, "نسخ القاعدة المؤرخة (يوم، 7…60):", "Dated DB backups (days, 7–60):", e_keep)
+        saver(cl, {"db_keep_days": e_keep})
+        def _db_now():
+            ok_ = db_backup_now()
+            info("اتعملت نسخة من القاعدة ✓" if ok_ else "النسخة ماتعملتش — شوف app_log.txt",
+                 "Database backed up ✓" if ok_ else "Backup failed — see app_log.txt", ok=ok_)
+        def _db_check():
+            ok_, det = db_quick_ok(DB_FILE)
+            n_ = len(db_backup_candidates())
+            info((f"القاعدة سليمة ✓ — النسخ السليمة: {n_}" if ok_ else f"القاعدة فيها مشكلة: {det} — النسخ السليمة: {n_} (الاسترجاع من منطقة الخطر)"),
+                 (f"Database OK ✓ — good backups: {n_}" if ok_ else f"Database problem: {det} — good backups: {n_}"), ok=ok_)
+        cl.addLayout(hbox(Button(T2("💾 نسخة دلوقتي", "💾 Back up now"), command=_db_now),
+                          Button(T2("🩺 فحص السلامة", "🩺 Integrity check"), command=_db_check), None, spacing=6))
+        lay.addStretch(1)
+
+        # ---------------- 6) الموظفين ----------------
+        lay = _page("👥 الموظفين", "👥 Employees")
+        cl = card(lay, "👥 حسابات الموظفين على الجهاز", "👥 Employee accounts on this PC")
+        lbl_emp = Label(T2(f"دخل على الجهاز ده {emp_accounts_count()} حساب", f"{emp_accounts_count()} accounts on this PC"), size=8.6, bold=False)
+        cl.addWidget(lbl_emp)
+        note(cl, "باسوردات الموظفين والمشرف ثابتة جوه البرنامج — تغييرها بيبقى في نسخة جديدة من أحمد.",
+             "Employee and supervisor passwords are fixed in the program — changing them needs a new version from Ahmed.")
+        def _emp_clear():
+            if not messagebox.askyesno(T2("إلغاء حسابات الجهاز", "Clear PC accounts"),
+                                       T2("كل موظف هيدخل تاني بباسورده. الباسوردات نفسها مش هتتغير. تكمّل؟",
+                                          "Every employee logs in again. Passwords stay the same. Continue?"), parent=win, default="no"):
+                return
+            if self.sup_kind != "main" and not self._ask_main_sup_password(win, T2("إلغاء حسابات الجهاز", "Clear PC accounts")):
+                return
+            ok_, n_ = emp_accounts_clear()
+            try: logging.warning("[settings] employee accounts cleared (%s) by %s", n_, session_actor_label(self))
+            except Exception as _e: _log_silent("emp_clear_log", _e)
+            lbl_emp.configure(text=T2(f"دخل على الجهاز ده {emp_accounts_count()} حساب", f"{emp_accounts_count()} accounts on this PC"))
+            info(f"اتلغى {n_} حساب ✓" if ok_ else "ماتلغاش — شوف app_log.txt", f"Cleared {n_} ✓" if ok_ else "Failed", ok=ok_)
+        link(cl, "🚪 إلغاء حسابات الجهاز", "🚪 Clear PC accounts", _emp_clear)
+        cl = card(lay, "🔒 قفل محاولات المشرف", "🔒 Supervisor lockout")
+        r_ = sup_lock_remaining()
+        note(cl, (f"مقفول {r_} ث" if r_ else "مفتوح") + " — 5 غلط = 30 ث وبتتضاعف لحد 10 د.",
+             (f"Locked {r_}s" if r_ else "Open") + " — 5 wrong = 30 s, doubling up to 10 min.", key="text")
+        note(cl, "🔑 الدخول بكود مشرف بديل من شاشة الدخول.", "🔑 Substitute supervisor code is on the login screen.")
+        lay.addStretch(1)
+
+        # ---------------- 7) التنبيهات ----------------
+        lay = _page("🔔 التنبيهات", "🔔 Alerts")
+        cl = card(lay, "⏱ تنبيه الإيصال", "⏱ Receipt alert")
+        e_pay = Entry(justify="center"); e_pay.setFixedWidth(90); e_pay.insert(0, str(pay_alert_sec()))
+        row(cl, f"دفع من غير إيصال بعد (ثانية، {PAY_ALERT_MIN}…{PAY_ALERT_MAX}):", "Payment without receipt after (s):", e_pay)
+        m_pay = Label("", size=8.2, bold=False)
+        def _pay_save():
+            try: v = int(_hub_num(e_pay.get()))
+            except Exception: v = -1
+            if not (PAY_ALERT_MIN <= v <= PAY_ALERT_MAX):
+                m_pay.set_color_key("bad"); m_pay.configure(text=T2(f"من {PAY_ALERT_MIN} لـ {PAY_ALERT_MAX}", "Out of range")); return
+            pay_alert_set(v); m_pay.set_color_key("good"); m_pay.configure(text=T2("اتحفظ ✓", "Saved ✓"))
+        cl.addLayout(hbox(Button(T2("حفظ", "Save"), command=_pay_save, role="primary"), None))
+        cl.addWidget(m_pay)
+        cl = card(lay, "🔔 تنبيهات تانية", "🔔 Other alerts")
+        s_clk, s_dup, s_arc = sw("clock_warn"), sw("dup_notify"), sw("arch_alert")
+        row(cl, "تحذير ساعة الجهاز (الفرق أكتر من دقيقتين)", "PC clock warning", s_clk)
+        row(cl, "تنبيه «يدوي + PDF لنفس العربية»", "«Manual + PDF for the same car» alert", s_dup)
+        row(cl, "تنبيه «الأرشفة الكاملة ماتعملتش النهارده»", "«Full archive not done today» alert", s_arc)
+        e_hr = num("arch_alert_hour", 70)
+        row(cl, "بعد الساعة (8…23):", "After hour (8–23):", e_hr)
+        saver(cl, {"clock_warn": s_clk, "dup_notify": s_dup, "arch_alert": s_arc, "arch_alert_hour": e_hr})
+        note(cl, "تحذير «الإضافة قديمة» دايمًا شغال (لو نسخة قديمة اتشافت آخر 3 دقايق).",
+             "The «old extension» warning is always on.")
+        link(cl, "🔕 ابعت إشعار تجربة", "🔕 Send a test notification",
+             lambda: self._tray_notify(T2("إشعار تجربة ✓ — إشعارات الويندوز شغالة", "Test notification ✓"), "A2R SYSTEM"))
+        lay.addStretch(1)
+
+        # ---------------- 8) الصيانة ----------------
+        lay = _page("🛠 الصيانة", "🛠 Maintenance")
+        cl = card(lay, "📜 السجل", "📜 Log")
+        e_q = Entry(placeholder=T2("بحث في السجل…", "Search the log…")); e_q.setMinimumHeight(28)
+        t_log = txtbox([], h=230)
+        def _load_log(*_):
+            ls_ = log_tail(500, e_q.get())
+            t_log.setPlainText("\n".join(ls_) if ls_ else T2("مفيش سطور", "No lines"))
+            try:
+                from PySide6.QtGui import QTextCursor
+                t_log.moveCursor(QTextCursor.MoveOperation.End)
+            except Exception as _e: _log_silent("hub_log_cursor", _e)
+        e_q.textChanged.connect(lambda *_: _load_log())
+        def _copy_log():
+            try:
+                QApplication.clipboard().setText(t_log.toPlainText())
+                quiet_toast("A2R SYSTEM", T2("اتنسخ ✓", "Copied ✓"), 2500)
+            except Exception as _e: _log_silent("hub_copy_log", _e)
+        def _zip_log():
+            p_ = QFileDialog.getSaveFileName(win, T2("حفظ السجل ZIP", "Save log ZIP"),
+                                             os.path.join(os.path.expanduser("~"), "Desktop",
+                                                          f"A2R_log_{datetime.datetime.now():%Y%m%d_%H%M}.zip"), "ZIP (*.zip)")[0]
+            if not p_: return
+            ok_, n_ = log_export_zip(p_)
+            info(f"اتحفظ ✓ ({n_} ملف) — محلي بس" if ok_ else "ماتحفظش", f"Saved ✓ ({n_} files)" if ok_ else "Failed", ok=ok_)
+        cl.addWidget(e_q); cl.addWidget(t_log)
+        cl.addLayout(hbox(Button(T2("🔄 تحديث", "🔄 Refresh"), command=_load_log),
+                          Button(T2("📋 نسخ", "📋 Copy"), command=_copy_log),
+                          Button(T2("📤 تصدير ZIP", "📤 Export ZIP"), command=_zip_log), None, spacing=6))
+        _load_log()
+        cl = card(lay, "🐞 parse_debug", "🐞 parse_debug")
+        def _pd_open():
+            p_ = parse_debug_path()
+            if os.path.exists(p_): _startfile(p_)
+            else: info("الملف مش موجود", "File not found", ok=False)
+        cl.addLayout(hbox(Button(T2("📂 افتح", "📂 Open"), command=_pd_open),
+                          Button(T2("🗑 امسح", "🗑 Clear"), command=lambda: info("اتمسح ✓", "Cleared ✓") if parse_debug_clear() else None),
+                          None, spacing=6))
+        cl = card(lay, "📊 التقارير", "📊 Reports")
+        cl.addLayout(hbox(Button(tr("open_excel"), command=self.open_excel),
+                          Button(T2("📂 فولدر التقارير", "📂 Reports folder"), command=lambda: _startfile(DOCUMENTS_DIR)), None, spacing=6))
+        cl = card(lay, "📦 الإعدادات", "📦 Settings file")
+        note(cl, "الملف فيه: اللغة والشكل وأيام الموظف وحد اليدوي بس — مفيش رقم جهاز ولا أكواد ولا حسابات ولا إيصالات.",
+             "Contains only language, look, employee days and manual limit — no PC number, codes, accounts or receipts.")
+        def _exp():
+            p_ = QFileDialog.getSaveFileName(win, T2("تصدير الإعدادات", "Export settings"),
+                                             os.path.join(os.path.expanduser("~"), "Desktop", "A2R_settings.json"), "JSON (*.json)")[0]
+            if not p_: return
+            ok_, r_ = hub_export_file(p_)
+            info("اتصدّر ✓" if ok_ else r_, "Exported ✓" if ok_ else r_, ok=ok_)
+        def _imp():
+            p_ = QFileDialog.getOpenFileName(win, T2("استيراد الإعدادات", "Import settings"), os.path.expanduser("~"), "JSON (*.json)")[0]
+            if not p_: return
+            ok_, ch, ign = hub_import_parse(p_, theme_ok=lambda k: k in PAL)
+            if not ok_:
+                info(ch, ch, ok=False); return
+            if not ch:
+                info("مفيش أي فرق عن إعدادات الجهاز ده", "Nothing different"); return
+            lines = "\n".join(f"• {n_}: {o_!s} ← {v_!s}" for _k, n_, o_, v_ in ch)
+            if ign:
+                lines += T2(f"\n\n(اتجاهل {len(ign)} بند مش مسموح يتنقل)", f"\n\n({len(ign)} items ignored)")
+            if not messagebox.askyesno(T2("استيراد الإعدادات", "Import settings"),
+                                       T2("هيتغير:\n", "Will change:\n") + lines + T2("\n\nأطبّق؟", "\n\nApply?"), parent=win, default="no"):
+                return
+            ok2, ui_ = hub_import_apply(ch)
+            if not ok2:
+                info(ui_, ui_, ok=False); return
+            if ui_.get("theme"):
+                self.apply_theme(ui_["theme"])
+            if ui_.get("lang") and ui_["lang"] != self.current_lang:
+                self.toggle_language()
+            info("اتطبّق ✓", "Applied ✓")
+        cl.addLayout(hbox(Button(T2("📦 تصدير", "📦 Export"), command=_exp), Button(T2("📥 استيراد", "📥 Import"), command=_imp),
+                          None, spacing=6))
+        cl = card(lay, "💽 المساحة والمؤقت", "💽 Space & temp")
+        t_sz = txtbox([], h=120)
+        def _sizes():
+            t_sz.setPlainText("\n".join(f"{fmt_bytes(s_):>10}   {n_}" for n_, _p, s_ in data_sizes(folder)))
+        cl.addWidget(t_sz)
+        cl.addLayout(hbox(Button(T2("🔄 احسب", "🔄 Calculate"), command=_sizes), Button(T2("🧹 تنظيف المؤقت", "🧹 Clean temp"), command=_clean),
+                          None, spacing=6))
+        def _restart():
+            if not messagebox.askyesno(T2("إعادة تشغيل", "Restart"), T2("البرنامج هيقفل ويفتح تاني. تكمّل؟", "Restart now?"),
+                                       parent=win, default="no"):
+                return
+            try: logging.warning("[settings] restart by %s", session_actor_label(self))
+            except Exception as _e: _log_silent("hub_restart_log", _e)
+            if restart_program():
+                self.quit_app_completely()
+        link(card(lay, "🔁 إعادة تشغيل البرنامج", "🔁 Restart the program"), "🔁 إعادة تشغيل", "🔁 Restart", _restart)
+        lay.addStretch(1)
+
+        # ---------------- 9) 🟥 منطقة الخطر ----------------
+        lay = _page("🟥 منطقة الخطر", "🟥 Danger zone")
+        if not is_main:
+            cl = card(lay, "🔒 مقفولة", "🔒 Locked")
+            note(cl, "منطقة الخطر مقفولة في دخول المشرف بكود بديل — ادخل بباسورد المشرف الأساسي.",
+                 "The danger zone is locked for a substitute-code login — log in with the main supervisor password.", key="bad")
+        else:
+            note(lay, "كل بند هنا: باسورد المشرف الأساسي + كلمة تأكيد + نسخة احتياطية تلقائية قبل التنفيذ + سطر في السجل.",
+                 "Every item: main supervisor password + confirm word + automatic backup first + a log line.", key="warn")
+            cl = card(lay, "🗑 مسح كل بيانات البرنامج", "🗑 Wipe all program data")
+            note(cl, "المسح العادي: بيحتفظ بالإيصالات والأرشيف والنسخ والإلغاءات واليدوي وسجل الأكواد.",
+                 "Normal wipe: keeps receipts, archive, backups, voids, manual and the codes record.")
+            link(cl, "🗑 مسح كل بيانات البرنامج", "🗑 Wipe all program data", lambda: self.open_wipe_dialog(win), role="danger")
+            cl = card(lay, "🧨 مسح البرنامج بالكامل", "🧨 Full reset")
+            note(cl, "يرجّع البرنامج زي أول تثبيت (بيفضل سجل الأكواد المستعملة بس).", "Back to a fresh install (only the used-codes record stays).")
+            link(cl, "🧨 مسح البرنامج بالكامل", "🧨 Full reset", lambda: self.open_full_reset_dialog(win), role="dangerfill")
+            cl = card(lay, "⏪ استرجاع القاعدة من نسخة", "⏪ Restore the database")
+            link(cl, "⏪ اختار نسخة…", "⏪ Choose a backup…", lambda: self._hub_restore_db(win), role="danger")
+            cl = card(lay, "♻️ إعادة أرشفة كل الأيام (مسح الفهرس وإعادة بنائه)", "♻️ Re-archive all days (rebuild the index)")
+            note(cl, "الإيصالات نفسها مش بتتغير. ممكن ياخد وقت.", "Receipts are not changed. May take a while.")
+            link(cl, "♻️ ابدأ", "♻️ Start", lambda: self._hub_rearchive_all(win, folder), role="danger")
+            cl = card(lay, "🔄 إعادة ضبط الإضافة بالكامل", "🔄 Full extension reset")
+            note(cl, "بتتعمل من ⚙ في شريط الإضافة جوه كروم («🔄 ظبط الإضافة» ← إعادة ضبط كاملة) بباسورد المشرف — البرنامج مايقدرش يعملها من هنا. "
+                     "الزرار ده بيكتب ملفات الإضافة من جديد ويفتح فولدرها.",
+                 "Done from ⚙ in the Chrome sidebar with the supervisor password — the program cannot trigger it. "
+                 "This button rewrites the extension files and opens the folder.")
+            link(cl, "♻️ اكتب ملفات الإضافة وافتح الفولدر", "♻️ Rewrite extension files + open folder", _ext_folder)
+            cl = card(lay, "🔢 تغيير رقم الجهاز", "🔢 Change PC number")
+            e_pc = Entry(justify="center"); e_pc.setFixedWidth(80); e_pc.insert(0, oi.get("pcid") or "")
+            row(cl, f"الرقم الجديد (01…{OTP_PCS:02d}) — أكواد الرقم القديم هتقف:", "New number — old number codes stop:", e_pc)
+            link(cl, "🔢 غيّر", "🔢 Change", lambda: self._hub_change_pc(win, e_pc.get()), role="danger")
+            cl = card(lay, "🔓 فك أقفال المحاولات", "🔓 Clear attempt locks")
+            note(cl, "بيصفّر قفل كود اليدوي وكود المشرف البديل وقفل محاولات الدخول. الأكواد المستعملة زي ما هي.",
+                 "Resets manual/substitute code locks and login lockouts. Used codes stay used.")
+            def _unlock():
+                ok_, m_ = self._danger_prompt(win, T2("🔓 فك أقفال المحاولات", "🔓 Clear locks"), "فك",
+                                              "9.11 clear locks", lambda: (code_locks_clear(), ""), tag="unlock")
+                if ok_: info("اتفك القفل ✓", "Locks cleared ✓")
+            link(cl, "🔓 فك القفل", "🔓 Clear locks", _unlock, role="danger")
+        cl = card(lay, "👁 عرض بس", "👁 View only")
+        note(cl, f"🤖 الإلغاء التلقائي للمكرر: دايمًا شغال — إيصالات النهارده اللي كل بياناتها واحدة، الأقدم بيتلغي «{AUTO_VOID_TAG}» "
+                 "ويتسترجع بـ «↩️ استرجاع». اليدوي والأيام القديمة مابيدخلوش.",
+             "🤖 Duplicate auto-void: always on (today's portal receipts with identical data; restorable).", key="text")
+        note(cl, f"🕐 سماحية فرق الساعة: الإيصال ممكن يبان قبل القراءة لحد {int(_PAY_EARLY_SEC // 60)} دقايق (ثابت).",
+             f"🕐 Clock tolerance: a receipt may appear up to {int(_PAY_EARLY_SEC // 60)} min before the reading (fixed).", key="text")
+        lay.addStretch(1)
+
+        side.addStretch(1)
+        root.addLayout(side)
+        root.addWidget(stack, 1)
+        go(page)
+        win.show_centered(self, 820, 600)
+        return win
+
+    def _danger_prompt(self, parent, title, word, item, action, tag="x", desc=""):
+        """شباك موحّد لبنود منطقة الخطر: باسورد المشرف الأساسي (نقط) + كلمة تأكيد ← danger_run."""
+        if self.sup_kind != "main":
+            messagebox.showerror(title, T2("منطقة الخطر مقفولة في دخول المشرف بكود بديل", "Danger zone is locked for a code login"),
+                                 parent=parent)
+            danger_log(item, session_actor_label(self), "refused: code session")
+            return False, ""
+        res = {"ok": False, "msg": ""}
+        dlg = Window(parent or self, title=title, modal=True)
+        dlg._a2r_sup_win = True
+        dl = QVBoxLayout(dlg); dl.setContentsMargins(14, 12, 14, 12); dl.setSpacing(7)
+        if desc:
+            dl.addWidget(Label(desc, size=8.4, bold=False, wrap=True))
+        dl.addWidget(Label(T2("باسورد المشرف الأساسي:", "Main supervisor password:"), size=8.6))
+        e_pw = Entry(show=True, justify="center"); e_pw.setMinimumHeight(32); dl.addWidget(e_pw)
+        dl.addWidget(Label(T2(f"اكتب «{word}» عشان تأكد:", f"Type «{word}» to confirm:"), size=8.6))
+        e_w = Entry(justify="center"); e_w.setMinimumHeight(32); dl.addWidget(e_w)
+        msg = Label("", size=8.2); msg.set_color_key("bad"); dl.addWidget(msg)
+        b_go = Button(T2("تنفيذ", "Run"), role="danger", big=True); b_go.configure(state="disabled")
+        e_w.textChanged.connect(lambda *_: b_go.configure(state="normal" if e_w.get().strip() == word else "disabled"))
+
+        def _go(event=None):
+            if e_w.get().strip() != word:
+                return
+            ok_, m_ = danger_run(item, self.sup_kind, e_pw.get(), session_actor_label(self), action, tag=tag)
+            if not ok_:
+                msg.configure(text=m_); e_pw.delete(0, "end"); return
+            res["ok"], res["msg"] = True, m_
+            dlg.destroy()
+        b_go.configure(command=_go)
+        dl.addLayout(hbox(b_go, Button(T2("إلغاء", "Cancel"), command=dlg.destroy, big=True), spacing=8))
+        dlg.show_centered(parent or self, 420, 300, focus=e_pw)
+        try:
+            from PySide6.QtCore import QEventLoop
+            loop = QEventLoop()
+            dlg.destroyed.connect(loop.quit)
+            loop.exec()
+        except Exception as _e: _log_silent("danger_prompt_loop", _e)
+        return res["ok"], res["msg"]
+
+    def _hub_restore_db(self, parent):
+        cands = db_restore_candidates()
+        if not cands:
+            messagebox.showinfo(T2("استرجاع", "Restore"), T2("مفيش نسخ سليمة", "No good backups"), parent=parent); return
+        dlg = Window(parent, title=T2("⏪ استرجاع القاعدة", "⏪ Restore database"), modal=True)
+        dlg._a2r_sup_win = True
+        dl = QVBoxLayout(dlg); dl.setContentsMargins(14, 12, 14, 12); dl.setSpacing(7)
+        dl.addWidget(Label(T2("القاعدة الحالية هتتحفظ جنبها (.bad_) وبعدين النسخة المختارة تتحط مكانها، والبرنامج يعيد تشغيل نفسه.",
+                              "The current DB is kept aside (.bad_), the chosen copy replaces it, then the program restarts."),
+                           size=8.4, bold=False, wrap=True))
+        cb = Combo(values=[l_ for _p, l_ in cands], readonly=True); cb.set(cands[0][1]); dl.addWidget(cb)
+        pick = {"p": None}
+        def _next():
+            lab = cb.get()
+            pick["p"] = next((p_ for p_, l_ in cands if l_ == lab), None)
+            dlg.destroy()
+        dl.addLayout(hbox(Button(T2("التالي", "Next"), command=_next, role="danger"), Button(T2("إلغاء", "Cancel"), command=dlg.destroy)))
+        dlg.show_centered(parent, 460, 200)
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop(); dlg.destroyed.connect(loop.quit); loop.exec()
+        if not pick["p"]:
+            return
+        ok_, m_ = self._danger_prompt(parent, T2("⏪ استرجاع القاعدة", "⏪ Restore database"), "استرجع", "9.3 restore DB",
+                                      lambda: db_restore_from(pick["p"]), tag="restore",
+                                      desc=T2("النسخة: ", "Backup: ") + os.path.basename(pick["p"]))
+        if ok_:
+            messagebox.showinfo(T2("تم", "Done"), T2("اترجعت القاعدة ✓ — البرنامج هيقفل ويفتح تاني.", "Restored ✓ — restarting."), parent=parent)
+            if restart_program():
+                self.quit_app_completely()
+
+    def _hub_rearchive_all(self, parent, folder):
+        if getattr(self, "_hub_rearch_busy", False):
+            return
+        go_ = {"v": False}
+        ok_, _m = self._danger_prompt(parent, T2("♻️ إعادة أرشفة كل الأيام", "♻️ Re-archive all days"), "أعد",
+                                      "9.4 rebuild index (all days)", lambda: (go_.__setitem__("v", True) or True, ""), tag="rearch")
+        if not (ok_ and go_["v"]):
+            return
+        self._hub_rearch_busy = True
+        quiet_toast("A2R SYSTEM", T2("إعادة أرشفة كل الأيام شغالة في الخلفية…", "Re-archiving all days in the background…"))
+
+        def _work():
+            try:
+                res = self._rearchive_days(folder, None)
+            except Exception as e:
+                log_exception("hub_rearchive_all", e); res = None
+            def _fin():
+                self._hub_rearch_busy = False
+                if res is None:
+                    self._tray_notify(T2("الفهرسة شغالة بالفعل أو حصل خطأ — جرّب تاني بعد شوية", "Indexing busy or failed"))
+                else:
+                    self._tray_notify(T2(f"إعادة الأرشفة خلصت ✓ — {res.get('rebuilt', 0)} يوم", f"Re-archive done ✓ — {res.get('rebuilt', 0)} days"))
+            self.run_on_main(_fin)
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _hub_change_pc(self, parent, val):
+        d = _otp_digits(val)
+        d = ("0" + d) if len(d) == 1 else d
+        old = otp_info().get("pcid") or ""
+        if d == old:
+            messagebox.showinfo(T2("رقم الجهاز", "PC number"), T2("ده نفس الرقم", "Same number"), parent=parent); return
+        ok_, m_ = self._danger_prompt(parent, T2("🔢 تغيير رقم الجهاز", "🔢 Change PC number"), "غيّر",
+                                      f"9.7 PC number {old or '-'} -> {d}", lambda: otp_set_pc(d), tag="pcid")
+        if ok_:
+            messagebox.showinfo(T2("تم", "Done"), T2("اتسجّل ✓ — رقم الجهاز ", "Saved ✓ — PC number ") + otp_info()["pcid"], parent=parent)
+
+    def open_full_reset_dialog(self, parent=None):
+        """🧨 9.2 / القسم 10: المسح الكامل — باسورد أساسي + «امسح» + عدّ تنازلي 10 ث قابل للإلغاء."""
+        if not getattr(self, "is_supervisor", False):
+            return None
+        if self.sup_kind != "main":
+            messagebox.showerror(T2("🧨 مسح البرنامج بالكامل", "🧨 Full reset"),
+                                 T2("منطقة الخطر مقفولة في دخول المشرف بكود بديل", "Danger zone is locked for a code login"), parent=parent)
+            danger_log("9.2 full reset", session_actor_label(self), "refused: code session")
+            return None
+        win = Window(parent or self, title=T2("🧨 مسح البرنامج بالكامل", "🧨 Full reset"), modal=True)
+        win._a2r_sup_win = True
+        self._reset_win = win
+        lay = QVBoxLayout(win); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(6)
+        lay.addWidget(Label(T2("⚠️ البرنامج هيرجع زي أول تثبيت بالظبط.", "⚠️ The program returns to a fresh install."), size=10,
+                            color_key="bad", wrap=True))
+        erase, keep, extra = full_reset_lists()
+        lay.addWidget(Label(T2("هيتمسح:", "Will be erased:"), size=8.8, color_key="bad"))
+        lay.addWidget(Label("\n".join("• " + x for x in erase), size=8.1, bold=False, wrap=True))
+        lay.addWidget(Label(T2("هيفضل:", "Will stay:"), size=8.8, color_key="good"))
+        lay.addWidget(Label("\n".join("• " + x for x in keep), size=8.1, bold=False, wrap=True))
+        ch_rec = QCheckBox(T2("امسح الإيصالات والأرشيف كمان", "Also erase receipts and archive")); ch_rec.setChecked(False)
+        lay.addWidget(ch_rec)
+        lbl_extra = Label("\n".join("• " + x for x in extra), size=8.0, bold=False, color_key="bad", wrap=True)
+        lbl_extra.setVisible(False); lay.addWidget(lbl_extra)
+        ch_rec.toggled.connect(lambda v: lbl_extra.setVisible(bool(v)))
+        ch_zip = QCheckBox(T2("احفظ نسخة ZIP أخيرة قبل المسح", "Save a final ZIP before erasing")); ch_zip.setChecked(True)
+        lay.addWidget(ch_zip)
+        lay.addWidget(Label(T2(f"الـ ZIP (القاعدة + الإعدادات + السجل، من غير إيصالات) بيتحفظ في: {reset_zip_dir()}",
+                               f"ZIP (DB + settings + log, no receipts) goes to: {reset_zip_dir()}"), size=7.8, bold=False,
+                            color_key="muted", wrap=True))
+        lay.addWidget(Label(T2("باسورد المشرف الأساسي:", "Main supervisor password:"), size=8.6))
+        e_pw = Entry(show=True, justify="center"); e_pw.setMinimumHeight(32); lay.addWidget(e_pw)
+        lay.addWidget(Label(T2(f"اكتب «{FULL_RESET_WORD}» عشان تأكد:", f"Type «{FULL_RESET_WORD}» to confirm:"), size=8.6))
+        e_w = Entry(justify="center"); e_w.setMinimumHeight(32); lay.addWidget(e_w)
+        msg = Label("", size=8.2, wrap=True); msg.set_color_key("bad"); lay.addWidget(msg)
+        b_go = Button(T2("🧨 امسح البرنامج بالكامل", "🧨 Full reset"), role="dangerfill", big=True); b_go.configure(state="disabled")
+        b_no = Button(T2("إلغاء", "Cancel"), big=True)
+        cd = {"n": 0, "timer": None, "pw": ""}
+
+        def _word_ok():
+            return e_w.get().strip() == FULL_RESET_WORD
+        e_w.textChanged.connect(lambda *_: b_go.configure(state="normal" if (_word_ok() and not cd["n"]) else "disabled"))
+
+        def _cancel():
+            if cd["n"]:
+                cd["n"] = 0
+                try:
+                    if cd["timer"]: cd["timer"].stop()
+                except Exception: pass
+                cd["pw"] = ""
+                danger_log("9.2 full reset", session_actor_label(self), "cancelled during countdown")
+                b_go.configure(text=T2("🧨 امسح البرنامج بالكامل", "🧨 Full reset"), state="normal" if _word_ok() else "disabled")
+                for w_ in (e_pw, e_w, ch_rec, ch_zip): w_.setEnabled(True)
+                msg.configure(text=T2("اتلغى ✓ — ماتمسحش حاجة", "Cancelled ✓ — nothing erased"))
+                return
+            win.destroy()
+        b_no.configure(command=_cancel)
+
+        def _tick():
+            if not cd["n"]:
+                return
+            cd["n"] -= 1
+            if cd["n"] > 0:
+                b_go.configure(text=T2(f"⏳ المسح بعد {cd['n']} ث — دوس «إلغاء» عشان توقف", f"⏳ Erasing in {cd['n']}s — press Cancel to stop"))
+                return
+            cd["timer"].stop()
+            _run()
+
+        def _start(event=None):
+            if not _word_ok() or cd["n"]:
+                return
+            ok_, why = danger_check(self.sup_kind, e_pw.get())
+            if not ok_:
+                msg.configure(text=why); e_pw.delete(0, "end")
+                danger_log("9.2 full reset", session_actor_label(self), "refused: " + ("locked" if "مقفول" in why else "password"))
+                return
+            cd["pw"] = "ok"
+            for w_ in (e_pw, e_w, ch_rec, ch_zip): w_.setEnabled(False)
+            msg.configure(text="")
+            cd["n"] = FULL_RESET_COUNTDOWN + 1
+            b_go.configure(state="disabled")
+            cd["timer"] = QTimer(win); cd["timer"].timeout.connect(_tick); cd["timer"].start(1000)
+            _tick()
+
+        def _run():
+            if cd["pw"] != "ok":
+                return
+            b_no.configure(state="disabled")
+            b_go.configure(text=T2("⏳ جاري المسح…", "⏳ Erasing…"))
+            QApplication.processEvents()
+            actor = session_actor_label(self)
+            dirs = [self.get_clean_path() or DEFAULT_RECEIPTS_DIR]
+            if os.path.normcase(dirs[0]) != os.path.normcase(DEFAULT_RECEIPTS_DIR):
+                dirs.append(DEFAULT_RECEIPTS_DIR)
+            try:
+                self._stop_background_for_reset()
+            except Exception as _e: _log_silent("reset_stop_bg", _e)
+            ok_, why, inf = full_reset_program(wipe_receipts=ch_rec.isChecked(), make_zip=ch_zip.isChecked(), receipt_dirs=dirs)
+            if not ok_:
+                danger_log("9.2 full reset", actor, "aborted: " + ("zip failed" if ch_zip.isChecked() else "error"))
+                b_no.configure(state="normal"); cd["n"] = 0; cd["pw"] = ""
+                for w_ in (e_pw, e_w, ch_rec, ch_zip): w_.setEnabled(True)
+                b_go.configure(text=T2("🧨 امسح البرنامج بالكامل", "🧨 Full reset"), state="normal" if _word_ok() else "disabled")
+                msg.configure(text=why)
+                return
+            win.destroy()
+            txt = T2("اتمسح البرنامج بالكامل ✓", "Full reset done ✓")
+            if inf.get("zip"):
+                txt += T2(f"\n\nنسخة ZIP: {inf['zip']}", f"\n\nZIP: {inf['zip']}")
+            if inf.get("failed"):
+                txt += T2(f"\n\n⚠️ ملفات ماتمسحتش (مفتوحة؟): {', '.join(inf['failed'][:5])}", f"\n\n⚠️ Not deleted: {', '.join(inf['failed'][:5])}")
+            txt += T2("\n\nالبرنامج هيقفل ويفتح تاني. بعدها: سجّل رقم الجهاز من «🔑 أكواد اليدوي»، واعمل ↻ للإضافة في كروم.",
+                      "\n\nThe program restarts now. Then set the PC number and press ↻ for the extension in Chrome.")
+            messagebox.showinfo(T2("تم", "Done"), txt, parent=self)
+            if restart_program():
+                self.quit_app_completely()
+        b_go.configure(command=_start)
+        win.protocol("WM_DELETE_WINDOW", _cancel)
+        lay.addLayout(hbox(b_go, b_no, spacing=8))
+        win.show_centered(parent or self, 560, 720, focus=e_pw)
+        return win
+
+    def _stop_background_for_reset(self):
+        """قبل المسح الكامل: نوقف المزامنة/الاستلام عشان مايتكتبش حاجة في القاعدة وهي بتتمسح."""
+        for t in ("_auto_minimize_timer",):
+            try:
+                tm = getattr(self, t, None)
+                if tm is not None:
+                    self.after_cancel(tm)
+            except Exception: pass
+        self.ingest_enabled = False
+
+    def _arch_alert_tick(self):
+        """7.6: مرة في اليوم بعد الساعة المختارة لو الأرشفة الكاملة ماتعملتش (الافتراضي متوقف)."""
+        if not hub_get("arch_alert"):
+            return
+        now = datetime.datetime.now()
+        last = getattr(self, "_arch_alert_day", "")
+        if not arch_alert_due(True, hub_get("arch_alert_hour"), now, False, last):
+            return
+        if self._archive_done_today():
+            return
+        self._arch_alert_day = now.date().isoformat()
+        self._tray_notify(T2("📦 الأرشفة الكاملة ماتعملتش النهارده — افتح «📦 أرشفة الجهاز»", "📦 Today's full archive is not done yet"))
 
     def open_wipe_dialog(self, parent=None):
         """v118: «🗑 مسح كل بيانات البرنامج» — المشرف بس، وبباسورد المشرف الأساسي وقت المسح (مش بكود بديل).
@@ -16834,13 +21915,14 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay.addWidget(Label(T2("⚠️ البرنامج هيرجع زي أول تشغيل.", "⚠️ The program returns to first-run state."),
                             size=10, color_key="bad", wrap=True))
         lay.addWidget(Label(T2(
-            "هيتمسح: كل السجلات والقراءات والمستني والإلغاءات والإجماليات والتنبيهات وفهرس الأرشيف، "
+            "هيتمسح: كل السجلات والقراءات والمستني والإجماليات والتنبيهات وفهرس الأرشيف، "
             "وحسابات الموظفين على الجهاز ده، ورقم الجهاز، وإعدادات البرنامج على الجهاز.\n"
             "هيفضل زي ما هو: فولدر الإيصالات والأرشيف والنسخ الاحتياطية (ولا ملف فيهم هيتغير)، "
+            "وقايمة الملغي واليدوي (عشان أي يوم قديم يتحسب صح لو اتعمل تاني)، "
             "وسجل الأكواد اللي اتستخدمت أو اتحرقت (يدوي ومشرف بديل) عشان مايتستعملوش تاني.\n"
             "بعد المسح البرنامج هيقفل ويفتح تاني، وسجّل رقم الجهاز من «🔑 أكواد اليدوي».",
-            "Deletes all records/readings/voids/totals/alerts/index, PC accounts, PC number and settings. "
-            "Keeps receipts, archive and backups untouched, and the used/burned codes record."),
+            "Deletes all records/readings/totals/alerts/index, PC accounts, PC number and settings. "
+            "Keeps receipts, archive and backups untouched, the voids/manual lists, and the used/burned codes record."),
             size=8.4, bold=False, wrap=True))
         lay.addWidget(Label(T2("باسورد المشرف:", "Supervisor password:"), size=8.6))
         e_pw = Entry(show=True, justify="center"); e_pw.setMinimumHeight(32)
@@ -16902,6 +21984,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
         bl = QVBoxLayout(box); bl.setContentsMargins(10, 10, 10, 10)
         bl.addWidget(Label(T2(f"الجهاز ده رقم {pcid}", f"This is PC {pcid}"), size=16, color_key="acc",
                            align=Qt.AlignCenter, mono=True))
+        # v119b phase 3 (C11): رقم الكود اللي عليه الدور (مش الكود) — المشرف يبعت الصح من صفحته على طول
+        _nx_t = otp_next_code_text(otp_next_code_no())
+        if _nx_t:
+            bl.addWidget(Label(_nx_t, size=9.5, color_key="text", align=Qt.AlignCenter))
         lay.addWidget(box)
         lay.addWidget(Label(T2("الكود:", "Code:"), size=8.8))
         e_rep = Entry(placeholder="k7qm4x", justify="center"); e_rep.setMinimumHeight(36)
@@ -16921,7 +22007,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         b_ok = Button(T2("فتح معاملة واحدة", "Unlock one transaction"), command=go, role="primary", big=True)
         b_no = Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True)
         lay.addLayout(hbox(b_ok, b_no, spacing=8))
-        win.show_centered(parent, 380, 330, focus=e_rep)
+        win.show_centered(parent, 380, 330 + (24 if _nx_t else 0), focus=e_rep)
 
     def open_otp_settings(self, parent=None, ok=False):
         """v113 المشرف: «🔑 أكواد اليدوي» — رقم الجهاز ده (01–30) وعدد الأكواد اللي اتستخدمت عليه."""
@@ -16929,6 +22015,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             return
         info = otp_info()
         win = Window(parent or self, title=T2("🔑 أكواد اليدوي", "🔑 Manual codes"))
+        self._otp_win = win   # v119 (B10-1): بيتقفل مع نهاية وضع المشرف
         lay = QVBoxLayout(win); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(7)
         lay.addWidget(Label(T2(f"رقم الجهاز ده (من 01 لـ {OTP_PCS:02d}، مختلف لكل جهاز):",
                                f"This PC number (01–{OTP_PCS:02d}, unique per PC):"), size=8.6, wrap=True))
@@ -16962,7 +22049,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 def _stop_old():
                     if not messagebox.askyesno(T2("وقف الأكواد القديمة", "Stop old codes"),
                                                T2("الأكواد القديمة (4 علامات) هتقف على الجهاز ده خالص. تكمّل؟",
-                                                  "Old 4-character codes will stop on this PC. Continue?"), parent=win):
+                                                  "Old 4-character codes will stop on this PC. Continue?"), parent=win, default="no"):
                         return
                     try:
                         conn = _otp_db()
@@ -16992,9 +22079,17 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if info.get("set") and d != info.get("pcid") and not messagebox.askyesno(
                     T2("تغيير رقم الجهاز", "Change PC number"),
                     T2("أكواد الرقم القديم مش هتشتغل على الجهاز ده بعد التغيير. تكمّل؟",
-                       "Codes of the old number will stop working here. Continue?"), parent=win):
+                       "Codes of the old number will stop working here. Continue?"), parent=win, default="no"):
+                return
+            # v119 (B6): تغيير رقم جهاز متسجّل = باسورد المشرف الأساسي (كود المشرف البديل مش كفاية)
+            if info.get("set") and d != info.get("pcid") and self.sup_kind != "main" and not self._ask_main_sup_password(
+                    win, T2("تغيير رقم الجهاز", "Change PC number"),
+                    T2("تغيير رقم الجهاز محتاج باسورد المشرف الأساسي.", "Changing the PC number needs the main supervisor password.")):
                 return
             ok_, why = otp_set_pc(d)
+            if ok_ and info.get("set") and d != info.get("pcid"):
+                try: logging.warning("PC number changed %s -> %s by %s", info.get("pcid"), d, session_actor_label(self))
+                except Exception as _e: _log_silent("otp_pc_change_log", _e)
             if not ok_:
                 msg.configure(text=why); return
             win.destroy()
@@ -17023,10 +22118,18 @@ class MainWindow(QWidget, core.ConsoleLogic):
         cl = QVBoxLayout(card); cl.setContentsMargins(12, 10, 12, 12); cl.setSpacing(3)
         cl.addWidget(Label(tr("slip_name_lbl"), size=8.8))
         cb_employee = Combo(values=[""] + EMPLOYEES_LIST); cb_employee.setMinimumHeight(32); cb_employee.set("")
+        try:   # v119b phase 3 (C12): آخر موظف + وحدة النهارده
+            _today = datetime.date.today().isoformat()
+            _emp0, _unit0 = slip_defaults(_read_app_config().get(SLIP_LAST_KEY),
+                                          summary_unit_preselect(_today, (self.last_summary_info or {}).get("unit", "")))
+        except Exception as _e:
+            _log_silent("slip_defaults", _e)
+            _emp0, _unit0 = "", ""
+        if _emp0: cb_employee.set(_emp0)
         cl.addWidget(cb_employee)
         cl.addSpacing(6)
         cl.addWidget(Label(tr("slip_unit_lbl"), size=8.8))
-        cb_u = Combo(values=[""] + UNITS_LIST); cb_u.setMinimumHeight(32); cb_u.set("")
+        cb_u = Combo(values=[""] + UNITS_LIST); cb_u.setMinimumHeight(32); cb_u.set(_unit0 or "")
         cl.addWidget(cb_u)
         tid_pill = Card(name="Pill")
         tpl = QHBoxLayout(tid_pill); tpl.setContentsMargins(8, 6, 8, 6)
@@ -17041,6 +22144,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             lbl_tid.configure(text=f"Terminal ID: {tid}" if tid else T2("رقم الماكينة: —", "Terminal ID: —"))
         cb_u.configure(command=lambda raw: _update_tid())
         cb_u.bind("<KeyRelease>", _update_tid)
+        _update_tid()
 
         def do_p(event=None):
             emp_val = cb_employee.get().strip()
@@ -17048,42 +22152,24 @@ class MainWindow(QWidget, core.ConsoleLogic):
             tid_val = UNIT_TERMINALS.get(unit_val, "")
             date_val = datetime.date.today().strftime('%d/%m/%Y')
             win.destroy()
+            try: _save_app_prefs(**{SLIP_LAST_KEY: {"emp": emp_val, "unit": unit_val}})   # v119b phase 3 (C12)
+            except Exception as _e: _log_silent("slip_last_save", _e)
 
             def _print_bg():
-                try:
-                    pdf_path = os.path.join(DOCUMENTS_DIR, "Copy_Slip.pdf")
-                    if create_photocopy_slip_pdf(pdf_path, emp_val, unit_val, date_val, tid_val):
-                        sumatra_path = os.path.join(BASE_DIR, "SumatraPDF.exe")
-                        if not os.path.exists(sumatra_path):
-                            sumatra_path = os.path.join(BUNDLE_DIR, "SumatraPDF.exe")
-                        if os.path.exists(sumatra_path):
-                            cmd = [
-                                sumatra_path,
-                                "-print-to-default",
-                                "-print-settings", "shrink",
-                                "-silent",
-                                pdf_path
-                            ]
-                            subprocess.run(cmd, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0, timeout=90)
-                        else:
-                            if sys.platform == "win32": os.startfile(pdf_path, "print")
-                    else:
-                        txt_path = os.path.join(DOCUMENTS_DIR, "Copy_Slip.txt")
-                        lines = [l for l in [emp_val, unit_val, (f"TID: {tid_val}" if tid_val else ""), date_val] if l]
-                        with open(txt_path, "w", encoding="utf-8") as f: f.write("\n".join(lines) + "\n")
-                        if sys.platform == "win32": os.startfile(txt_path, "print")
-                except Exception as e:
-                    log_exception("print_slip_bg", e)
+                # v119b (A16-5): اسم مؤقت لكل طباعة + _PRINT_LOCK + إشعار لو الطباعة فشلت (كانت بتفشل ساكتة)
+                if not print_photocopy_slip(emp_val, unit_val, date_val, tid_val):
+                    self.run_on_main(lambda: self._tray_notify(print_slip_fail_msg(), "A2R SYSTEM"))
 
             threading.Thread(target=_print_bg, daemon=True).start()
 
         cb_employee.bind("<Return>", do_p)
+        cb_u.bind("<Return>", do_p)   # v119b phase 3 (C12): Enter من خانة الوحدة يطبع
         b_print = Button(tr("slip_btn_print"), command=do_p, role="primary", big=True, icon="printer")
         b_cancel = Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True); b_cancel.setFixedWidth(80)
         lay.addLayout(hbox(b_print, b_cancel, stretch_at=0, spacing=8))
         win.show_centered(self, 360, 270, focus=cb_employee)
 
-    def ask_summary_unit(self, parent=None):
+    def ask_summary_unit(self, parent=None, preset=""):
         """نافذة صغيرة: اختيار الوحدة (إجباري) قبل عمل إيصال السمري. بترجّع (اسم الوحدة، رقم الترمنل) أو None لو اتقفلت."""
         from PySide6.QtCore import QEventLoop
         parent = parent or self
@@ -17093,7 +22179,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay.setContentsMargins(16, 14, 16, 10)
         lay.setSpacing(5)
         lay.addWidget(Label(T2("اختار الوحدة (إجباري):", "Choose the unit (required):"), size=8.8))
-        cb = Combo(values=UNITS_LIST, readonly=True); cb.setMinimumHeight(32); cb.set("")
+        cb = Combo(values=UNITS_LIST, readonly=True); cb.setMinimumHeight(32)
+        cb.set(preset if preset in UNIT_TERMINALS else "")   # v119b phase 3 (C5): الوحدة المحفوظة مختارة على طول
         lay.addWidget(cb)
         lbl_tid = Label("", size=9, color_key="acc")
         lay.addWidget(lbl_tid)
@@ -17105,6 +22192,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             lbl_tid.configure(text=f"Terminal ID: {tid}" if tid else "")
             if tid: msg.configure(text="")
         cb.configure(command=lambda raw: _update())
+        _update()
 
         def ok(event=None):
             u = cb.get().strip()
@@ -17164,7 +22252,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         fbl = QVBoxLayout(frame_box); fbl.setContentsMargins(12, 8, 12, 8); fbl.setSpacing(3)
         lay.addWidget(frame_box)
 
-        denoms = [200, 100, 50, 20, 10, 5, 1]
+        denoms = [200, 100, 50, 20, 10, 5, 1, "qirsh"]   # v119b (A16-9): + «قروش / فكة»
         entries = {}
         sub_lbls = {}
 
@@ -17173,7 +22261,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lbl_tot_cash = Label(tr("cash_tot_lbl", sum=0), size=9, align=Qt.AlignCenter); lbl_tot_cash.configure(text_color=t["success"])
         lbl_combined_total = Label(tr("cash_comb_lbl", sum=0), size=10.5, align=Qt.AlignCenter)
         lbl_diff_sys = Label("", size=9, align=Qt.AlignCenter)
-        for w in (lbl_tot_cash, lbl_combined_total, lbl_diff_sys):
+        # v119b (A16-9): تنبيه لما المبلغ اليدوي يغطّي على الفئات المعدودة (كان بيتجاهلها من غير ما يقول)
+        lbl_override = Label(" ", size=8.2, align=Qt.AlignCenter); lbl_override.set_color_key("warn")   # سطر محجوز (الشباك مقاسه ثابت)
+        for w in (lbl_tot_cash, lbl_combined_total, lbl_diff_sys, lbl_override):
             scl.addWidget(w, 0, Qt.AlignHCenter)
         current_calculated = [0.0, 0.0]
 
@@ -17181,15 +22271,26 @@ class MainWindow(QWidget, core.ConsoleLogic):
             c_sum = 0.0
             for d, ent in entries.items():
                 v = ent.get().strip()
+                if d == "qirsh":   # v119b (A16-9): «قروش / فكة» بالجنيه (مثلاً 0.57)
+                    sub = cash_qirsh_value(v)
+                    c_sum += sub
+                    sub_lbls[d].configure(text=f"= {sub:,.2f}" if sub else "= 0",
+                                          text_color=t["success"] if sub else t["text_muted"])
+                    continue
                 sub = int(v) * d if v.isdigit() else 0
                 c_sum += sub
                 sub_lbls[d].configure(text=f"= {sub:,}" if sub else "= 0",
                                       text_color=t["success"] if sub else t["text_muted"])
+            c_sum = round(c_sum, 2)
+            notes_sum = c_sum
 
             manual_str = e_manual_cash.get().strip().replace(",", "")
             if manual_str:
                 try: c_sum = float(manual_str)
                 except Exception as _e: _log_silent("recalc#1", _e)
+            ov = bool(manual_str) and notes_sum > 0 and abs(notes_sum - c_sum) >= 0.01
+            lbl_override.configure(text=T2(f"⚠️ المبلغ اليدوي هو اللي محسوب — الفئات المعدودة ({notes_sum:,.2f}) مش داخلة",
+                                           f"⚠️ The manual amount is used — the counted notes ({notes_sum:,.2f}) are ignored") if ov else " ")
 
             current_calculated[0] = c_sum
             lbl_tot_cash.configure(text=tr("cash_tot_lbl", sum=c_sum))
@@ -17222,8 +22323,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
             _grid = QGridLayout(); _grid.setHorizontalSpacing(14); _grid.setVerticalSpacing(3)
             fbl.addLayout(_grid)
         for _i, d in enumerate(denoms):
-            lab = Label(tr("cash_denom_lbl", d=d), size=9); lab.setFixedWidth(95)
+            lab = Label(T2("قروش / فكة", "Piasters") if d == "qirsh" else tr("cash_denom_lbl", d=d), size=9); lab.setFixedWidth(95)
             e = Entry(justify="center"); e.setFixedWidth(90)
+            if d == "qirsh":
+                e.setPlaceholderText("0.00")
             lbl_s = Label("= 0", size=8.5); lbl_s.setFixedWidth(95)
             lbl_s.setAlignment(Qt.AlignVCenter | (Qt.AlignLeft if core.CURRENT_LANG == "ar" else Qt.AlignRight))
             sub_lbls[d] = lbl_s
@@ -17235,11 +22338,27 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 fbl.addLayout(hbox(lab, None, e, lbl_s))
         lay.addWidget(sum_card)
 
+        # v119b phase 3 (C10): العدّ بيفضل لحد «تصفير» (لو الشباك اتقفل واتفتح تاني في نفس اليوم)
+        _mem_fields = {"manual": e_manual_cash, "pos": e_pos_in}
+        _mem_fields.update({str(d): entries[d] for d in denoms})
+        for _k, _v in cash_mem_take(getattr(self, "_cash_mem", None), datetime.date.today().isoformat()).items():
+            if _k in _mem_fields:
+                _mem_fields[_k].delete(0, "end"); _mem_fields[_k].insert(0, _v)
+
+        def _mem_keep(*_):
+            try:
+                self._cash_mem = {"day": datetime.date.today().isoformat(),
+                                  "vals": {k: w.get() for k, w in _mem_fields.items() if w.get().strip()}}
+            except Exception as _e: _log_silent("cash_mem_keep", _e)
+        for _w in _mem_fields.values():
+            _w.bind("<KeyRelease>", _mem_keep)
+
         def clear_cash():
             e_manual_cash.delete(0, "end")
             e_pos_in.delete(0, "end")
             for ent in entries.values():
                 ent.delete(0, "end")
+            self._cash_mem = None
             recalc()
             e_manual_cash.setFocus()
 
@@ -17253,7 +22372,27 @@ class MainWindow(QWidget, core.ConsoleLogic):
         btn_apply = Button(tr("cash_apply_btn"), command=apply_and_close, role="primary", big=True)
         b_reset = Button(T2("تصفير", "Reset"), command=clear_cash, big=True); b_reset.setFixedWidth(80)
         lay.addLayout(hbox(btn_apply, b_reset, stretch_at=0, spacing=8))
-        win.bind("<Return>", apply_and_close)
+        # v119b (A16-9): Enter بينقل للخانة اللي بعدها (كان بيقفل الشاشة في نص العد)؛
+        # التطبيق بزرار «تطبيق» أو Ctrl+Enter، وEnter في آخر خانة بيروح على زرار التطبيق
+        order = [e_manual_cash, e_pos_in] + [entries[d] for d in denoms]
+
+        def _next_from(i):
+            def _go(event=None):
+                if i + 1 < len(order):
+                    order[i + 1].setFocus(); order[i + 1].selectAll()
+                else:
+                    btn_apply.setFocus()
+            return _go
+        for _i, _w in enumerate(order):
+            _w.bind("<Return>", _next_from(_i))
+        try:   # v119b phase 3 (C10): Tab بنفس ترتيب Enter (الفئات ورا بعض حتى في العمودين)
+            for _a, _b in zip(order, order[1:] + [btn_apply, b_reset]):
+                QWidget.setTabOrder(_a, _b)
+        except Exception as _e: _log_silent("cash_tab_order", _e)
+        for _k in ("Ctrl+Return", "Ctrl+Enter"):
+            _sc = QShortcut(QKeySequence(_k), win)
+            _sc.setContext(Qt.WindowShortcut)
+            _sc.activated.connect(apply_and_close)
         recalc()
         win.show_centered(self, 620 if _short else 410, 0 if _short else 470, focus=e_manual_cash)
 
@@ -17372,6 +22511,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 else:
                     a.hide(); b.hide()
             l_note.configure(text=res["note"]); l_note.setVisible(bool(res["note"]))
+            try:
+                if st.get("mem_on"): mem_timer.start(800)   # v119b phase 3 (C9)
+            except Exception as _e: _log_silent("ins_mem_tick", _e)
 
         def setup(*_):
             Tp = INS_TYPES[cur_type()]
@@ -17420,6 +22562,39 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     quiet_toast(T2("اتنسخ ✓", "Copied ✓"), "%.2f" % r["total_num"], 2500)
                 except Exception as _e: _log_silent("ins_copy", _e)
 
+        def copy_details():
+            # v119b phase 3 (C9): «📋 انسخ التفاصيل» — النوع • الشريحة • المدة • الإجمالي
+            txt = ins_details_text(INS_TYPES[cur_type()]["n"], st["res"])
+            if txt:
+                try:
+                    QGuiApplication.clipboard().setText(txt)
+                    quiet_toast(T2("اتنسخ ✓", "Copied ✓"), txt, 3000)
+                except Exception as _e: _log_silent("ins_copy_details", _e)
+
+        mem_timer = QTimer(win); mem_timer.setSingleShot(True)
+
+        def _mem_save():
+            try:
+                ins_mem_save({"type": cur_type(), "fuel": max(cb_fuel.currentIndex(), 0), "y": max(cb_y.currentIndex(), 0),
+                              "m": max(cb_m.currentIndex(), 0), "t": max(cb_t.currentIndex(), 0)})
+            except Exception as _e: _log_silent("ins_mem_save_ui", _e)
+        mem_timer.timeout.connect(_mem_save)
+
+        def _mem_restore():
+            m_ = ins_mem_load()
+            if not m_ or m_["type"] not in rows:
+                return
+            st["busy"] = True
+            cb_type.setCurrentIndex(rows.index(m_["type"]))
+            cb_fuel.setCurrentIndex(m_["fuel"])
+            e_val.setText(""); e_ex.setText("0")
+            st["busy"] = False
+            setup()
+            st["busy"] = True
+            cb_y.setCurrentIndex(m_["y"]); cb_m.setCurrentIndex(m_["m"]); cb_t.setCurrentIndex(m_["t"])
+            st["busy"] = False
+            calc()
+
         def notes():
             messagebox.showinfo(T2("تنبيهات الشيت", "Sheet notes"),
                                 "\n".join("• " + n for n in INS_NOTES) +
@@ -17433,8 +22608,12 @@ class MainWindow(QWidget, core.ConsoleLogic):
         e_val.textChanged.connect(calc); e_ex.textChanged.connect(calc)
         sw_bz.configure(command=calc); sw_dp.configure(command=calc); sw_zr.configure(command=calc)
         lc.addLayout(hbox(Button(T2("📋 نسخ المبلغ", "📋 Copy amount"), command=copy),
+                          Button(T2("📋 انسخ التفاصيل", "📋 Copy details"), command=copy_details),
                           Button(T2("↺ جديد", "↺ New"), command=reset),
                           Button(T2("ℹ️ تنبيهات الشيت", "ℹ️ Sheet notes"), command=notes), spacing=6))
+        # v119b phase 3 (C8): Enter في خانات الحساب = «نسخ المبلغ»
+        e_val.bind("<Return>", lambda e=None: copy())
+        e_ex.bind("<Return>", lambda e=None: copy())
         # ---------- v113b: عكسي — اكتب المبلغ يطلعلك النوع والشريحة والمدة (من غير الصافي ولا الإجمالي) ----------
         rev_w = QWidget(); stack.addWidget(rev_w)
         rcols = QHBoxLayout(rev_w); rcols.setContentsMargins(0, 0, 0, 0); rcols.setSpacing(12)
@@ -17572,6 +22751,38 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         r_timer.timeout.connect(r_run)
         e_ramt.textChanged.connect(lambda *_: r_timer.start(150))
+
+        def r_enter(e=None):
+            # v119b phase 3 (C8): Enter في «عكسي» يفتح أول نتيجة
+            try:
+                r_timer.stop(); r_run()
+                rs = rst["rs"]
+                if rs and rs.get("cnt", 0) > 0 and rs.get("res"):
+                    r_apply(rs["res"][0])
+            except Exception as _e: _log_silent("ins_rev_enter", _e)
+        e_ramt.bind("<Return>", r_enter)
+
+        def _ctrl_c():
+            # Ctrl+C: لو في كلام متعلّم في خانة ← نسخه عادي، وإلا «نسخ المبلغ» (في صفحة الحساب)
+            fw = QApplication.focusWidget()
+            if isinstance(fw, QLineEdit) and fw.hasSelectedText():
+                fw.copy(); return
+            if stack.currentIndex() == 0:
+                copy()
+        try:
+            _sc_c = QShortcut(QKeySequence(QKeySequence.Copy), win); _sc_c.activated.connect(_ctrl_c)
+
+            def _copy_keys(w):   # جوه الخانة: Ctrl+C من غير تحديد = «نسخ المبلغ»
+                _orig = w.keyPressEvent
+
+                def _kp(ev, w=w, _orig=_orig):
+                    if ev.matches(QKeySequence.Copy) and not w.hasSelectedText():
+                        copy(); ev.accept(); return
+                    _orig(ev)
+                w.keyPressEvent = _kp
+            for _w in (e_val, e_ex):
+                _copy_keys(_w)
+        except Exception as _e: _log_silent("ins_ctrl_c", _e)
         for c in (cb_rtype, cb_ry, cb_rm):
             c.currentIndexChanged.connect(lambda *_: r_run())
         sw_rbz.configure(command=r_run); sw_rdp.configure(command=r_run); sw_rzr.configure(command=r_run)
@@ -17588,6 +22799,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         setup(); e_val.setText("25000")
         win.show_centered(self, 780, 0, focus=e_val)
         reset()
+        _mem_restore()          # v119b phase 3 (C9): آخر نوع ومدة
+        st["mem_on"] = True
 
 
 def _restore_geom(win, key):
