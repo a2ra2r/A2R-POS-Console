@@ -134,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v120"
+APP_VERSION = "v121"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -6362,32 +6362,96 @@ def emp_lock_remaining():
     return gate_lock_remaining("emp")
 
 
-def login_gate_decide(val, sup_check=None, emp_check=None):
-    """v119 (B5): قرار شاشة الدخول من غير واجهة — بيرجّع ("sup"|"emp"|"locked"|"bad"|"empty", ثواني القفل).
+def _v121_code_shape(val):
+    """v121: الشكل بتاع كود المشرف (6 حروف وأرقام، أو 8 = رقم الجهاز + الكود)."""
+    try:
+        t = _otp_clean(val)
+        if len(t) == _OTP6_LEN + 2 and t[:2].isdigit():
+            t = t[2:]
+        return otp_mixed_ok(t)
+    except Exception:
+        return False
+
+
+def _v121_pc_digits(val):
+    """v121: الخانة فيها رقم بس (1–2 رقم، عربي أو إنجليزي)؟ يرجّع الرقم بخانتين أو None."""
+    t = str(val or "").strip().translate(_TXN_DIGITS)
+    if not re.fullmatch(r"\d{1,2}", t):
+        return None
+    return ("0" + t) if len(t) == 1 else t
+
+
+def login_gate_decide(val, sup_check=None, emp_check=None, pc_info=None, code_login=None):
+    """v119 (B5): قرار شاشة الدخول من غير واجهة — بيرجّع (\"sup\"|\"emp\"|\"locked\"|\"bad\"|\"empty\", ثواني القفل).
     - خانة فاضية = ولا حاجة (مابتتحسبش غلط).
     - قفل الموظف = الشاشة كلها مقفولة لحد ما يخلص.
     - قفل المشرف: باسورد موظف صح بيدخل عادي، وأي حاجة تانية «مقفول مؤقتًا» (من غير ما نقول الباسورد صح ولا غلط).
-    - غلط = محاولة غلط على العدّادين؛ دخول موظف صح بيصفّر عدّاد الموظف بس."""
+    - غلط = محاولة غلط على العدّادين؛ دخول موظف صح بيصفّر عدّاد الموظف بس.
+    v121: نفس الخانة بتاخد كمان (بعد الباسوردات — هي ليها الأولوية):
+    - رقم جهاز (01–30) والجهاز لسه مالوش رقم ← («pcask», الرقم) = سؤال تأكيد وبعدين يتسجّل. مش دخول مشرف ولا بيتحسب غلط.
+      لو الجهاز ليه رقم خلاص ← («pcknown», رقمه) من غير عدّ. رقم برّه 01–30 ← («pcrange», 0).
+    - كود المشرف من صفحة الأكواد ← («code», اسم الكود) = دخول مشرف بكود بنفس قواعد الكود البديل القديمة،
+      أو («codebad», الرسالة). الغلط بيتحسب مرة واحدة بس على عدّاد الأكواد (sotp)، مش على عدّادات الباسورد كمان.
+      الجهاز مالوش رقم ← («nopc», 0)."""
     sup_check = sup_check or is_supervisor_password
     emp_check = emp_check or (lambda v: emp_password_check(v)[0])
+    pc_info = pc_info or otp_info
+    code_login = code_login or sup_code_login
     val = (val or "").strip().lower()
     if not val:
         return "empty", 0
+    # v121: رقم الجهاز (رقمين بالكتير) — الباسوردات الأول لو مفيش قفل
+    pc_d = _v121_pc_digits(val)
+    if pc_d is not None:
+        if emp_lock_remaining() <= 0:
+            if sup_lock_remaining() <= 0 and sup_check(val):
+                sup_register_success()
+                return "sup", 0
+            if emp_check(val):
+                gate_register_success("emp")
+                return "emp", 0
+        info = pc_info() or {}
+        if info.get("set"):
+            return "pcknown", info.get("pcid") or ""
+        if not _otp_pc_ok(pc_d):
+            return "pcrange", 0
+        return "pcask", pc_d
+    is_code = _v121_code_shape(val)
+    code_ok_now = lambda: is_code and sup_code_lock_remaining() <= 0 and (pc_info() or {}).get("set")
     rem = emp_lock_remaining()
     if rem > 0:
-        return "locked", rem
-    rem = sup_lock_remaining()
-    if rem > 0:
+        # v121: كود المشرف ليه قفل لوحده (sotp) — زي زرار الكود البديل القديم، بيشتغل حتى والشاشة مقفولة
+        if not code_ok_now():
+            return "locked", rem
+    elif sup_lock_remaining() > 0:
+        rem = sup_lock_remaining()
         if emp_check(val):
             gate_register_success("emp")
             return "emp", 0
-        return "locked", rem
-    if sup_check(val):
-        sup_register_success()
-        return "sup", 0
-    if emp_check(val):
-        gate_register_success("emp")
-        return "emp", 0
+        # v121: كود المشرف ليه قفل لوحده (sotp) — بيشتغل حتى لو باسورد المشرف مقفول
+        if not code_ok_now():
+            return "locked", rem
+    else:
+        if sup_check(val):
+            sup_register_success()
+            return "sup", 0
+        if emp_check(val):
+            gate_register_success("emp")
+            return "emp", 0
+    if is_code:
+        if not (pc_info() or {}).get("set"):
+            gate_register_fail("sup")
+            gate_register_fail("emp")
+            return "nopc", 0
+        if sup_code_lock_remaining() > 0:
+            # عدّاد الأكواد مقفول ← المحاولة تتحسب على عدّادات الباسورد (عشان مفيش تخمين من غير حد)
+            gate_register_fail("sup")
+            gate_register_fail("emp")
+            return "bad", 0
+        ok, msg = code_login(val)
+        if ok:
+            return "code", getattr(code_login, "last_label", "") or ""
+        return "codebad", msg   # الغلط اتحسب جوه sup_code_login على sotp بس
     gate_register_fail("sup")
     gate_register_fail("emp")
     return "bad", 0
@@ -10793,8 +10857,9 @@ def sup_code_login(text):
     info = otp_info()
     pcid = info["pcid"]
     if not (info["set"] and _otp6_list(pcid, "S")):
-        return False, T2("أكواد المشرف البديل مش متفعّلة — رقم الجهاز لازم يتسجّل الأول بباسورد المشرف",
-                         "Supervisor codes are not set up on this PC")
+        # v121: رقم الجهاز بيتكتب في نفس خانة الباسورد
+        return False, T2("سجّل رقم الجهاز الأول — اكتب رقمه في نفس الخانة",
+                         "Set the PC number first — type it in the same field")
     t = _otp_clean(text)
     pre, d = "", t
     if len(t) == _OTP6_LEN + 2 and t[:2].isdigit():
@@ -16849,43 +16914,36 @@ class LoginGate(Window):
         self.btn_enter = btn_enter
         self._checking = False
         cl.addWidget(btn_enter)
-        # v118: دخول مشرف بكود لمرة واحدة (للجلسة دي بس) — باسورد المشرف الأساسي زي ما هو
-        self.btn_sup_code = Button(T2("🔑 كود مشرف بديل", "🔑 Substitute supervisor code"), command=self.ask_sup_code, role="link")
-        cl.addWidget(self.btn_sup_code, 0, Qt.AlignHCenter)
+        # v121: زرار «🔑 كود مشرف بديل» اتشال — كود المشرف ورقم الجهاز بيتكتبوا في نفس خانة الباسورد
         body.addWidget(card)
         foot = Label(FOOT_TEXT, size=7.5, color_key="muted", align=Qt.AlignCenter)
         body.addWidget(foot)
         root.addLayout(body)
         self.show_centered(parent, 365, 255, focus=self.e_pwd)
 
-    def ask_sup_code(self):
-        """v118: «🔑 كود مشرف بديل» — كود 6 علامات من صفحة المشرف (قسم «أكواد المشرف»)، للجهاز ده ولمرة واحدة."""
-        info = otp_info()
-        win = Window(self, title=T2("كود مشرف بديل", "Substitute supervisor code"), modal=True)
-        lay = QVBoxLayout(win); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        lay.addWidget(Label(T2(f"الجهاز ده رقم {info['pcid']}" if info.get("set") else "رقم الجهاز مش متسجّل",
-                               f"This is PC {info['pcid']}" if info.get("set") else "PC number not set"),
-                            size=12, color_key="acc", align=Qt.AlignCenter, mono=True))
-        e = Entry(placeholder="r8k3pw", justify="center"); e.setMinimumHeight(36)
-        f = e.font(); f.setPointSizeF(13); e.setFont(f)
-        lay.addWidget(e)
-        lay.addWidget(Label(T2("كود لمرة واحدة — بيفتح وضع المشرف لحد 30 دقيقة من غير استخدام أو الرجوع للميني",
-                               "One-time code — supervisor mode until 30 idle minutes or back to mini"),
-                            size=8.2, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True))
-        msg = Label("", size=8.2); msg.set_color_key("bad"); lay.addWidget(msg)
-
-        def go(event=None):
-            ok, m = sup_code_login(e.get())
-            if not ok:
-                msg.configure(text=m); e.selectAll(); return
-            win.destroy()
-            self.destroy()
-            # v119 (B1): جلسة «code» (30 دقيقة) — وكود المشرف البديل مش بيصفّر قفل باسورد المشرف
-            self.on_success(is_supervisor=True, sup_kind="code", sup_label=getattr(sup_code_login, "last_label", ""))
-        e.bind("<Return>", go)
-        lay.addLayout(hbox(Button(T2("دخول", "Enter"), command=go, role="primary", big=True),
-                           Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True), spacing=8))
-        win.show_centered(self, 340, 230, focus=e)
+    def _v121_register_pc(self, d):
+        """v121: تسجيل رقم الجهاز من خانة الباسورد — مرة واحدة بس (والجهاز لسه مالوش رقم)، بعد تأكيد."""
+        try:
+            if otp_info().get("set"):
+                self.lbl_err.configure(text=T2(f"رقم الجهاز متسجّل خلاص ({otp_info().get('pcid')})", "PC number already set"))
+                return
+            if not messagebox.askyesno(T2("رقم الجهاز", "PC number"),
+                                       T2(f"تسجّل الجهاز ده رقم {d}؟", f"Set this PC as number {d}?"),
+                                       parent=self, default="no"):
+                return
+            ok_, why = otp_set_pc(d)
+            if not ok_:
+                self.lbl_err.configure(text=why); return
+            try: logging.warning("PC number set from login field: %s", d)
+            except Exception as _e: _log_silent("pc_set_login_log", _e)
+            self.lbl_err.configure(text="")
+            messagebox.showinfo(T2("تم", "Done"), T2("اتسجّل ✓ — رقم الجهاز ", "Saved ✓ — PC number ") + otp_info()["pcid"],
+                                parent=self)
+        except Exception as e:
+            log_exception("v121_register_pc", e)
+        finally:
+            try: self.e_pwd.setFocus()
+            except Exception as _e: _log_silent("pc_set_focus", _e)
 
     def toggle_eye(self):
         if self.pwd_visible:
@@ -16935,6 +16993,28 @@ class LoginGate(Window):
         if res == "locked":
             self.lbl_err.configure(text=T2(f"مقفول مؤقتًا. حاول بعد {rem} ثانية.", f"Locked. Try again in {rem}s."))
             self.e_pwd.delete(0, 'end')
+            return
+        # v121: رقم الجهاز / كود المشرف من نفس الخانة
+        if res in ("pcask", "pcknown", "pcrange", "nopc", "codebad"):
+            self.e_pwd.delete(0, 'end')
+            if res == "pcask":
+                self._v121_register_pc(rem)
+            elif res == "pcknown":
+                self.lbl_err.configure(text=T2(f"رقم الجهاز متسجّل خلاص ({rem})", f"PC number already set ({rem})"))
+            elif res == "pcrange":
+                self.lbl_err.configure(text=T2(f"رقم الجهاز لازم من 01 لـ {OTP_PCS:02d}", f"PC number must be 01–{OTP_PCS:02d}"))
+            elif res == "nopc":
+                self.lbl_err.configure(text=T2("سجّل رقم الجهاز الأول — اكتب رقمه في نفس الخانة",
+                                               "Set the PC number first — type it in the same field"))
+            else:
+                self.lbl_err.configure(text=str(rem or tr("access_denied")))
+                try: winsound.MessageBeep(winsound.MB_ICONHAND)
+                except Exception as _e: _log_silent("check_pwd#code", _e)
+            return
+        if res == "code":
+            self.destroy()
+            # v119 (B1): جلسة «code» (30 دقيقة) — وكود المشرف مش بيصفّر قفل باسورد المشرف
+            self.on_success(is_supervisor=True, sup_kind="code", sup_label=str(rem or ""))
             return
         if res == "sup":
             self.destroy()
@@ -21678,7 +21758,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         r_ = sup_lock_remaining()
         note(cl, (f"مقفول {r_} ث" if r_ else "مفتوح") + " — 5 غلط = 30 ث وبتتضاعف لحد 10 د.",
              (f"Locked {r_}s" if r_ else "Open") + " — 5 wrong = 30 s, doubling up to 10 min.", key="text")
-        note(cl, "🔑 الدخول بكود مشرف بديل من شاشة الدخول.", "🔑 Substitute supervisor code is on the login screen.")
+        note(cl, "🔑 كود المشرف بيتكتب في خانة الباسورد في شاشة الدخول.", "🔑 Supervisor codes are typed in the login password field.")  # v121
         lay.addStretch(1)
 
         # ---------------- 7) التنبيهات ----------------
@@ -21805,7 +21885,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay = _page("🟥 منطقة الخطر", "🟥 Danger zone")
         if not is_main:
             cl = card(lay, "🔒 مقفولة", "🔒 Locked")
-            note(cl, "منطقة الخطر مقفولة في دخول المشرف بكود بديل — ادخل بباسورد المشرف الأساسي.",
+            note(cl, "منطقة الخطر مقفولة في دخول المشرف بكود — ادخل بباسورد المشرف الأساسي.",
                  "The danger zone is locked for a substitute-code login — log in with the main supervisor password.", key="bad")
         else:
             note(lay, "كل بند هنا: باسورد المشرف الأساسي + كلمة تأكيد + نسخة احتياطية تلقائية قبل التنفيذ + سطر في السجل.",
@@ -21858,7 +21938,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
     def _danger_prompt(self, parent, title, word, item, action, tag="x", desc=""):
         """شباك موحّد لبنود منطقة الخطر: باسورد المشرف الأساسي (نقط) + كلمة تأكيد ← danger_run."""
         if self.sup_kind != "main":
-            messagebox.showerror(title, T2("منطقة الخطر مقفولة في دخول المشرف بكود بديل", "Danger zone is locked for a code login"),
+            messagebox.showerror(title, T2("منطقة الخطر مقفولة في دخول المشرف بكود", "Danger zone is locked for a code login"),
                                  parent=parent)
             danger_log(item, session_actor_label(self), "refused: code session")
             return False, ""
@@ -21967,7 +22047,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             return None
         if self.sup_kind != "main":
             messagebox.showerror(T2("🧨 مسح البرنامج بالكامل", "🧨 Full reset"),
-                                 T2("منطقة الخطر مقفولة في دخول المشرف بكود بديل", "Danger zone is locked for a code login"), parent=parent)
+                                 T2("منطقة الخطر مقفولة في دخول المشرف بكود", "Danger zone is locked for a code login"), parent=parent)
             danger_log("9.2 full reset", session_actor_label(self), "refused: code session")
             return None
         win = Window(parent or self, title=T2("🧨 مسح البرنامج بالكامل", "🧨 Full reset"), modal=True)
@@ -22270,6 +22350,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
             lay.addWidget(Label(T2("آخر دخول مشرف بكود: ", "Last supervisor code login: ")
                                 + (" • ".join(f"{c} {t_}" for c, t_ in hist) if hist else T2("مفيش", "none")),
                                 size=8.2, bold=False, color_key="muted", wrap=True))
+        if not info.get("set"):   # v121
+            lay.addWidget(Label(T2("رقم الجهاز ممكن كمان يتكتب مرة واحدة في خانة الباسورد في شاشة الدخول",
+                                   "The PC number can also be typed once in the login password field"),
+                                size=8.2, bold=False, color_key="muted", wrap=True))
         lay.addWidget(Label(T2("الأكواد بتطلع من صفحة «a2r-codes.html» على موبايل المشرف — اختار رقم الجهاز وابعت الكود اللي عليه الدور",
                                "Codes come from the supervisor's phone page a2r-codes.html"),
                             size=8.2, bold=False, color_key="muted", wrap=True))
@@ -22300,7 +22384,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         e_pc.bind("<Return>", save)
         lay.addLayout(hbox(Button(T2("حفظ", "Save"), command=save, role="primary"),
                            Button(T2("إغلاق", "Close"), command=win.destroy), spacing=6))
-        win.show_centered(parent or self, 380, 410 if info.get("set") else 330, focus=e_pc)
+        win.show_centered(parent or self, 380, 410 if info.get("set") else 360, focus=e_pc)   # v121: +سطر التلميح
 
     # ---------- إيصال التصوير ----------
     def print_slip(self):
