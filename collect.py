@@ -134,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v119"
+APP_VERSION = "v120"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -261,12 +261,13 @@ def _a2r_known_documents():
 
 def _a2r_reports_candidates():
     c = [os.path.join(os.path.expanduser("~"), "Documents", "A2R_Reports")]
-    kd = _a2r_known_documents()
-    if kd:
-        c.append(os.path.join(kd, "A2R_Reports"))
+    # v120: AppData هو البديل الأول لو Documents ممنوع (اختيار أحمد) — Documents الحقيقي بعده
     la = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or ""
     if la:
         c.append(os.path.join(la, "A2R_Reports"))
+    kd = _a2r_known_documents()
+    if kd:
+        c.append(os.path.join(kd, "A2R_Reports"))
     c.append(os.path.join(tempfile.gettempdir(), "A2R_Reports"))
     out, seen = [], set()
     for pth in c:
@@ -276,17 +277,145 @@ def _a2r_reports_candidates():
     return out
 
 
-def _a2r_dir_ok(d):
+def _a2r_dir_ok(d, db_check=False):
+    """v120: الفولدر يعتبر سليم لو قدرنا نعمل فيه ملف جديد (ونفتح القاعدة للكتابة لو db_check).
+    ويندوز (Controlled folder access) بيمنع الكتابة في Documents من غير ما يمسح الفولدر ← الاختبار ده بيكشفه."""
     try:
         os.makedirs(d, exist_ok=True)
         t = os.path.join(d, ".a2r_w_%d.tmp" % os.getpid())
         with open(t, "w") as fh:
             fh.write("1")
         os.remove(t)
+        if db_check:                                   # v120
+            dbp = os.path.join(d, "a2r_vault.db")
+            if os.path.isfile(dbp):
+                with open(dbp, "r+b"):
+                    pass
         return True
     except Exception as _e:
         _log_silent("reports_dir_ok", _e)
         return False
+
+
+def _a2r_dir_ok_retry(d, db_check=False, tries=3):
+    """v120: 3 محاولات (فشل لحظي، زي ملف مفتوح في برنامج تاني، مايخليناش ننقل)."""
+    for i in range(tries):
+        if _a2r_dir_ok(d, db_check):
+            return True
+        if i < tries - 1:
+            time.sleep(0.3)
+    return False
+
+
+# v120: لو فولدر التقارير مقفول (ويندوز مانع الكتابة) البرنامج بينقل بياناته لمكان مسموح ويفضل هناك على طول.
+A2R_SYS_DIR = os.path.join(os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or os.path.expanduser("~"), "A2R_SYSTEM")
+REPORTS_POINTER_FILE = os.path.join(A2R_SYS_DIR, "reports_dir.json")
+_A2R_MOVED = {}            # v120: {"from":…, "to":…, "copied":n, "failed":n, "fresh":bool, "at":…} لو اتنقل في التشغيلة دي
+
+
+def _a2r_pointer_read():
+    try:
+        with open(REPORTS_POINTER_FILE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _a2r_pointer_write(d):
+    try:
+        os.makedirs(A2R_SYS_DIR, exist_ok=True)
+        tmp = REPORTS_POINTER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, REPORTS_POINTER_FILE)
+        return True
+    except Exception as _e:
+        _log_silent("reports_pointer_write", _e)
+        return False
+
+
+def _a2r_copy_tree(src, dst, skip_top=(), stop_at=None):
+    """v120: نسخ كل اللي جوه src لـ dst (بما فيه المخفي). أي ملف مايتنسخش بيتساب. مابيكتبش فوق ملف موجود.
+    بيرجّع (عدد اللي اتنسخ، عدد اللي فشل)."""
+    ok = bad = 0
+    try:
+        for dp, dns, fns in os.walk(src):
+            rel = os.path.relpath(dp, src)
+            dns[:] = [x for x in dns if not x.startswith(".a2r_w_")]
+            if rel == ".":
+                dns[:] = [x for x in dns if x not in skip_top]
+            td = dst if rel == "." else os.path.join(dst, rel)
+            try:
+                os.makedirs(td, exist_ok=True)
+            except Exception:
+                bad += len(fns)
+                continue
+            for fn in fns:
+                if fn.startswith(".a2r_w_"):
+                    continue
+                if stop_at and time.time() > stop_at:
+                    return ok, bad + 1
+                tf = os.path.join(td, fn)
+                if os.path.exists(tf):
+                    continue
+                try:
+                    shutil.copy2(os.path.join(dp, fn), tf)
+                    ok += 1
+                except Exception:
+                    bad += 1
+    except Exception as _e:
+        _log_silent("copy_tree", _e)
+        bad += 1
+    return ok, bad
+
+
+def _a2r_move_reports(src, dst):
+    """v120: نقل البيانات من فولدر مقفول لفولدر مسموح. القاعدة + كل الملفات الصغيرة دلوقتي حالًا،
+    و.archive_backup (ممكن يكون كبير) في الخلفية بعد ما البرنامج يفتح. لو النسخ فشل ← يبدأ فاضي (والقاعدة
+    هترجع من المرايا لو فيها بيانات، زي v119)."""
+    info = {"from": src, "to": dst, "copied": 0, "failed": 0, "fresh": True,
+            "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    try:
+        if os.path.isdir(src):
+            for nm in ("a2r_vault.db", "a2r_vault.db-wal", "a2r_vault.db-shm"):   # القاعدة الأول، مع بعض
+                s_ = os.path.join(src, nm)
+                d_ = os.path.join(dst, nm)
+                if os.path.isfile(s_) and not os.path.exists(d_):
+                    try:
+                        shutil.copy2(s_, d_)
+                        info["copied"] += 1
+                    except Exception as _e:
+                        info["failed"] += 1
+                        _log_silent("move_reports#db", _e)
+            if not os.path.isfile(os.path.join(dst, "a2r_vault.db")):
+                for nm in ("a2r_vault.db-wal", "a2r_vault.db-shm"):   # نسخة wal من غير قاعدة متنفعش
+                    try: os.remove(os.path.join(dst, nm))
+                    except Exception: pass
+            c, b = _a2r_copy_tree(src, dst, skip_top=(".archive_backup",), stop_at=time.time() + 60)
+            info["copied"] += c
+            info["failed"] += b
+            info["fresh"] = not os.path.isfile(os.path.join(dst, "a2r_vault.db"))
+    except Exception as _e:
+        _log_silent("move_reports", _e)
+    return info
+
+
+def _a2r_move_archive_backup_bg(src, dst):
+    """v120: باقي .archive_backup في الخلفية (من غير ما يأخر فتح البرنامج)."""
+    def _run():
+        try:
+            s_ = os.path.join(src, ".archive_backup")
+            if os.path.isdir(s_):
+                c, b = _a2r_copy_tree(s_, os.path.join(dst, ".archive_backup"))
+                try: logging.warning(f"[v120] archive backup copied to new folder: {c} ok, {b} failed")
+                except Exception: pass
+        except Exception as _e:
+            _log_silent("move_archive_bg", _e)
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception as _e:
+        _log_silent("move_archive_bg#start", _e)
 
 
 def _a2r_pick_reports_dir(skip=()):
@@ -295,13 +424,43 @@ def _a2r_pick_reports_dir(skip=()):
     if not cands:
         return ""
     prim = cands[0]
-    if not skip and os.path.isfile(os.path.join(prim, "a2r_vault.db")):
-        return prim                      # القاعدة هنا ← نفضل هنا (حتى لو الكتابة فشلت مرة)
+    if not skip:
+        # v120: لو اتنقلنا قبل كده ← نفضل في المكان الجديد حتى لو القديم رجع يتكتب فيه (القاعدة ماتتقسمش أبدًا)
+        ptr = str(_a2r_pointer_read().get("to") or "")
+        if ptr and os.path.normcase(os.path.abspath(ptr)) not in sk and _a2r_dir_ok(ptr):
+            return ptr
+        if os.path.isfile(os.path.join(prim, "a2r_vault.db")):
+            if _a2r_dir_ok_retry(prim, db_check=True):
+                return prim                  # القاعدة هنا والفولدر شغال ← نفضل هنا
+            # v120: القاعدة هنا بس الويندوز مانع الكتابة ← ننقل لأول مكان مسموح ومعانا البيانات
+            for d in cands[1:]:
+                if os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(prim)):
+                    continue
+                if _a2r_dir_ok(d):
+                    had_db = os.path.isfile(os.path.join(d, "a2r_vault.db"))
+                    info = _a2r_move_reports(prim, d) if not had_db else \
+                        {"from": prim, "to": d, "copied": 0, "failed": 0, "fresh": False,
+                         "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+                    if not had_db:
+                        _a2r_move_archive_backup_bg(prim, d)
+                    info["noticed"] = False
+                    _a2r_pointer_write(info)
+                    _A2R_MOVED.update(info)
+                    return d
+            return prim
     for d in cands:                      # فولدر بديل اتعمل قبل كده وفيه القاعدة
         if os.path.isfile(os.path.join(d, "a2r_vault.db")) and _a2r_dir_ok(d):
+            if not skip and os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.abspath(prim)):
+                _a2r_pointer_write({"from": prim, "to": d, "noticed": True,     # v120: نثبّته
+                                    "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")})
             return d
     for d in cands:
         if _a2r_dir_ok(d):
+            if not skip and os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.abspath(prim)):
+                info = {"from": prim, "to": d, "copied": 0, "failed": 0, "fresh": True, "noticed": False,
+                        "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+                _a2r_pointer_write(info)                                        # v120
+                _A2R_MOVED.update(info)
             return d
     return prim
 
@@ -376,7 +535,14 @@ def _a2r_save_err_text(path, what_ar="ملف الملخص", what_en="the summary
               f"Could not save {what_en}.\nMake sure the Documents folder exists and is not locked, then try again.\n\nFolder: {folder}")
 
 APPDATA_DIR = os.path.join(os.getenv("APPDATA", os.path.expanduser("~")), "A2R")
-os.makedirs(APPDATA_DIR, exist_ok=True)
+try:                                                    # v120: عمره ما يقع قبل ما البرنامج يفتح
+    os.makedirs(APPDATA_DIR, exist_ok=True)
+    if not _a2r_dir_ok(APPDATA_DIR):
+        raise OSError("APPDATA not writable")
+except Exception:
+    APPDATA_DIR = os.path.join(A2R_SYS_DIR, "config")
+    try: os.makedirs(APPDATA_DIR, exist_ok=True)
+    except Exception: APPDATA_DIR = os.path.join(tempfile.gettempdir(), "A2R")
 CONFIG_FILE = os.path.join(APPDATA_DIR, "config.json")
 
 DB_FILE = os.path.join(DOCUMENTS_DIR, "a2r_vault.db")
@@ -4887,11 +5053,16 @@ def restart_program():
             cmd = [sys.executable, "--restarted"]   # v119b (A16-11): النسخة الجديدة تستنى القديمة تقفل
         else:
             cmd = [sys.executable, os.path.abspath(sys.argv[0]), "--restarted"]
+        # v120: النسخة الجديدة كانت بتورث متغيرات PyInstaller من القديمة وتدور على فولدر _MEI بتاعها
+        # (اللي بيتمسح لما القديمة تقفل) ← «Failed to load Python DLL». نبدأ ببيئة نضيفة.
+        env = {k: v for k, v in os.environ.items()
+               if not (k.startswith("_PYI_") or k.startswith("_MEI") or k in ("_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         if sys.platform == "win32":
             subprocess.Popen('cmd /c ping -n 4 127.0.0.1 >nul & start "" ' + subprocess.list2cmdline(cmd),
-                             creationflags=subprocess.CREATE_NO_WINDOW, shell=False)
+                             creationflags=subprocess.CREATE_NO_WINDOW, shell=False, env=env)
         else:
-            subprocess.Popen(["sh", "-c", "sleep 3; exec \"$0\" \"$@\""] + cmd)
+            subprocess.Popen(["sh", "-c", "sleep 3; exec \"$0\" \"$@\""] + cmd, env=env)
         return True
     except Exception as e:
         log_exception("restart_program", e)
@@ -12310,6 +12481,32 @@ class ConsoleLogic:
             self._sys_warn_refresh()
         self.after(1000, self.update_live_clock)
 
+    def _reports_moved_notice(self):
+        """v120: رسالة واحدة بس أول مرة البرنامج ينقل بياناته من فولدر مقفول."""
+        try:
+            ptr = _a2r_pointer_read()
+            if not ptr or ptr.get("noticed") or not _A2R_MOVED:
+                return
+            ptr["noticed"] = True
+            _a2r_pointer_write(ptr)
+            if _A2R_MOVED.get("fresh"):
+                body_ar = ("الويندوز مانع البرنامج يكتب في فولدر Documents\\A2R_Reports، "
+                           "فالبرنامج بدأ من جديد في مكان مسموح:\n\n" + DOCUMENTS_DIR +
+                           "\n\nالإيصالات في Downloads زي ما هي.")
+            else:
+                body_ar = ("الويندوز مانع البرنامج يكتب في فولدر Documents\\A2R_Reports، "
+                           "فالبرنامج نقل بياناته (اليدوي والملغي وكل حاجة) لمكان مسموح وهيكمل منه على طول:\n\n"
+                           + DOCUMENTS_DIR + "\n\nالفولدر القديم متساب زي ما هو.")
+            body_ar += ("\n\nإضافة كروم: لو ظهر تنبيه إنها قديمة، شيلها من chrome://extensions "
+                        "وضيفها تاني من:\n" + CHROME_EXT_DIR)
+            messagebox.showinfo(T2("تنبيه", "Notice"),
+                                T2(body_ar, "Windows blocks writing in Documents\\A2R_Reports. Program data now lives in:\n"
+                                   + DOCUMENTS_DIR + "\n\nChrome extension folder: " + CHROME_EXT_DIR))
+            try: logging.warning(f"[v120] reports folder moved: {_A2R_MOVED}")
+            except Exception: pass
+        except Exception as _e:
+            _log_silent("moved_notice", _e)
+
     def _sys_warn_texts(self):
         """v118: تنبيهات عرض بس — ساعة الجهاز عن البوابة + الإضافة اللي في كروم أقدم من نسخة البرنامج."""
         out = []
@@ -12323,6 +12520,9 @@ class ConsoleLogic:
             if time.time() - _VAULT_STATE.get("restored_at", 0) < 1800:   # v119
                 out.append(T2("ℹ️ اتسترجعت بيانات البرنامج من النسخة الاحتياطية — فولدر التقارير كان اتمسح أو اتغيّر",
                               "ℹ️ Program data was restored from the backup copy — the reports folder was missing"))
+            if _A2R_MOVED:                                                  # v120
+                out.append(T2("ℹ️ الويندوز كان مانع الكتابة في Documents — بيانات البرنامج بقت في: " + DOCUMENTS_DIR,
+                              "ℹ️ Windows blocked writing in Documents — program data now lives in: " + DOCUMENTS_DIR))
             if time.time() - _EXT_STATE.get("recreated_at", 0) < 1800:
                 out.append(T2("⚠️ فولدر الإضافة اتعمل تاني — اعمل ↻ من chrome://extensions أو «🔄 ظبط الإضافة»",
                               "⚠️ Extension folder was recreated — press ↻ in chrome://extensions or «🔄 Fix extension»"))
@@ -18400,6 +18600,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         hl.addWidget(self.btn_back_to_mini)
         right.addWidget(self.header)
         self.update_live_clock()
+        try: self.after(2500, self._reports_moved_notice)               # v120
+        except Exception as _e: _log_silent("moved_notice#sched", _e)
 
         # ===== الميني =====
         self.body_mini = QWidget()
