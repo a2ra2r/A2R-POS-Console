@@ -134,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v121"
+APP_VERSION = "v122"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -1394,6 +1394,7 @@ def add_void(file_key, amount, plate, reason, path=None, day=None, by=None):
     return key
 
 AUTO_VOID_TAG = "ملغاة تلقائي: مكرر بنفس البيانات"
+AUTO_VOID_MANUAL_TAG = "ملغاة تلقائي: الإيصال وصل"   # v122
 
 
 def _auto_keep_set():
@@ -1410,12 +1411,93 @@ def _auto_keep_set():
         return set()
 
 
+def _name_key(s):
+    """v122: مفتاح اسم للمقارنة (مسافات/همزات/تاء مربوطة)."""
+    s = str(s or "").strip()
+    if s in ("", "-"):
+        return ""
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")):
+        s = s.replace(a, b)
+    return re.sub(r"\s+", " ", s)
+
+
+def _manual_same_pdf(m, r):
+    """v122 (طلب أحمد): اليدوي (m: سجل أو قراءة دفع) هو نفس معاملة إيصال البوابة (r)؟ مطابقة متدرجة:
+    - المبلغ لازم يتساوى دايمًا.
+    - أي بيان موجود عند الاتنين ومختلف (وحدة/شاسيه/موتور/لوحة/اسم/ماركة/موديل/مدة) ← لأ، علامة مكرر بس.
+    - بيانات كاملة متطابقة (شاسيه+موتور، أو لوحة+اسم) ← أيوه.
+    - اليدوي معندوش غير المبلغ والاسم (يدوي مكتوب ناقص) ← مبلغ+اسم متطابقين والوقت قريب
+      (فرق ساعتين بالكتير بين اليدوي ووقت الإيصال، نفس اليوم) ← أيوه."""
+    try:
+        amt_m, amt_r = round(float(m.get("amount") or 0), 2), round(float(r.get("amount") or 0), 2)
+    except (TypeError, ValueError):
+        return False
+    if amt_m <= 0 or amt_m != amt_r:
+        return False
+    um = detect_unit_from_text(m.get("unit") or "") or ""
+    ur = detect_unit_from_text(r.get("unit") or "") or ""
+    if um and ur and um != ur:
+        return False
+    def _cm(d):
+        c, mo = _txn_key(d.get("chassis")), _txn_key(d.get("motor"))
+        return (c if len(c) >= 5 else "", mo if len(mo) >= 3 else "")
+    cm, cr = _cm(m), _cm(r)
+    if (cm[0] and cr[0] and cm[0] != cr[0]) or (cm[1] and cr[1] and cm[1] != cr[1]):
+        return False
+    pm, pr = _txn_plate_key(m.get("plate")), _txn_plate_key(r.get("plate"))
+    if pm and pr and pm != pr:
+        return False
+    nm, nr = _name_key(m.get("insured") or m.get("name")), _name_key(r.get("insured"))
+    if nm and nr and nm != nr:
+        return False
+    for f in ("make", "model", "period"):
+        vm, vr = _name_key(m.get(f)), _name_key(r.get(f))
+        if vm and vr and vm != vr:
+            return False
+    if all(cm) and all(cr):
+        return True                      # شاسيه+موتور متطابقين ومفيش أي اختلاف تاني
+    if pm and pr and nm and nr:
+        return True                      # لوحة+اسم+مبلغ
+    if nm and nr and not pm and not cm[0] and not cm[1]:
+        # يدوي ناقص: مبلغ+اسم بس ← لازم الوقت قريب (ساعتين) ونفس اليوم
+        tm = m.get("dt_key")
+        if not isinstance(tm, datetime.datetime) and m.get("ts"):
+            tm = datetime.datetime.fromtimestamp(float(m["ts"]))
+        tr_ = r.get("dt_key")
+        if isinstance(tm, datetime.datetime) and isinstance(tr_, datetime.datetime):
+            return tm.date() == tr_.date() and abs((tr_ - tm).total_seconds()) <= 2 * 3600
+    return False
+
+
+def _auto_void_manual_file(manual_file, amount, plate, day, path=None, rec=None, pdf_time=""):
+    """v122: إلغاء اليدوي تلقائي عشان إيصال البوابة وصل. اللي اترجع بإيد قبل كده مايتلغيش تاني."""
+    key = void_key(manual_file or path or "")
+    if not key:
+        return False
+    keep = _auto_keep_set()
+    if key in keep or f"{key}|{_day_iso(day)}" in keep:
+        return False
+    reason = AUTO_VOID_MANUAL_TAG + (f" ({str(pdf_time)[-5:]})" if pdf_time else "")
+    try:
+        add_void(key, amount, plate or "-", reason, path=path, day=day, by="تلقائي (البرنامج)")
+    except Exception as e:
+        log_exception("auto_void_manual", e)
+        return False
+    if rec is not None:
+        rec["is_void"], rec["void_reason"] = True, reason
+    try:
+        logging.warning("[v122] manual auto-voided (portal PDF arrived): %s amount=%s", key, amount)
+    except Exception as _e:
+        _log_silent("auto_void_manual_log", _e)
+    return True
+
+
 def remove_void(file_key, path=None, day=None):
     inf = void_info(path or file_key, day) or _VOID_KEYS.get(file_key)
     if not inf:
         return
     key = inf["key"]
-    if str(inf.get("reason", "")).startswith(AUTO_VOID_TAG):
+    if str(inf.get("reason", "")).startswith((AUTO_VOID_TAG, AUTO_VOID_MANUAL_TAG)):   # v122
         try:
             conn = db_connect()
             try:
@@ -8128,8 +8210,9 @@ def _pay_same_car(p, r):
 
 
 def pay_match(records):
-    """بيتنده في كل فحص: إيصال PDF وصل لقراءة مستنية ← تتشال. وصل لقراءة اتعمل بيها يدوي ← علامة مكرر على الاتنين.
-    مابيغيّرش العد ولا الإجمالي. بيرجّع {id(rec): نص التنبيه}."""
+    """بيتنده في كل فحص: إيصال PDF وصل لقراءة مستنية ← تتشال. وصل لقراءة اتعمل بيها يدوي بنفس البيانات
+    ← اليدوي يتلغي تلقائي (v122) ويطلع من العد والإجمالي؛ بيانات مش مؤكدة ← علامة مكرر على الاتنين بس.
+    بيرجّع {id(rec): نص التنبيه}."""
     _pay_load()
     with _PAY_LOCK:
         cands = [dict(r) for r in _PAY["rows"].values() if r["state"] in ("pending", "manual")
@@ -8145,6 +8228,9 @@ def pay_match(records):
     by_any = {r.get("file"): r for r in records}
     for p in cands:   # مكرر اتعرف قبل كده ← العلامة تفضل في كل فحص
         if p["state"] == "manual" and p["pdf_file"]:
+            _mr = by_any.get(p["manual_file"])
+            if _mr is not None and _mr.get("is_void"):
+                continue   # v122: اليدوي اتلغى (تلقائي/بإيد) ← مفيش مكرر، الإيصال نضيف
             for f in (p["pdf_file"], p["manual_file"]):
                 if f in by_any and not by_any[f].get("is_void"):
                     marks[id(by_any[f])] = msg_dup
@@ -8173,22 +8259,29 @@ def pay_match(records):
                 continue
             score = (0 if same else 1, abs(delta))   # نفس العربية الأول، وبعدين الأقرب في الوقت
             if best is None or score < best[0]:
-                best = (score, r, f)
+                best = (score, r, f, same)
         if best is not None:
-            r, f = best[1], best[2]
+            r, f, same = best[1], best[2], best[3]
             used.add(f)
             if p["state"] == "pending":
                 p["state"], p["pdf_file"] = "pdf", f
                 changed.append(p)
             else:
-                msg = msg_dup
-                marks[id(r)] = msg
                 mr = by_file.get(p["manual_file"])
-                if mr is not None:
-                    marks[id(mr)] = msg
+                # v122: الإيصال وصل بنفس بيانات اليدوي ← اليدوي يتلغي تلقائي بدل علامة مكرر بس
+                voided = bool(same is True and _manual_same_pdf(p, r)
+                              and _auto_void_manual_file(p["manual_file"], p["amount"], p.get("plate"),
+                                                         datetime.date.today(),
+                                                         path=(mr or {}).get("path"), rec=mr,
+                                                         pdf_time=r.get("time")))
+                if not voided:
+                    marks[id(r)] = msg_dup
+                    if mr is not None and not mr.get("is_void"):
+                        marks[id(mr)] = msg_dup
                 if not p["warned"]:
                     p["warned"] = 1
                     p["pdf_file"] = f
+                    p["voided_manual"] = voided
                     changed.append(p)
                     notify.append(p)
     for p in changed:
@@ -8201,8 +8294,12 @@ def pay_match(records):
         fn = _PAY_NOTIFY[0] if hub_get("dup_notify") else None   # v119b phase 4 (7.4): افتراضي شغال
         if fn:
             try:
-                fn(T2(f"إيصال PDF وصل لعربية اتعمل لها يدوي ({p['amount']:,.2f}) — راجع السجل وألغي واحد منهم",
-                      f"A PDF arrived for a car that already has a manual receipt ({p['amount']:,.2f}) — review and void one"))
+                if p.get("voided_manual"):   # v122
+                    fn(T2(f"إيصال البوابة وصل لعربية اتعمل لها يدوي ({p['amount']:,.2f}) — اليدوي اتلغى تلقائي ومش هيتحسب",
+                          f"Portal PDF arrived for a manual receipt ({p['amount']:,.2f}) — manual auto-voided, not counted"))
+                else:
+                    fn(T2(f"إيصال PDF وصل لعربية اتعمل لها يدوي ({p['amount']:,.2f}) — راجع السجل وألغي واحد منهم",
+                          f"A PDF arrived for a car that already has a manual receipt ({p['amount']:,.2f}) — review and void one"))
             except Exception as e:
                 _log_silent("pay_notify", e)
     return marks
@@ -11220,12 +11317,57 @@ def auto_void_same(records):
     return n
 
 
+def auto_void_manual(records):
+    """v122 (طلب أحمد): بعد كل معاملة حقيقية — يدوي النهارده ليه إيصال بوابة النهارده بنفس البيانات
+    (مبلغ + لوحة + اسم، أو شاسيه+موتور من قراءة الدفع) ← اليدوي يتلغي تلقائي «الإيصال وصل»
+    ويطلع من العدد والإجمالي، ويترجع بـ«استرجاع» ومايتلغيش تاني بعدها. النهارده بس:
+    يدوي من يوم فات + إيصال النهارده مايتلغيش (تفضل علامة مكرر بس)."""
+    today = datetime.date.today()
+    pdfs = [r for r in records if not r.get("is_manual") and not r.get("is_void")
+            and r.get("actual_date") == today and round(float(r.get("amount") or 0), 2) > 0]
+    manuals = [r for r in records if r.get("is_manual") and not r.get("is_void")
+               and r.get("actual_date") == today]
+    if not pdfs or not manuals:
+        return 0
+    # قراءات الدفع بتربط اليدوي بالشاسيه/الموتور (سجل اليدوي نفسه معندوش غير لوحة/اسم/مبلغ)
+    pay_by_manual = {}
+    try:
+        _pay_load()
+        with _PAY_LOCK:
+            for p in _PAY["rows"].values():
+                if p.get("manual_file"):
+                    pay_by_manual[p["manual_file"]] = dict(p)
+    except Exception as _e:
+        _log_silent("auto_void_manual_pay", _e)
+    used, n = set(), 0
+    for m in manuals:
+        p = pay_by_manual.get(m.get("file"))
+        ident = dict(m)
+        if p:
+            ident.update(chassis=p.get("chassis"), motor=p.get("motor"),
+                         plate=m.get("plate") if (m.get("plate") or "-") != "-" else p.get("plate"),
+                         insured=m.get("insured") if (m.get("insured") or "-") != "-" else p.get("name"))
+        for r in pdfs:
+            if id(r) in used:
+                continue
+            if _manual_same_pdf(ident, r):
+                if _auto_void_manual_file(m.get("file"), m["amount"], m.get("plate"), today,
+                                          path=m.get("path"), rec=m, pdf_time=r.get("time")):
+                    used.add(id(r)); n += 1
+                break
+    return n
+
+
 def annotate_records(records):
     clock_skew_update(records)   # v118: فرق ساعة الجهاز عن البوابة (تنبيه بس)
     try:
         auto_void_same(records)
     except Exception as _e:
         log_exception("auto_void_same", _e)
+    try:
+        auto_void_manual(records)   # v122: يدوي + إيصال بوابة بنفس البيانات ← اليدوي يتلغي
+    except Exception as _e:
+        log_exception("auto_void_manual", _e)
     for r in records:
         r["txn"] = txn_for(r) or "-"  # v108: رقم المعاملة (عرض بس — مش داخل في _key)
         r["_key"] = (r["unit"], r["plate"], r["insured"], round(r["amount"], 2), r["time"],
