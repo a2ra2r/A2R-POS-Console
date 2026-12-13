@@ -134,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v122"
+APP_VERSION = "v123"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -1427,7 +1427,7 @@ def _manual_same_pdf(m, r):
     - أي بيان موجود عند الاتنين ومختلف (وحدة/شاسيه/موتور/لوحة/اسم/ماركة/موديل/مدة) ← لأ، علامة مكرر بس.
     - بيانات كاملة متطابقة (شاسيه+موتور، أو لوحة+اسم) ← أيوه.
     - اليدوي معندوش غير المبلغ والاسم (يدوي مكتوب ناقص) ← مبلغ+اسم متطابقين والوقت قريب
-      (فرق ساعتين بالكتير بين اليدوي ووقت الإيصال، نفس اليوم) ← أيوه."""
+      (فرق ربع ساعة بالكتير بين اليدوي ووقت الإيصال، نفس اليوم) — v123: أحمد قلّلها من ساعتين ← أيوه."""
     try:
         amt_m, amt_r = round(float(m.get("amount") or 0), 2), round(float(r.get("amount") or 0), 2)
     except (TypeError, ValueError):
@@ -1459,13 +1459,13 @@ def _manual_same_pdf(m, r):
     if pm and pr and nm and nr:
         return True                      # لوحة+اسم+مبلغ
     if nm and nr and not pm and not cm[0] and not cm[1]:
-        # يدوي ناقص: مبلغ+اسم بس ← لازم الوقت قريب (ساعتين) ونفس اليوم
+        # يدوي ناقص: مبلغ+اسم بس ← لازم الوقت قريب (ربع ساعة، v123) ونفس اليوم
         tm = m.get("dt_key")
         if not isinstance(tm, datetime.datetime) and m.get("ts"):
             tm = datetime.datetime.fromtimestamp(float(m["ts"]))
         tr_ = r.get("dt_key")
         if isinstance(tm, datetime.datetime) and isinstance(tr_, datetime.datetime):
-            return tm.date() == tr_.date() and abs((tr_ - tm).total_seconds()) <= 2 * 3600
+            return tm.date() == tr_.date() and abs((tr_ - tm).total_seconds()) <= 15 * 60   # v123
     return False
 
 
@@ -21142,10 +21142,50 @@ class MainWindow(QWidget, core.ConsoleLogic):
             sec = pay_alert_sec()
             a = menu.addAction(T2(f"⏱ نبّهني لو الإيصال مجاش بعد {sec} ثانية…", f"⏱ Alert if no receipt after {sec} s…"))
             a.triggered.connect(self.open_pay_alert_settings)
+            a = menu.addAction(T2("🔍 فحص اليدوي المكرر", "🔍 Check duplicate manuals"))   # v123 (طلب أحمد)
+            a.triggered.connect(self.check_manual_dupes)
             b = self.btn_manual_menu
             menu.exec(b.mapToGlobal(b.rect().bottomLeft()))
         except Exception as e:
             log_exception("open_manual_menu", e)
+
+    def check_manual_dupes(self):
+        """v123 (طلب أحمد): زرار «فحص» في سهم «إضافة يدوي» — فحص فوري ليدوي النهارده ضد إيصالات
+        البوابة بنفس قواعد الإلغاء التلقائي (مطابقة متدرجة + ربع ساعة + اللي اترجع مايتلغيش)."""
+        try:
+            logging.warning("Manual duplicate check run by %s", session_actor_label(self))
+        except Exception as _e:
+            _log_silent("check_manual_dupes_log", _e)
+        folder = self.get_clean_path()
+        def _work():
+            try:
+                recs = collect_records(folder, datetime.date.today())
+                before = {r.get("file") for r in recs if r.get("is_manual") and r.get("is_void")}
+                annotate_records(recs)
+                voided = [r for r in recs if r.get("is_manual") and r.get("is_void")
+                          and r.get("file") not in before
+                          and str(r.get("void_reason", "")).startswith(AUTO_VOID_MANUAL_TAG)]
+                def _show():
+                    if voided:
+                        last = self.last_detailed_records or []
+                        if not last or all(r.get("actual_date") == datetime.date.today() for r in last):
+                            self.last_detailed_records = recs
+                            self.refresh_after_void_change()
+                        lines = "\n".join(f"• {r.get('plate') or '-'} — {r.get('insured') or '-'} — {float(r.get('amount') or 0):,.2f}"
+                                          for r in voided[:10])
+                        messagebox.showinfo(T2("فحص اليدوي المكرر", "Duplicate manual check"),
+                                            T2(f"اتلغى {len(voided)} يدوي مكرر (الإيصال وصل) ومش هيتحسب:\n{lines}",
+                                               f"{len(voided)} duplicate manual(s) voided:\n{lines}"), parent=self)
+                    else:
+                        messagebox.showinfo(T2("فحص اليدوي المكرر", "Duplicate manual check"),
+                                            T2("مفيش يدوي مكرر ✓", "No duplicate manuals ✓"), parent=self)
+                self.run_on_main(_show)
+            except Exception as e:
+                log_exception("check_manual_dupes", e)
+                self.run_on_main(lambda: messagebox.showerror(
+                    T2("فحص اليدوي المكرر", "Duplicate manual check"),
+                    T2("حصلت مشكلة في الفحص — شوف سجل الأخطاء", "Check failed — see error log"), parent=self))
+        threading.Thread(target=_work, daemon=True).start()
 
     def open_manual(self, pay_id=None, sup=None):
         old = getattr(self, "_manual_win", None)
