@@ -134,7 +134,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v124"
+APP_VERSION = "v125"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -1393,18 +1393,26 @@ def add_void(file_key, amount, plate, reason, path=None, day=None, by=None):
     _void_index(_VOID_KEYS)
     return key
 
-AUTO_VOID_TAG = "ملغاة تلقائي: مكرر بنفس البيانات"
+AUTO_VOID_TAG = "ملغاة تلقائي: مكرر بنفس البيانات"   # v116 قديم — v125 وقّفه (بيفضل للسجلات القديمة والاسترجاع)
 AUTO_VOID_MANUAL_TAG = "ملغاة تلقائي: الإيصال وصل"   # v122
+AUTO_VOID_BRACKET_TAG = "ملغاة تلقائي: نسخة تحميل مكررة"   # v125 (طلب أحمد): اللي فيه الأقواس (1)/(2) هو اللي يتلغي
 
 def run_manual_dupe_check(folder):   # v124: قلب فحص اليدوي المكرر — زرار البرنامج (v123) وزرار الإضافة بيندهوه
     """يفحص يدوي النهارده ضد إيصالات البوابة بنفس قواعد الإلغاء التلقائي (مطابقة متدرجة +
     ربع ساعة + اللي اترجع مايتلغيش). بيرجع (كل السجلات، اللي اتلغى في الفحص ده بس)."""
     recs = collect_records(folder, datetime.date.today())
-    before = {r.get("file") for r in recs if r.get("is_manual") and r.get("is_void")}
+    # v125: النتيجة تشمل كل اللي اتلغى تلقائي في الفحص ده — يدوي ونسخ تحميل بالأقواس
+    before = {r.get("file") for r in recs if r.get("is_void")}
     annotate_records(recs)
-    voided = [r for r in recs if r.get("is_manual") and r.get("is_void")
-              and r.get("file") not in before
-              and str(r.get("void_reason", "")).startswith(AUTO_VOID_MANUAL_TAG)]
+    voided = []
+    for r in recs:
+        if not r.get("is_void") or r.get("file") in before:
+            continue
+        why = str(r.get("void_reason", ""))
+        if r.get("is_manual") and why.startswith(AUTO_VOID_MANUAL_TAG):
+            r["auto_void_kind"] = "manual"; voided.append(r)
+        elif not r.get("is_manual") and why.startswith(AUTO_VOID_BRACKET_TAG):
+            r["auto_void_kind"] = "bracket"; voided.append(r)
     return recs, voided
 
 
@@ -1431,6 +1439,20 @@ def _name_key(s):
     for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")):
         s = s.replace(a, b)
     return re.sub(r"\s+", " ", s)
+
+
+def _time_close(m, r, seconds):
+    """v125: وقت اليدوي (dt_key أو ts قراءة الدفع) قريب من وقت الإيصال في نفس اليوم؟"""
+    tm = m.get("dt_key")
+    if not isinstance(tm, datetime.datetime) and m.get("ts"):
+        try:
+            tm = datetime.datetime.fromtimestamp(float(m["ts"]))
+        except (TypeError, ValueError, OSError):
+            tm = None
+    tr_ = r.get("dt_key")
+    if isinstance(tm, datetime.datetime) and isinstance(tr_, datetime.datetime):
+        return tm.date() == tr_.date() and abs((tr_ - tm).total_seconds()) <= seconds
+    return False
 
 
 def _manual_same_pdf(m, r):
@@ -1469,15 +1491,12 @@ def _manual_same_pdf(m, r):
     if all(cm) and all(cr):
         return True                      # شاسيه+موتور متطابقين ومفيش أي اختلاف تاني
     if pm and pr and nm and nr:
-        return True                      # لوحة+اسم+مبلغ
-    if nm and nr and not pm and not cm[0] and not cm[1]:
+        # v125: لوحة+اسم+مبلغ — بشرط الوقت قريب (ساعة) عشان معاملتين لنفس العربية في نفس اليوم مايتلخبطوش
+        return _time_close(m, r, 60 * 60)
+    if nm and nr and not pm and not cm[0] and not cm[1] and um and ur and um == ur:
+        # v125: مبلغ+اسم بس ← لازم الوحدة كمان متطابقة (تأكيد إضافي) + ربع ساعة
         # يدوي ناقص: مبلغ+اسم بس ← لازم الوقت قريب (ربع ساعة، v123) ونفس اليوم
-        tm = m.get("dt_key")
-        if not isinstance(tm, datetime.datetime) and m.get("ts"):
-            tm = datetime.datetime.fromtimestamp(float(m["ts"]))
-        tr_ = r.get("dt_key")
-        if isinstance(tm, datetime.datetime) and isinstance(tr_, datetime.datetime):
-            return tm.date() == tr_.date() and abs((tr_ - tm).total_seconds()) <= 15 * 60   # v123
+        return _time_close(m, r, 15 * 60)   # v123: ربع ساعة
     return False
 
 
@@ -1509,7 +1528,7 @@ def remove_void(file_key, path=None, day=None):
     if not inf:
         return
     key = inf["key"]
-    if str(inf.get("reason", "")).startswith((AUTO_VOID_TAG, AUTO_VOID_MANUAL_TAG)):   # v122
+    if str(inf.get("reason", "")).startswith((AUTO_VOID_TAG, AUTO_VOID_MANUAL_TAG, AUTO_VOID_BRACKET_TAG)):   # v122+v125
         try:
             conn = db_connect()
             try:
@@ -4373,7 +4392,8 @@ def start_local_chrome_bridge(app):
                         app.run_on_main(_refresh)
                     return self._send_json({"ok": True, "voided": len(voided), "rows": [
                         {"plate": r.get("plate") or "-", "insured": r.get("insured") or "-",
-                         "amount": float(r.get("amount") or 0)} for r in voided[:10]]})
+                         "amount": float(r.get("amount") or 0),
+                         "kind": r.get("auto_void_kind") or "manual"} for r in voided[:10]]})   # v125
 
                 if p == "/api/open_manual":  # v110: زرار المعاملة اليدوية في الشريط بيفتح شاشة البرنامج
                     sup = self._is_sup()
@@ -7597,7 +7617,8 @@ def read_pdf_record(path, manual_map):
             u, p, n, a, ca = row
             unit = detect_unit_from_text(u) or UNSPEC
             dt = parse_vault_dt(ca) or datetime.datetime.fromtimestamp(st.st_mtime)
-            return make_record(path, unit, p or "-", n or "-", a, dt, mdate, True)
+            return make_record(path, unit, p or "-", n or "-", a, dt, mdate, True,
+                               manual_confirmed=True)   # v125: في سجل manual_tx
         key = (path, st.st_mtime, st.st_size, "manual")
         cached_m = _cache_get(_PARSE_CACHE, key)
         if cached_m is not _CACHE_MISS:
@@ -7607,7 +7628,8 @@ def read_pdf_record(path, manual_map):
         tm = TIME_RE.search(txt)
         dt = parse_print_time(tm.group(0).strip().replace("/", "-")) if tm else None
         amt = float(m_amt.group(1)) if m_amt else 0.0
-        rec = make_record(path, unit, "-", "-", amt, dt, mdate, True)
+        rec = make_record(path, unit, "-", "-", amt, dt, mdate, True,
+                          manual_confirmed=is_a2r_manual_pdf(path))   # v125: علامة A2R-MANUAL جوه الملف
         _cache_put(_PARSE_CACHE, key, dict(rec))
         return rec
 
@@ -11313,43 +11335,72 @@ def _arch_sub_status(plate, insured):
     return "ok"
 
 
-def auto_void_same(records):
-    """v116 (طلب أحمد): إيصال بوابة جه بنفس كل البيانات بالظبط (الوحدة، اللوحة، الاسم، المبلغ، الشاسيه، الموتور،
-    الماركة، الموديل، المدة) لإيصال قديم النهارده ← القديم يتلغي تلقائي ويتعلّم، من غير شرط وقت.
-    اليدوي مالوش دعوة. اللي اترجع بإيد مايتلغيش تاني. النهارده بس (الأيام اللي فاتت زي ما هي)."""
+def _bracket_copy_no(file_name):
+    """v125: «name (2).pdf» ← (الاسم الأساسي من غير الأقواس، 2). من غير أقواس ← (الاسم، 0)."""
+    b = os.path.basename(str(file_name or "")).lstrip("_")
+    m = re.match(r"^(.+?)\s*\((\d+)\)(\.pdf)$", b, re.IGNORECASE)
+    if m and int(m.group(2)) >= 1:
+        return (m.group(1) + m.group(3)).lower(), int(m.group(2))
+    return b.lower(), 0
+
+
+def _receipt_ident_tuple(r):
+    return (r.get("unit"), r.get("plate"), r.get("insured"), round(float(r.get("amount") or 0), 2),
+            r.get("chassis"), r.get("motor"), r.get("make"), r.get("model"), r.get("period"),
+            r.get("time"))
+
+
+def auto_void_bracket_dupes(records):
+    """v125 (قاعدة أحمد): الإيصال الحقيقي مايتلغيش تلقائي أبدًا — الاستثناء الوحيد نسخة التحميل
+    المكررة اللي اسمها آخره « (1)»/« (2)»: لو بياناتها مطابقة للأصلي (من غير أقواس، أو نسخة برقم
+    أصغر) ← اللي فيه الأقواس يتلغي «نسخة تحميل مكررة (N)» والأصلي يفضل. بيانات مختلفة ← علامة
+    مكرر بس. الملف عمره ما يتمسح، واللي اترجع بإيد مايتلغيش تاني. النهارده بس.
+    (v116 كان بيلغي الإيصال الحقيقي الأقدم — اتوقف.)"""
     today = datetime.date.today()
     groups = {}
     for r in records:
         if r.get("is_void") or r.get("is_manual") or r.get("actual_date") != today:
             continue
-        if dup_ident(r) is None or round(float(r.get("amount") or 0), 2) <= 0:
+        if round(float(r.get("amount") or 0), 2) <= 0 or (r.get("time") or "-") == "-":
             continue
-        k = (r["unit"], r["plate"], r["insured"], round(r["amount"], 2), r["chassis"], r["motor"],
-             r["make"], r["model"], r["period"])
-        groups.setdefault(k, []).append(r)
-    todo = [g for g in groups.values() if len(g) > 1]
-    if not todo:
-        return 0
+        base, num = _bracket_copy_no(r.get("file") or r.get("path"))
+        groups.setdefault(base, []).append((num, r))
     keep = _auto_keep_set()
     n = 0
-    for g in todo:
-        g.sort(key=lambda x: (x["dt_key"], x.get("file") or ""))
-        newest = g[-1]
-        for r in g[:-1]:
+    for items in groups.values():
+        if len(items) < 2 or not any(num >= 1 for num, _ in items):
+            continue
+        items.sort(key=lambda x: (x[0], x[1].get("file") or ""))
+        for num, r in items:
+            if num < 1:
+                continue
+            ident = _receipt_ident_tuple(r)
+            keeper = any(k_num < num and _receipt_ident_tuple(k) == ident for k_num, k in items)
+            if not keeper:
+                continue   # بيانات مختلفة عن الأصلي ← علامة مكرر بس، مايتلغيش
             key = void_key(r.get("file", "") or r.get("path", ""))
             if not key or key in keep or f"{key}|{_day_iso(r.get('actual_date'))}" in keep:
                 continue
-            reason = AUTO_VOID_TAG + " (اتعملت تاني " + str(newest.get("time") or "-")[-5:] + ")"
+            reason = f"{AUTO_VOID_BRACKET_TAG} ({num})"
             try:
-                add_void(key, r["amount"], r.get("plate", "-"), reason, path=r.get("path"), day=r.get("actual_date"),
-                         by="تلقائي (البرنامج)")
+                add_void(key, r["amount"], r.get("plate", "-"), reason, path=r.get("path"),
+                         day=r.get("actual_date"), by="تلقائي (البرنامج)")
             except Exception as e:
-                log_exception("auto_void", e)
+                log_exception("auto_void_bracket", e)
                 continue
             r["is_void"], r["void_reason"] = True, reason
+            try:
+                logging.warning("[v125] bracketed duplicate-download copy auto-voided: %s", key)
+            except Exception as _e:
+                _log_silent("auto_void_bracket_log", _e)
             n += 1
     return n
 
+
+def auto_void_same(records):
+    """v125: اتوقفت — الإيصال الحقيقي مايتلغيش تلقائي (قاعدة أحمد). اللي شغال دلوقتي نسخ
+    التحميل بالأقواس بس. الاسم فضل عشان أي نداء قديم يروح للسلوك الجديد."""
+    return auto_void_bracket_dupes(records)
 
 def auto_void_manual(records):
     """v122 (طلب أحمد): بعد كل معاملة حقيقية — يدوي النهارده ليه إيصال بوابة النهارده بنفس البيانات
@@ -11373,6 +11424,17 @@ def auto_void_manual(records):
                     pay_by_manual[p["manual_file"]] = dict(p)
     except Exception as _e:
         _log_silent("auto_void_manual_pay", _e)
+    # v125 حراسة: الهدف لازم يكون يدوي مؤكد (سجل manual_tx / كود / قراءة دفع / علامة A2R-MANUAL
+    # جوه الملف) — الاسم لوحده مش كفاية، وغير المؤكد علامة مكرر بس ومايتلغيش.
+    confirmed = set(pay_by_manual)
+    try:
+        confirmed |= set(load_manual_map())
+    except Exception as _e:
+        _log_silent("auto_void_manual_map", _e)
+    try:
+        confirmed |= set(otp_file_map())
+    except Exception as _e:
+        _log_silent("auto_void_manual_otp", _e)
     used, n = set(), 0
     for m in manuals:
         p = pay_by_manual.get(m.get("file"))
@@ -11385,6 +11447,10 @@ def auto_void_manual(records):
             if id(r) in used:
                 continue
             if _manual_same_pdf(ident, r):
+                if not (m.get("manual_confirmed") or m.get("file") in confirmed
+                        or ("_" + str(m.get("file") or "")) in confirmed):
+                    m["manual_unconfirmed_dup"] = True   # v125: هوية مش مؤكدة ← علامة بس
+                    break
                 if _auto_void_manual_file(m.get("file"), m["amount"], m.get("plate"), today,
                                           path=m.get("path"), rec=m, pdf_time=r.get("time")):
                     used.add(id(r)); n += 1
@@ -11392,12 +11458,125 @@ def auto_void_manual(records):
     return n
 
 
+def auto_void_today_list():
+    """v125: اللي اتلغى تلقائي النهارده (يدوي/نسخة تحميل/قديم v116) للمراجعة — من سجل الإلغاء."""
+    out = []
+    try:
+        load_void_map()
+        today_iso = datetime.date.today().isoformat()
+        for inf in _VOID_KEYS.values():
+            if str(inf.get("reason", "")).startswith(
+                    (AUTO_VOID_MANUAL_TAG, AUTO_VOID_BRACKET_TAG, AUTO_VOID_TAG)) \
+                    and _day_iso(inf.get("day")) == today_iso:
+                out.append(dict(inf))
+    except Exception as e:
+        log_exception("auto_void_today_list", e)
+    out.sort(key=lambda x: str(x.get("at") or ""))
+    return out
+
+
+def manual_startup_reconcile(folder):
+    """v125 مصالحة بدء التشغيل (إنشاء يدوي اتقطع في النص — كراش/قفل):
+    - قراءة دفع محجوزة ليدوي والملف مش موجود ومفيش سجل manual_tx ومفيش PDF وصل ← القراءة
+      ترجع مستنية (pay_unclaim) وتتسجل في السجل.
+    - كود اتحرق من أقل من نص ساعة والملف مش موجود ومفيش سجل ← الكود يرجع (otp_unburn) ويتسجل؛
+      أقدم من كده يتسجل بس (مايرجعش، عشان مايتستعملش مرتين).
+    - ملف يدوي موجود النهارده من غير سجل manual_tx ← يتعتمد بسجل من بياناته (هوية مؤكدة)
+      من غير عدّ مزدوج (الملف بيتحسب مرة واحدة زي ما هو).
+    بيرجع ملخص dict وبيسجل كل خطوة. عمره ما يمسح ملف ولا يلغي حاجة."""
+    summary = {"released": 0, "code_back": 0, "adopted": 0, "logged": 0}
+    try:
+        folder = folder or DEFAULT_RECEIPTS_DIR
+        today = datetime.date.today()
+        manual_files = set(load_manual_map())
+        def _exists(fn):
+            if not fn:
+                return False
+            for d in (folder, archive_day_dir(folder, today)):
+                if os.path.isfile(os.path.join(d, fn)) or os.path.isfile(os.path.join(d, "_" + fn)):
+                    return True
+            return False
+        # قراءات محجوزة من غير ملف
+        try:
+            _pay_load()
+            with _PAY_LOCK:
+                claimed = [dict(r) for r in _PAY["rows"].values()
+                           if r.get("state") == "manual" and r.get("manual_file") and not r.get("pdf_file")]
+            for p in claimed:
+                fn = p["manual_file"]
+                if not _exists(fn) and fn not in manual_files:
+                    pay_unclaim(p["id"])
+                    summary["released"] += 1
+                    logging.warning("[v125] reconcile: payment reading %s released (manual file %s missing)",
+                                    p["id"], fn)
+        except Exception as e:
+            log_exception("reconcile_pay", e)
+        # أكواد محروقة من غير ملف
+        try:
+            conn = _otp_db()
+            try:
+                rows = conn.execute("SELECT code, file_name, used_at FROM otp_req WHERE state='used' "
+                                    "AND file_name != ''").fetchall()
+            finally:
+                conn.close()
+            for code, fn, used_at in rows:
+                if not MANUAL_NAME_RE.match(str(fn or "")) or _exists(fn) or fn in manual_files:
+                    continue
+                age = time.time() - float(used_at or 0)
+                if 0 <= age <= 30 * 60:
+                    otp_unburn(code)
+                    summary["code_back"] += 1
+                    logging.warning("[v125] reconcile: code %s restored (manual file %s never created)",
+                                    code, fn)
+                else:
+                    summary["logged"] += 1
+                    logging.warning("[v125] reconcile: code %s used but manual file %s missing (old, kept burned)",
+                                    code, fn)
+        except Exception as e:
+            log_exception("reconcile_otp", e)
+        # ملفات يدوي من غير سجل ← اعتماد
+        try:
+            if os.path.isdir(folder):
+                for path in glob.glob(os.path.join(folder, "*.pdf")):
+                    fn = os.path.basename(path)
+                    if not MANUAL_NAME_RE.match(fn) or fn in manual_files or ("_" + fn) in manual_files:
+                        continue
+                    if datetime.date.fromtimestamp(os.path.getmtime(path)) != today:
+                        continue
+                    rec = read_pdf_record(path, {})
+                    if not rec or float(rec.get("amount") or 0) <= 0:
+                        continue
+                    conn = db_connect()
+                    try:
+                        conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) "
+                                     "VALUES (?,?,?,?,?,?)",
+                                     (rec.get("unit") or "-", rec.get("plate") or "-",
+                                      rec.get("insured") or "-", float(rec["amount"]),
+                                      rec["dt_key"].strftime("%d-%m-%Y %H%M%S"), fn.lstrip("_")))
+                        conn.commit()
+                        vault_mirror_touch()
+                    finally:
+                        conn.close()
+                    summary["adopted"] += 1
+                    logging.warning("[v125] reconcile: manual file %s adopted into manual_tx", fn)
+        except Exception as e:
+            log_exception("reconcile_adopt", e)
+    except Exception as e:
+        log_exception("manual_startup_reconcile", e)
+    if any(summary.values()):
+        try:
+            logging.warning("[v125] manual startup reconcile: %s", summary)
+        except Exception as _e:
+            _log_silent("reconcile_log", _e)
+    return summary
+
+
 def annotate_records(records):
     clock_skew_update(records)   # v118: فرق ساعة الجهاز عن البوابة (تنبيه بس)
     try:
-        auto_void_same(records)
+        auto_void_bracket_dupes(records)   # v125: نسخ التحميل بالأقواس بس — الحقيقي مايتلغيش
     except Exception as _e:
-        log_exception("auto_void_same", _e)
+        log_exception("auto_void_bracket", _e)
     try:
         auto_void_manual(records)   # v122: يدوي + إيصال بوابة بنفس البيانات ← اليدوي يتلغي
     except Exception as _e:
@@ -11489,6 +11668,11 @@ def annotate_records(records):
             msg = _pm.get(id(r))
             if msg and not r.get("is_void"):
                 r["kind"], r["status_text"] = "dup", msg
+    for r in records:   # v125: يدوي مش مؤكد الهوية شبه إيصال وصل ← علامة مكرر بس، مايتلغيش تلقائي
+        if r.get("manual_unconfirmed_dup") and not r.get("is_void"):
+            r["kind"] = "dup"
+            r["status_text"] = T2("⚠️ مكرر؟ يدوي مش مؤكد الهوية وإيصال بنفس البيانات وصل — راجعه بإيدك",
+                                  "⚠️ Duplicate? Unconfirmed manual matches a portal receipt — review manually")
     # v110: إيصال يدوي اتعمل بكود لمرة واحدة ← «يدوي بكود» + كود الطلب والوقت
     if any(r.get("is_manual") for r in records):
         _om = otp_file_map()
@@ -18346,6 +18530,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         # تنزيل/تحديث إضافة كروم + تشغيل الجسر المحلي (127.0.0.1) — نفس الكونسول
         threading.Thread(target=ensure_chrome_extension_extracted, daemon=True).start()
         self._bridge_server = start_local_chrome_bridge(self)
+        # v125: مصالحة إنشاء يدوي اتقطع (قراءة محجوزة/كود محروق/ملف من غير سجل) — في الخلفية
+        threading.Thread(target=manual_startup_reconcile, args=(self.get_clean_path(),),
+                         daemon=True).start()
 
         self.after(1500, lambda: self.start_thread(auto=True) if (self.auto_sync_enabled and not self.is_processing) else None)
         self._refresh_mini_archive_label()
@@ -21178,6 +21365,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
             a.triggered.connect(self.open_pay_alert_settings)
             a = menu.addAction(T2("🔍 فحص اليدوي المكرر", "🔍 Check duplicate manuals"))   # v123 (طلب أحمد)
             a.triggered.connect(self.check_manual_dupes)
+            a = menu.addAction(T2("📋 اتلغى تلقائي النهارده", "📋 Auto-voided today"))   # v125
+            a.triggered.connect(self.show_auto_void_today)
             b = self.btn_manual_menu
             menu.exec(b.mapToGlobal(b.rect().bottomLeft()))
         except Exception as e:
@@ -21200,14 +21389,16 @@ class MainWindow(QWidget, core.ConsoleLogic):
                         if not last or all(r.get("actual_date") == datetime.date.today() for r in last):
                             self.last_detailed_records = recs
                             self.refresh_after_void_change()
-                        lines = "\n".join(f"• {r.get('plate') or '-'} — {r.get('insured') or '-'} — {float(r.get('amount') or 0):,.2f}"
-                                          for r in voided[:10])
+                        def _lbl(r):   # v125: يدوي ولا نسخة تحميل بالأقواس
+                            k = T2("يدوي", "manual") if r.get("auto_void_kind") == "manual" else T2("نسخة تحميل", "download copy")
+                            return f"• [{k}] {r.get('plate') or '-'} — {r.get('insured') or '-'} — {float(r.get('amount') or 0):,.2f}"
+                        lines = "\n".join(_lbl(r) for r in voided[:10])
                         messagebox.showinfo(T2("فحص اليدوي المكرر", "Duplicate manual check"),
-                                            T2(f"اتلغى {len(voided)} يدوي مكرر (الإيصال وصل) ومش هيتحسب:\n{lines}",
-                                               f"{len(voided)} duplicate manual(s) voided:\n{lines}"), parent=self)
+                                            T2(f"اتلغى تلقائي {len(voided)} ومش هيتحسب:\n{lines}",
+                                               f"{len(voided)} auto-voided:\n{lines}"), parent=self)
                     else:
                         messagebox.showinfo(T2("فحص اليدوي المكرر", "Duplicate manual check"),
-                                            T2("مفيش يدوي مكرر ✓", "No duplicate manuals ✓"), parent=self)
+                                            T2("مفيش مكرر يتلغي ✓", "Nothing to auto-void ✓"), parent=self)
                 self.run_on_main(_show)
             except Exception as e:
                 log_exception("check_manual_dupes", e)
@@ -21215,6 +21406,26 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     T2("فحص اليدوي المكرر", "Duplicate manual check"),
                     T2("حصلت مشكلة في الفحص — شوف سجل الأخطاء", "Check failed — see error log"), parent=self))
         threading.Thread(target=_work, daemon=True).start()
+
+    def show_auto_void_today(self):
+        """v125: قايمة مراجعة اللي اتلغى تلقائي النهارده (يدوي/نسخة تحميل) — عرض بس."""
+        try:
+            rows = auto_void_today_list()
+            if not rows:
+                messagebox.showinfo(T2("اتلغى تلقائي النهارده", "Auto-voided today"),
+                                    T2("مفيش حاجة اتلغت تلقائي النهارده ✓", "Nothing auto-voided today ✓"),
+                                    parent=self)
+                return
+            lines = "\n".join(
+                f"• {r.get('fname') or '-'} — {r.get('reason') or ''} — {str(r.get('at') or '')[-8:]}"
+                for r in rows[:30])
+            if len(rows) > 30:
+                lines += T2(f"\nو {len(rows) - 30} كمان…", f"\nand {len(rows) - 30} more…")
+            messagebox.showinfo(T2("اتلغى تلقائي النهارده", "Auto-voided today"),
+                                T2(f"اتلغى تلقائي النهارده {len(rows)}:\n{lines}",
+                                   f"{len(rows)} auto-voided today:\n{lines}"), parent=self)
+        except Exception as e:
+            log_exception("show_auto_void_today", e)
 
     def open_manual(self, pay_id=None, sup=None):
         old = getattr(self, "_manual_win", None)
@@ -22132,9 +22343,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if ok_: info("اتفك القفل ✓", "Locks cleared ✓")
             link(cl, "🔓 فك القفل", "🔓 Clear locks", _unlock, role="danger")
         cl = card(lay, "👁 عرض بس", "👁 View only")
-        note(cl, f"🤖 الإلغاء التلقائي للمكرر: دايمًا شغال — إيصالات النهارده اللي كل بياناتها واحدة، الأقدم بيتلغي «{AUTO_VOID_TAG}» "
-                 "ويتسترجع بـ «↩️ استرجاع». اليدوي والأيام القديمة مابيدخلوش.",
-             "🤖 Duplicate auto-void: always on (today's portal receipts with identical data; restorable).", key="text")
+        note(cl, "🤖 الإلغاء التلقائي: الإيصال الحقيقي مايتلغيش أبدًا. اللي بيتلغي: اليدوي لو إيصال البوابة وصل بنفس البيانات، "
+                 "ونسخة التحميل المكررة اللي اسمها آخره « (1)»/« (2)» لو بياناتها زي الأصلي. كله بيترجع بـ «↩️ استرجاع».",
+             "🤖 Auto-void: real receipts are never auto-voided; only manuals whose portal receipt arrived, "
+             "and bracketed duplicate-download copies. All restorable.", key="text")   # v125
         note(cl, f"🕐 سماحية فرق الساعة: الإيصال ممكن يبان قبل القراءة لحد {int(_PAY_EARLY_SEC // 60)} دقايق (ثابت).",
              f"🕐 Clock tolerance: a receipt may appear up to {int(_PAY_EARLY_SEC // 60)} min before the reading (fixed).", key="text")
         lay.addStretch(1)
