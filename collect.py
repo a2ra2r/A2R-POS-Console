@@ -15,7 +15,23 @@ if sys.platform == "win32":
         pass
 
 # منع تشغيل أكثر من نسخة بشكل متوافق تماماً مع PyInstaller
+# v130: النسخة التانية مابتمسش نافذة النسخة الشغالة من بره (ShowWindow على نافذة Qt
+# مخفية جنب الساعة كان بيطلعها بيضا فاضية لأن Qt نفسها لسه شايفاها مخفية ومابترسمش).
+# بدل كده: حدث ويندوز مسمّى، النسخة التانية تشاور بيه، والنسخة الشغالة تراقبه وتظهر
+# نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
+_SHOW_EVENT = None
+_SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
+
+def _show_event_signaled():
+    """v130: True مرة واحدة لما نسخة تانية تطلب إظهار البرنامج (حدث auto-reset)."""
+    if not _SHOW_EVENT:
+        return False
+    try:
+        return _kernel32.WaitForSingleObject(_SHOW_EVENT, 0) == 0   # WAIT_OBJECT_0
+    except Exception:
+        return False
+
 if sys.platform == "win32":
     try:
         import ctypes
@@ -25,12 +41,27 @@ if sys.platform == "win32":
         MUTEX_NAME = "Local\\A2R_Insurance_Console_Mutex_v41_App"
         _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         _kernel32.CreateMutexW.restype = wintypes.HANDLE
+        _kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        _kernel32.CreateEventW.restype = wintypes.HANDLE
+        _kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        _kernel32.OpenEventW.restype = wintypes.HANDLE
+        _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        _kernel32.SetEvent.restype = wintypes.BOOL
+        _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        _kernel32.WaitForSingleObject.restype = wintypes.DWORD
         _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         _user32.FindWindowW.restype = wintypes.HWND
         _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         _user32.ShowWindow.restype = wintypes.BOOL
         _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         _user32.SetForegroundWindow.restype = wintypes.BOOL
+        _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        _user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+        _user32.RedrawWindow.restype = wintypes.BOOL
+        # الحدث قبل الـ mutex: لو الـ mutex موجود يبقى الحدث اتعمل خلاص، فالنسخة التانية
+        # تلاقيه حتى لو النسخة الأولى لسه بتبدأ والنافذة ماطلعتش (الإشارة بتفضل مستنية).
+        _SHOW_EVENT = _kernel32.CreateEventW(None, wintypes.BOOL(False), wintypes.BOOL(False), _SHOW_EVENT_NAME)
         _SINGLE_INSTANCE_MUTEX = _kernel32.CreateMutexW(None, wintypes.BOOL(False), MUTEX_NAME)
         # v119b (A16-11): بعد المسح الكامل/إعادة التشغيل البرنامج القديم ممكن ياخد وقت يقفل (حفظ/طابعة/خيوط)؛
         # النسخة الجديدة («--restarted») بتستنى لحد 15 ثانية بدل ما تلاقي القديمة وتقفل وماحدش يفتح خالص
@@ -45,13 +76,43 @@ if sys.platform == "win32":
                 _SINGLE_INSTANCE_MUTEX = _kernel32.CreateMutexW(None, wintypes.BOOL(False), MUTEX_NAME)
                 _mutex_exists = (_kernel32.GetLastError() == 183)
         if _mutex_exists:
-            hwnd = (_user32.FindWindowW(None, "A2R SYSTEM - Ahmed Ramadan")
-                    or _user32.FindWindowW(None, "A2R Console - Ahmed Ramadan")
-                    or _user32.FindWindowW(None, "A2R POS Console - Ahmed Ramadan")
-                    or _user32.FindWindowW(None, "A2R Operations Console - Ahmed Ramadan"))
-            if hwnd:
-                _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                _user32.SetForegroundWindow(hwnd)
+            # v130: شاور للنسخة الشغالة وهي تظهر نفسها من خيط الواجهة (Qt ترسم صح).
+            _signaled = False
+            try:
+                # اقفل مقبضنا الأول: لو الحدث فضل موجود يبقى النسخة الشغالة هي اللي عملاه
+                # (v130+ وبتسمعه)؛ لو اختفى يبقى احنا اللي عملناه والشغالة قديمة مابتسمعش.
+                if _SHOW_EVENT:
+                    _kernel32.CloseHandle(wintypes.HANDLE(_SHOW_EVENT))
+                    _SHOW_EVENT = None
+                _ev = _kernel32.OpenEventW(0x0002, wintypes.BOOL(False), _SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+                if _ev:
+                    try:
+                        _user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY: خلي الشغالة تقدر تيجي قدام
+                    except Exception:
+                        pass
+                    _signaled = bool(_kernel32.SetEvent(_ev))
+                    _kernel32.CloseHandle(wintypes.HANDLE(_ev))
+            except Exception:
+                _signaled = False
+            if not _signaled:
+                # نسخة قديمة شغالة (قبل v130 مفيهاش الحدث) أو الحدث فشل: آخر حل الإظهار
+                # المباشر + إعادة رسم إجبارية، مع استنى النافذة لو الأولى لسه بتبدأ.
+                import time as _t1
+                _dl = _t1.time() + 5
+                while True:
+                    hwnd = (_user32.FindWindowW(None, "A2R SYSTEM - Ahmed Ramadan")
+                            or _user32.FindWindowW(None, "A2R Console - Ahmed Ramadan")
+                            or _user32.FindWindowW(None, "A2R POS Console - Ahmed Ramadan")
+                            or _user32.FindWindowW(None, "A2R Operations Console - Ahmed Ramadan"))
+                    if hwnd:
+                        _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        _user32.SetForegroundWindow(hwnd)
+                        # RDW_INVALIDATE|ERASE|ALLCHILDREN|UPDATENOW: ارسم المحتوى من جديد
+                        _user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
+                        break
+                    if _t1.time() >= _dl:
+                        break
+                    _t1.sleep(0.25)
             sys.exit(0)
     except Exception:
         pass
@@ -134,7 +195,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v129"
+APP_VERSION = "v130"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -18576,6 +18637,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.init_watchdogs()
         setup_windows_autostart()
         self._init_tray_icon()
+        # v130: فتح البرنامج تاني من أيقونة الـ exe وهو شغال جنب الساعة/مصغّر:
+        # النسخة التانية بتشاور بحدث ويندوز، وهنا بنظهر نفسنا زي دوسة الصينية.
+        self._show_poll = QTimer(self)
+        self._show_poll.timeout.connect(self._check_show_request)
+        self._show_poll.start(300)
 
         if self.autostart_silent:
             self.switch_to_mini_view(show=False)
@@ -18649,6 +18715,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def deiconify(self):
         self.showNormal()
+        self.lift()
+        self.update()
 
     def lift(self):
         self.raise_()
@@ -18729,6 +18797,14 @@ class MainWindow(QWidget, core.ConsoleLogic):
             return
         self.hide()
 
+    def _check_show_request(self):
+        # v130: طلب إظهار من نسخة تانية اتفتحت من الأيقونة (حدث ويندوز فوق)
+        try:
+            if _show_event_signaled():
+                self.show_from_system_tray()
+        except Exception as _e:
+            _log_silent("check_show_request", _e)
+
     def show_from_system_tray(self, icon=None, item=None):
         def _restore():
             # v119 (B1): لو كان مشرف والجلسة خلصت ← _on_sup_session_end حوّل للميني؛ الرجوع للكاملة = دخول تاني
@@ -18736,8 +18812,25 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 self.switch_to_mini_view()
             else:
                 self.switch_to_full_view()
+            # v130: تأكيد الإظهار مهما كانت الحالة (مخفية جنب الساعة/مصغّرة) + إعادة رسم،
+            # عشان ماتطلعش نافذة بيضا فاضية لو الحالة اتلخبطت من إظهار خارجي قديم.
+            if self.isMinimized():
+                self.showNormal()
+            if not self.isVisible():
+                self.show()
             self.lift()
+            self.update()
+            QTimer.singleShot(0, self._repaint_all)
         self.run_on_main(_restore)
+
+    def _repaint_all(self):
+        try:
+            self.update()
+            for w in self.findChildren(QWidget):
+                if w.isVisible():
+                    w.update()
+        except Exception as _e:
+            _log_silent("repaint_all", _e)
 
     def request_full_console_from_tray(self):
         self.showNormal()
