@@ -195,7 +195,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v134"
+APP_VERSION = "v135"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -936,7 +936,31 @@ def set_default_printer_paper(w_mm, h_mm):
         log_exception("set_default_printer_paper", e)
         return {"ok": False, "err": str(e)}
 
-MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}\.pdf$", re.IGNORECASE)
+MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.IGNORECASE)
+# v135 (طلب أحمد): اليدوي اتقفل على الموظف وبقى بكود المشرف من v110 (قراره 2026-12-06،
+# ومتوثق في كود /api/manual نفسه) — فدي قايمة الإصدارات اللي البرنامج يقبل يدويها،
+# من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
+# وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
+# عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 136))
+MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
+
+def manual_file_version(fname):
+    """رقم إصدار البرنامج اللي عمل ملف اليدوي من اسمه (..._v135.pdf) أو None لو مش مكتوب."""
+    m = MANUAL_NAME_RE.match(os.path.basename(str(fname or "")))
+    return int(m.group(1)) if m and m.group(1) else None
+
+def manual_version_ok(fname, day=None):
+    """يدوي مقبول؟ إصداره في القايمة، أو ملف من قبل يوم التفعيل (شغل قديم ما يتلمسش)."""
+    if day is not None and day < MANUAL_VERSION_GATE_FROM:
+        return True
+    return manual_file_version(fname) in MANUAL_ACCEPTED_VERSIONS
+
+def manual_version_warn(fname):
+    v = manual_file_version(fname)
+    shown = f"v{v}" if v else "من غير رقم إصدار"
+    return T2(f"⚠️ يدوي من إصدار غير مقبول ({shown}) — مش محسوب في الإجمالي",
+              f"⚠️ Manual from an unaccepted version ({shown}) — not counted in the total")
 
 SOUND_MUTED = True
 
@@ -2136,9 +2160,9 @@ def parse_manual_amount(raw):
     return round(v, 2)
 
 def unique_manual_filename(dest, amt, now_dt):
-    """اسم الملف amount_HHMMSS.pdf. لو موجود (نفس المبلغ في نفس الثانية) بنزوّد ثانية عشان ميتكتبش فوق إيصال موجود."""
+    """اسم الملف amount_HHMMSS_vNNN.pdf (v135: رقم الإصدار اللي عمله). لو موجود بنزوّد ثانية."""
     for _ in range(60):
-        base = f"{amt:.2f}_{now_dt.strftime('%H%M%S')}.pdf"
+        base = f"{amt:.2f}_{now_dt.strftime('%H%M%S')}_{APP_VERSION}.pdf"
         if not os.path.exists(os.path.join(dest, base)) and not os.path.exists(os.path.join(dest, "_" + base)):
             return base, now_dt
         now_dt += datetime.timedelta(seconds=1)
@@ -4050,6 +4074,8 @@ def missed_prints(folder, printed, since_ts, now=None):
             continue
         if not (fl.startswith("quote_receipt_") or MANUAL_NAME_RE.match(fname)) or fname.startswith("_"):
             continue
+        if MANUAL_NAME_RE.match(fname) and not manual_version_ok(fname, datetime.date.today()):
+            continue   # v135: يدوي إصدار غير مقبول مايتطبعش تلقائي
         pth = os.path.join(folder, fname)
         try:
             st_ = os.stat(pth)
@@ -4565,6 +4591,7 @@ def start_local_chrome_bridge(app):
                                     fl = ent.name.lower()
                                     if not fl.endswith(".pdf") or fl.endswith(("_cropped.pdf", "_summary.pdf")): continue
                                     if not (fl.startswith("quote_receipt_") or MANUAL_NAME_RE.match(ent.name)): continue
+                                    if MANUAL_NAME_RE.match(ent.name) and not manual_version_ok(ent.name, today_d): continue   # v135
                                     if void_info(ent.path): continue
                                     st = ent.stat()
                                     if datetime.date.fromtimestamp(st.st_mtime) == today_d and st.st_mtime > best_mt:
@@ -7689,8 +7716,13 @@ def read_pdf_record(path, manual_map):
             u, p, n, a, ca = row
             unit = detect_unit_from_text(u) or UNSPEC
             dt = parse_vault_dt(ca) or datetime.datetime.fromtimestamp(st.st_mtime)
-            return make_record(path, unit, p or "-", n or "-", a, dt, mdate, True,
-                               manual_confirmed=True)   # v125: في سجل manual_tx
+            rec = make_record(path, unit, p or "-", n or "-", a, dt, mdate, True,
+                              manual_confirmed=True, manual_version=manual_file_version(b))   # v125
+            if not manual_version_ok(b, dt.date()):   # v135: بره الإجمالي بتنبيه، والملف زي ما هو
+                rec["is_void"] = True
+                rec["manual_version_rejected"] = True
+                rec["void_reason"] = manual_version_warn(b)
+            return rec
         key = (path, st.st_mtime, st.st_size, "manual")
         cached_m = _cache_get(_PARSE_CACHE, key)
         if cached_m is not _CACHE_MISS:
@@ -7701,7 +7733,12 @@ def read_pdf_record(path, manual_map):
         dt = parse_print_time(tm.group(0).strip().replace("/", "-")) if tm else None
         amt = float(m_amt.group(1)) if m_amt else 0.0
         rec = make_record(path, unit, "-", "-", amt, dt, mdate, True,
-                          manual_confirmed=is_a2r_manual_pdf(path))   # v125: علامة A2R-MANUAL جوه الملف
+                          manual_confirmed=is_a2r_manual_pdf(path),   # v125: علامة A2R-MANUAL جوه الملف
+                          manual_version=manual_file_version(b))
+        if not manual_version_ok(b, (dt.date() if dt else mdate)):   # v135
+            rec["is_void"] = True
+            rec["manual_version_rejected"] = True
+            rec["void_reason"] = manual_version_warn(b)
         _cache_put(_PARSE_CACHE, key, dict(rec))
         return rec
 
@@ -11960,6 +11997,8 @@ def manual_startup_reconcile(folder):
                     fn = os.path.basename(path)
                     if not MANUAL_NAME_RE.match(fn) or fn in manual_files or ("_" + fn) in manual_files:
                         continue
+                    if not manual_version_ok(fn, today):
+                        continue   # v135: يدوي إصدار غير مقبول ما يتعتمدش في القاعدة
                     if datetime.date.fromtimestamp(os.path.getmtime(path)) != today:
                         continue
                     rec = read_pdf_record(path, {})
