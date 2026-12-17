@@ -18887,15 +18887,33 @@ def lic_rev_rows(amount):
     v = ins_num_dec(amount)
     if v is None or not (v > 0):
         return {"ok": True, "enabled": True, "rows": []}
-    rs = ins_rev_search(int(_ins_jround(v * 100)), -1, -1, -1, False, False, True)
+    target = int(_ins_jround(v * 100))
+    rs = ins_rev_search(target, -1, -1, -1, False, False, True)
+    src = rs["res"]
+    near_cents = None
+    if not src:
+        # مبلغ مش مطابق بالقرش (زي مبالغ الزيرو في البوابة): أقرب نتيجة بدل «غير موجودة»
+        cands = []
+        if rs.get("below", -1) > 0 and rs.get("bl"):
+            cands.append((target - rs["below"], rs["below"], rs["bl"]))
+        if rs.get("above", -1) > 0 and rs.get("ab"):
+            cands.append((rs["above"] - target, rs["above"], rs["ab"]))
+        cands = [c for c in cands if c[0] <= max(2000, target // 20)]
+        if cands:
+            cands.sort(key=lambda c: c[0])
+            near_cents = cands[0][1]
+            src = sorted(cands[0][2], key=lambda r: 0 if r.get("z") else 1)
     rows = []
-    for r in rs["res"]:
+    for r in src:
         a, _b = ins_rev_row(r)
         e = r["e"]
+        dur = ins_rev_dur(r) + (" • زيرو (+ شهر)" if r.get("z") else "")
+        if near_cents is not None:
+            dur += " • الأقرب (فرق %.2f)" % (abs(near_cents - target) / 100.0)
         rows.append({"type": ("أي نوع" if e.get("dip") else INS_TYPES[e["ti"]]["n"]),
-                     "label": a, "dur": ins_rev_dur(r) + (" • زيرو (+ شهر)" if r.get("z") else ""),
+                     "label": a, "dur": dur,
                      "zero": bool(r.get("z"))})
-    return {"ok": True, "enabled": True, "rows": rows, "count": rs["cnt"]}
+    return {"ok": True, "enabled": True, "rows": rows, "count": len(rows)}
 
 
 class MainWindow(QWidget, core.ConsoleLogic):
