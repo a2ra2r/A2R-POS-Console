@@ -195,7 +195,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v135"
+APP_VERSION = "v136"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -942,7 +942,7 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.
 # من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
 # وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
 # عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
-MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 136))
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 137))
 MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
 
 def manual_file_version(fname):
@@ -961,6 +961,58 @@ def manual_version_warn(fname):
     shown = f"v{v}" if v else "من غير رقم إصدار"
     return T2(f"⚠️ يدوي من إصدار غير مقبول ({shown}) — مش محسوب في الإجمالي",
               f"⚠️ Manual from an unaccepted version ({shown}) — not counted in the total")
+
+# v136 (طلب أحمد): ختم اليدوي مخفي جوه بيانات PDF، محسوب من اسم الملف والمبلغ والوقت
+# والإصدار بمفتاح البرنامج (بصمة القاعدة vault_epoch)، وبيتسجل في manual_tx.seal.
+# تغيير اسم ملف قديم لـ_v135 ما يعدّيش: مفيش ختم ولا تسجيل مطابق. الإلزام من بكره
+# زي v135 عشان يدوي النهارده والأيام اللي فاتت ما يقعش. الشكل والاسم ما اتغيروش.
+MANUAL_SEAL_GATE_FROM = datetime.date(2026, 12, 18)
+_MANUAL_SEAL_KEY = [None]
+
+def _manual_seal_key():
+    if _MANUAL_SEAL_KEY[0] is None:
+        epoch = ""
+        try:
+            conn = db_connect()
+            try:
+                row = conn.execute("SELECT meta_value FROM system_meta WHERE meta_key='vault_epoch'").fetchone()
+                epoch = str(row[0]) if row else ""
+            finally:
+                conn.close()
+        except Exception:
+            epoch = ""
+        _MANUAL_SEAL_KEY[0] = ("A2R-MANUAL-SEAL|" + epoch).encode("utf-8")
+    return _MANUAL_SEAL_KEY[0]
+
+def manual_seal(fname, amount, created_at, version=None):
+    """ختم اليدوي: HMAC على الاسم والمبلغ والوقت والإصدار."""
+    ver = version if version is not None else manual_file_version(fname)
+    data = f"{os.path.basename(str(fname or '')).lstrip('_')}|{float(amount or 0):.2f}|{created_at}|v{ver}"
+    return hmac.new(_manual_seal_key(), data.encode("utf-8"), hashlib.sha256).hexdigest()
+
+def manual_pdf_seal(path):
+    """الختم المخفي من بيانات PDF أو None."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        m = re.search(rb"A2R-SEAL:([0-9a-f]{64})", raw)
+        return m.group(1).decode("ascii") if m else None
+    except Exception:
+        return None
+
+def manual_seal_ok(path, fname, amount, created_at, db_seal, day=None):
+    """من يوم الإلزام: لازم ختم جوه الملف يطابق المحسوب والمتسجل في القاعدة."""
+    if day is not None and day < MANUAL_SEAL_GATE_FROM:
+        return True
+    got = manual_pdf_seal(path)
+    if not got or not db_seal:
+        return False
+    want = manual_seal(fname, amount, created_at)
+    return hmac.compare_digest(got, want) and hmac.compare_digest(str(db_seal), want)
+
+def manual_seal_warn():
+    return T2("⚠️ يدوي من غير ختم صالح — مش محسوب في الإجمالي",
+              "⚠️ Manual without a valid seal — not counted in the total")
 
 SOUND_MUTED = True
 
@@ -1065,6 +1117,12 @@ def _init_core_tables(conn):
                 file_name TEXT
             )
         ''')
+    try:   # v136: عمود الختم
+        _cols = [r[1] for r in c.execute("PRAGMA table_info(manual_tx)").fetchall()]
+        if "seal" not in _cols:
+            c.execute("ALTER TABLE manual_tx ADD COLUMN seal TEXT")
+    except Exception as _e:
+        _log_silent("manual_tx_seal_col", _e)
     c.execute('''
             CREATE TABLE IF NOT EXISTS voids (
                 file_key TEXT PRIMARY KEY,
@@ -2651,6 +2709,12 @@ def create_manual_receipt_pdf(filepath, unit_val, plate_val, name_val, amt_val, 
     _k = (roll_w_mm * 72 / 25.4) / PAGE_W
     ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(PAGE_W * _k, PAGE_H * _k))
+    try:   # v136: ختم مخفي في بيانات الملف — الشكل المطبوع زي ما هو
+        _seal = manual_seal(os.path.basename(filepath), amt_val, op_dt.strftime("%d-%m-%Y %H%M%S"))
+        c.setTitle("A2R manual receipt"); c.setSubject(MANUAL_PDF_TAG)
+        c.setKeywords(MANUAL_PDF_TAG + " A2R-SEAL:" + _seal)
+        c.setCreator("A2R SYSTEM " + APP_VERSION); c.setAuthor("A2R SYSTEM")
+    except Exception as _e: _log_silent("create_manual_receipt_pdf#seal", _e)
     c.scale(_k, _k)
     font_name = "Helvetica-Bold"
     for f_cand in [r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\seguiemj.ttf"]:
@@ -3327,7 +3391,7 @@ def create_manual_portal_receipt_pdf(filepath, pay, unit_val, amt_val, op_dt=Non
     ensure_dir(filepath, fallback=False)   # v119
     c = canvas.Canvas(filepath, pagesize=(W, H))
     try:   # بيانات الملف بتاعة البرنامج — مش بتاعة البوابة
-        c.setTitle("A2R manual receipt"); c.setSubject(MANUAL_PDF_TAG); c.setKeywords(MANUAL_PDF_TAG)
+        c.setTitle("A2R manual receipt"); c.setSubject(MANUAL_PDF_TAG); c.setKeywords(MANUAL_PDF_TAG + " A2R-SEAL:" + manual_seal(os.path.basename(filepath), amt_val, op_dt.strftime("%d-%m-%Y %H%M%S")))
         c.setCreator("A2R SYSTEM " + APP_VERSION); c.setAuthor("A2R SYSTEM")
     except Exception as _e: _log_silent("create_manual_portal_receipt_pdf#meta", _e)
     c.setFillColorRGB(0, 0, 0); c.setStrokeColorRGB(0, 0, 0)
@@ -4713,8 +4777,9 @@ def start_local_chrome_bridge(app):
                         conn = db_connect()
                         try:
                             conn.execute(
-                                "INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) VALUES (?, ?, ?, ?, ?, ?)",
-                                (u_val, p_val, n_val, amt, now_dt.strftime("%d-%m-%Y %H%M%S"), file_base),
+                                "INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name, seal) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (u_val, p_val, n_val, amt, now_dt.strftime("%d-%m-%Y %H%M%S"), file_base,
+                                 manual_seal(file_base, amt, now_dt.strftime("%d-%m-%Y %H%M%S"))),
                             )
                             conn.commit()
                             vault_mirror_touch()   # v119
@@ -7669,10 +7734,10 @@ def load_manual_map():
     try:
         conn = db_connect()
         c = conn.cursor()
-        c.execute("SELECT unit, plate, insured, amount, created_at, file_name FROM manual_tx ORDER BY id")
-        for u, p, n, a, ca, fn in c.fetchall():
-            mp[fn] = (u, p, n, a, ca)
-            mp["_" + fn] = (u, p, n, a, ca)
+        c.execute("SELECT unit, plate, insured, amount, created_at, file_name, seal FROM manual_tx ORDER BY id")
+        for u, p, n, a, ca, fn, sl in c.fetchall():
+            mp[fn] = (u, p, n, a, ca, sl)
+            mp["_" + fn] = (u, p, n, a, ca, sl)
         conn.close()
     except Exception as e:
         log_exception("load_manual_map", e)
@@ -7713,7 +7778,8 @@ def read_pdf_record(path, manual_map):
         clean_b = b.lstrip("_")
         m_amt = re.match(r"^(\d+(?:\.\d{2})?)", clean_b)
         if row:
-            u, p, n, a, ca = row
+            u, p, n, a, ca = row[:5]
+            db_seal = row[5] if len(row) > 5 else None
             unit = detect_unit_from_text(u) or UNSPEC
             dt = parse_vault_dt(ca) or datetime.datetime.fromtimestamp(st.st_mtime)
             rec = make_record(path, unit, p or "-", n or "-", a, dt, mdate, True,
@@ -7722,6 +7788,10 @@ def read_pdf_record(path, manual_map):
                 rec["is_void"] = True
                 rec["manual_version_rejected"] = True
                 rec["void_reason"] = manual_version_warn(b)
+            elif not manual_seal_ok(path, b, a, ca, db_seal, dt.date()):   # v136
+                rec["is_void"] = True
+                rec["manual_seal_rejected"] = True
+                rec["void_reason"] = manual_seal_warn()
             return rec
         key = (path, st.st_mtime, st.st_size, "manual")
         cached_m = _cache_get(_PARSE_CACHE, key)
@@ -7739,6 +7809,10 @@ def read_pdf_record(path, manual_map):
             rec["is_void"] = True
             rec["manual_version_rejected"] = True
             rec["void_reason"] = manual_version_warn(b)
+        elif (dt.date() if dt else mdate) >= MANUAL_SEAL_GATE_FROM:   # v136: مش متسجل = مفيش ختم مطابق
+            rec["is_void"] = True
+            rec["manual_seal_rejected"] = True
+            rec["void_reason"] = manual_seal_warn()
         _cache_put(_PARSE_CACHE, key, dict(rec))
         return rec
 
@@ -12004,6 +12078,8 @@ def manual_startup_reconcile(folder):
                     rec = read_pdf_record(path, {})
                     if not rec or float(rec.get("amount") or 0) <= 0:
                         continue
+                    if rec.get("manual_seal_rejected") or rec.get("manual_version_rejected"):
+                        continue   # v136: مرفوض ما يتعتمدش في القاعدة
                     conn = db_connect()
                     try:
                         conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) "
@@ -22316,8 +22392,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 try:
                     conn = db_connect()
                     try:
-                        conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name) VALUES (?, ?, ?, ?, ?, ?)",
-                                     (u_val, p_val, n_val, amt, f"{date_tag} {t_stamp}", file_base))
+                        conn.execute("INSERT INTO manual_tx (unit, plate, insured, amount, created_at, file_name, seal) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                     (u_val, p_val, n_val, amt, f"{date_tag} {t_stamp}", file_base,
+                                      manual_seal(file_base, amt, f"{date_tag} {t_stamp}")))
                         conn.commit()
                         vault_mirror_touch()   # v119
                     finally:
