@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v138"  # v138: لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v139"  # v139: لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -215,7 +215,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v138"
+APP_VERSION = "v139"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -962,7 +962,7 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.
 # من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
 # وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
 # عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
-MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 139))  # v138: شامل v137 وv138
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 140))  # v139: شامل لحد v139
 MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
 
 def manual_file_version(fname):
@@ -1058,6 +1058,137 @@ logging.basicConfig(
 def log_exception(context, exc):
     try: logging.error(f"[{context}] {exc}")
     except Exception as _e: _log_silent("log_exception#1", _e)
+
+
+# ---------- v139: تسجيل سبب الخروج والانهيار الصامت ----------
+# البرنامج كان بيقفل لوحده بعد أكتر من ساعة على أكتر من جهاز من غير أي أثر في
+# اللوج: مافيش excepthook ولا faulthandler، ومع --noconsole أي استثناء slot أو
+# انهيار أصلي بيختفي. هنا: أي خروج (متعمد أو لا) يسيب سطر، وأي انهيار أصلي
+# يسيب traceback في crash_log.txt جنب app_log.txt. مافيش بيانات عملاء ولا
+# أسرار: نوع الخطأ وأماكن الكود (ملف:سطر:دالة) بس، من غير نص رسالة الخطأ.
+_PROCESS_STARTED_AT = time.time()
+_CRASH_LOG_FILE = os.path.join(os.path.dirname(LOG_FILE) or ".", "crash_log.txt")
+_crash_log_handle = None
+
+
+def _exc_frames(tb):
+    """أماكن الكود في الـtraceback (ملف:سطر:دالة) من غير أي قيم أو بيانات."""
+    out = []
+    try:
+        import traceback as _tb
+        for fr in _tb.extract_tb(tb)[-12:]:
+            out.append(f"{os.path.basename(fr.filename)}:{fr.lineno}:{fr.name}")
+    except Exception:
+        pass
+    return " <- ".join(out) or "-"
+
+
+def _log_unhandled(where, exc_type, exc_value, exc_tb):
+    try:
+        logging.error("[unhandled:%s] %s at %s", where,
+                      getattr(exc_type, "__name__", str(exc_type)), _exc_frames(exc_tb))
+    except Exception:
+        pass
+
+
+def _install_crash_logging():
+    """faulthandler للانهيار الأصلي + hooks لاستثناءات الخيط الرئيسي والخيوط."""
+    global _crash_log_handle
+    try:
+        import faulthandler
+        try:
+            if os.path.isfile(_CRASH_LOG_FILE) and os.path.getsize(_CRASH_LOG_FILE) > 1_000_000:
+                os.replace(_CRASH_LOG_FILE, _CRASH_LOG_FILE + ".old")
+        except Exception:
+            pass
+        _crash_log_handle = open(_CRASH_LOG_FILE, "a", encoding="utf-8")
+        _crash_log_handle.write(
+            f"\n=== start {datetime.datetime.now().isoformat(timespec='seconds')} "
+            f"{APP_VERSION} pid={os.getpid()} ===\n")
+        _crash_log_handle.flush()
+        faulthandler.enable(file=_crash_log_handle, all_threads=True)
+    except Exception as _e:
+        _log_silent("crash_logging#faulthandler", _e)
+    try:
+        _prev_hook = sys.excepthook
+
+        def _hook(exc_type, exc_value, exc_tb):
+            _log_unhandled("main", exc_type, exc_value, exc_tb)
+            try:
+                _prev_hook(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+        sys.excepthook = _hook
+    except Exception as _e:
+        _log_silent("crash_logging#excepthook", _e)
+    try:
+        _prev_thook = threading.excepthook
+
+        def _thook(args):
+            _log_unhandled("thread:" + str(getattr(args.thread, "name", "?")),
+                           args.exc_type, args.exc_value, args.exc_traceback)
+            try:
+                _prev_thook(args)
+            except Exception:
+                pass
+        threading.excepthook = _thook
+    except Exception as _e:
+        _log_silent("crash_logging#threading_hook", _e)
+    try:
+        logging.info("[start] %s pid=%s python=%s frozen=%s",
+                     APP_VERSION, os.getpid(), sys.version.split()[0],
+                     bool(getattr(sys, "frozen", False)))
+    except Exception:
+        pass
+
+
+def _process_health():
+    """ذاكرة/مقابض العملية (أرقام بس). (rss_mb, handles) وأي واحد ممكن يبقى -1."""
+    rss_mb, handles = -1.0, -1
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t),
+                            ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t),
+                            ("PeakPagefileUsage", ctypes.c_size_t)]
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            k32 = ctypes.windll.kernel32
+            proc = k32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
+                rss_mb = pmc.WorkingSetSize / 1048576.0
+            n = wintypes.DWORD(0)
+            if k32.GetProcessHandleCount(proc, ctypes.byref(n)):
+                handles = int(n.value)
+        else:
+            import resource
+            rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:
+        pass
+    return rss_mb, handles
+
+
+def log_health_snapshot(where, extra=""):
+    """سطر نبضة دوري: مدة التشغيل + ذاكرة + مقابض + خيوط. أرقام بس."""
+    try:
+        rss_mb, handles = _process_health()
+        logging.info("[health:%s] uptime_min=%.0f rss_mb=%.0f handles=%d threads=%d %s",
+                     where, (time.time() - _PROCESS_STARTED_AT) / 60.0,
+                     rss_mb, handles, threading.active_count(), extra)
+    except Exception:
+        pass
+
+
+_install_crash_logging()
 
 load_print_paper()
 
@@ -4220,6 +4351,8 @@ def start_local_chrome_bridge(app):
         return key
 
     class _A2RBridgeHandler(BaseHTTPRequestHandler):
+        timeout = 30   # v139: عميل علّق في نص الإرسال ما يمسكش خيط للأبد
+
         def log_message(self, format, *args):
             return
 
@@ -5426,8 +5559,9 @@ def archive_maintenance(folder_path, progress=None, full=True):
     try:
         n = archive_index_update(folder_path, progress)
         b = archive_backup(folder_path) if full else 0
-        try: _archive_search_rows()
-        except Exception as e: log_exception("archive_search_warm", e)
+        # v139: كاش بحث الأرشيف (كل الصفوف + نصوص مُطبَّعة) ما بقاش يتسخّن مع
+        # كل كنسة كل 10 دقايق — بيتبني أول مرة بحث حقيقي يحتاجه بس، فالذاكرة
+        # المقيمة ما تكبرش بحجم تاريخ الأرشيف على جهاز محدش بيبحث فيه.
         if full:
             try: archive_backfill_excels(folder_path)     # أي يوم مؤرشف ملوش إكسيل يتبني أوتوماتيك (الموجود بيتخطى)
             except Exception as e: log_exception("archive_maintenance_excels", e)
@@ -13153,6 +13287,19 @@ class ConsoleLogic:
         try:
             alive_touch()   # v119b phase 3 (C14): آخر مرة البرنامج كان شغال (عشان «كان مقفول قد إيه»)
         except Exception as _e: _log_silent("alive_touch", _e)
+        # v139: نبضة صحة كل 10 دقايق (ذاكرة/مقابض/خيوط/طابور) — لو البرنامج
+        # قفل لوحده تاني هنشوف آخر حالة قبل القفل ونعرف كان بيكبر ولا لا.
+        try:
+            _now_h = time.time()
+            if _now_h - getattr(self, "_health_last", 0.0) >= 600:
+                self._health_last = _now_h
+                _q = getattr(self, "_main_q", None)
+                log_health_snapshot("tick", "queue=%d timers=%d records=%d" % (
+                    _q.qsize() if _q is not None else -1,
+                    len(getattr(self, "_timers", {}) or {}),
+                    len(getattr(self, "last_detailed_records", None) or [])))
+        except Exception as _e:
+            _log_silent("sup_tick#health", _e)
         # v119b phase 3: الجدولة هنا (في phase 2 كانت اتحطت غلط جوه _date_guard_ui ← كانت بتتكرر مع كل تغيير تاريخ)
         try: self.after(15000, self._sup_tick)
         except Exception as _e: _log_silent("_sup_tick#2", _e)
@@ -13351,8 +13498,10 @@ class ConsoleLogic:
     def _sync_watch_path(self):
         try: self._watch_path = self.get_clean_path()
         except Exception as _e: _log_silent("_sync_watch_path#1", _e)
-        try: self.after(1000, self._sync_watch_path)
-        except Exception as _e: _log_silent("_sync_watch_path#2", _e)
+        # v139: مؤقت ثابت بدل QTimer جديد كل ثانية
+        if getattr(self, "_watch_timer", None) is None:
+            try: self.after(1000, self._sync_watch_path)
+            except Exception as _e: _log_silent("_sync_watch_path#2", _e)
 
     def request_full_console(self):
         old = getattr(self, "_login_win", None)
@@ -13644,6 +13793,11 @@ class ConsoleLogic:
 
     def _tray_notify(self, msg, title="A2R SYSTEM", _attempt=0):
         """إشعار ويندوز من أيقونة البرنامج بجوار الساعة."""
+        # v139: إنشاء/عرض QWidget من خيط خلفي ممكن يقفل Qt فجأة من غير أثر —
+        # أي نداء من خيط تاني يتحوّل للخيط الرئيسي بدل ما يتنفذ على طول.
+        if threading.current_thread() is not threading.main_thread():
+            self.run_on_main(lambda: self._tray_notify(msg, title, _attempt))
+            return
         try:
             icon = getattr(self, "tray_icon", None)
             if icon is None:
@@ -13697,10 +13851,13 @@ class ConsoleLogic:
         except Exception as e:
             _log_silent("pump_main_queue", e)
         finally:
-            try:
-                self.after(40, self._pump_main_queue)
-            except Exception:
-                pass
+            # v139: المضخة على مؤقت ثابت (انظر MainWindow) — إعادة الجدولة بـafter
+            # كانت بتنشئ QTimer جديد كل 40ms (حوالي 90 ألف في الساعة).
+            if getattr(self, "_pump_timer", None) is None:
+                try:
+                    self.after(40, self._pump_main_queue)
+                except Exception:
+                    pass
 
     def _refresh_bridge_snapshot(self):
         """v96: قيم الشاشة اللي جسر كروم بيعرضها (نسبة التقدّم + التاريخ المختار) بتتقري هنا على الخيط الرئيسي بس."""
@@ -13740,13 +13897,22 @@ class ConsoleLogic:
                 self.e_path.insert(0, f"⚠️  {clean_p}")
 
     def update_live_clock(self):
-        now = datetime.datetime.now()
-        clock_str = now.strftime("%I:%M:%S %p")
-        if hasattr(self, 'lbl_clock'):
-            self.lbl_clock.configure(text=clock_str)
-        if now.second % 5 == 0:
-            self._sys_warn_refresh()
-        self.after(1000, self.update_live_clock)
+        # v139: المؤقت ثابت (انظر MainWindow) وإعادة الجدولة مش معلّقة على نجاح
+        # جسم الدالة — غلطة واحدة كانت بتموّت سلسلة الساعة للأبد من غير أثر.
+        try:
+            now = datetime.datetime.now()
+            clock_str = now.strftime("%I:%M:%S %p")
+            if hasattr(self, 'lbl_clock'):
+                self.lbl_clock.configure(text=clock_str)
+            if now.second % 5 == 0:
+                self._sys_warn_refresh()
+        except Exception as e:
+            _log_silent("update_live_clock", e)
+        if getattr(self, "_clock_timer", None) is None:
+            try:
+                self.after(1000, self.update_live_clock)
+            except Exception:
+                pass
 
     def _reports_moved_notice(self):
         """v120: رسالة واحدة بس أول مرة البرنامج ينقل بياناته من فولدر مقفول."""
@@ -16516,6 +16682,13 @@ class Label(QWidget, TkCompat):
 
     def _restyle(self):
         c = self.color()
+        # v139: نفس اللون والأيقونة = مافيش إعادة تحليل ستايل ولا صورة GDI جديدة.
+        # ليبل الساعة بيتحدث كل ثانية وكان بيعيد الستايل والأيقونة كل مرة
+        # (3600 مرة/ساعة) حتى لو النافذة مصغرة جنب الساعة.
+        state = (c, self._icon_name)
+        if getattr(self, "_restyle_state", None) == state:
+            return
+        self._restyle_state = state
         self.lbl.setStyleSheet(f"color: {c}; background: transparent;")
         if self._icon_name:
             self.ic.setPixmap(make_icon(self._icon_name, c, 14).pixmap(14, 14))
@@ -17280,7 +17453,11 @@ class QuietBox(QDialog):
 
     def run(self):
         self.exec()
-        return self._result
+        r = self._result
+        # v139: الصندوق كان بيفضل ابن للنافذة الرئيسية للأبد (تسريب Widgets
+        # بمقابض USER/GDI مع كل رسالة) — يتمسح بعد ما يقفل.
+        self.deleteLater()
+        return r
 
 
 class QuietAsk(QDialog):
@@ -17332,10 +17509,18 @@ class QuietAsk(QDialog):
 
     def run(self):
         self.exec()
-        return self._val
+        v = self._val
+        self.deleteLater()   # v139: زي QuietBox — مافيش تراكم نوافذ مقفولة
+        return v
 
 
 def _mbox(icon, title, msg, parent=None, buttons=QMessageBox.Ok, default=None):
+    # v139: نافذة مودال من خيط خلفي ممكن تقفل Qt فجأة. النداء الصح كله من
+    # الخيط الرئيسي؛ لو حصل من خيط تاني يتسجل ويرجع الافتراضي الآمن (لا)
+    # بدل انهيار صامت.
+    if threading.current_thread() is not threading.main_thread():
+        core._log_silent("mbox_off_main_thread", RuntimeError("messagebox from background thread"))
+        return default if default is not None else QMessageBox.No
     box = QuietBox(_parent_widget(parent), icon, strip_emoji_title(str(title)), str(msg), buttons, default)
     box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
     return box.run()
@@ -17394,6 +17579,12 @@ class QuietToast(QWidget):
 
 
 def quiet_toast(title, msg, ms=6000):
+    # v139: إنشاء QWidget من خيط خلفي خطر على Qt — يتحوّل للخيط الرئيسي
+    if threading.current_thread() is not threading.main_thread():
+        main = getattr(core, "_A2R_MAIN", None)
+        if main is not None:
+            main.run_on_main(lambda: quiet_toast(title, msg, ms))
+        return
     try:
         if QuietToast._inst is None:
             QuietToast._inst = QuietToast()
@@ -17537,7 +17728,13 @@ class Window(QWidget, TkCompat):
             return None
         t = QTimer(self)
         t.setSingleShot(True)
-        t.timeout.connect(fn)
+
+        def _run_window(fn=fn):
+            try:
+                fn()
+            except Exception as e:
+                core.log_exception("window_after_callback", e)
+        t.timeout.connect(_run_window)
         t.timeout.connect(t.deleteLater)
         t.start(int(ms))
         return t
@@ -17985,6 +18182,7 @@ def popup_menu(parent, items, pos):
         act.triggered.connect(lambda _c=False, fn=fn: fn())
         m.addAction(act)
     m.exec(pos)
+    m.deleteLater()   # v139: القائمة كانت بتفضل ابنة للنافذة للأبد مع كل كليك يمين
 
 
 def hbox(*widgets, spacing=6, margins=(0, 0, 0, 0), stretch_at=None):
@@ -18244,7 +18442,7 @@ class OpsModel(QAbstractListModel):
         return 0 if parent.isValid() else len(self.rows)
 
     def data(self, idx, role=Qt.DisplayRole):
-        if not idx.isValid():
+        if not idx.isValid() or not (0 <= idx.row() < len(self.rows)):
             return None
         r = self.rows[idx.row()]
         if role == Qt.UserRole:
@@ -19350,7 +19548,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self._main_q = queue.Queue()
         self._bridge_snap = {}
         self._bridge_snap_ts = 0.0
-        self.after(40, self._pump_main_queue)
+        # v139: مضخة طابور الخيط الرئيسي على مؤقت واحد ثابت بدل QTimer جديد
+        # كل 40ms (إنشاء/حذف ~90 ألف مؤقت في الساعة طول ما البرنامج شغال).
+        self._pump_timer = QTimer(self)
+        self._pump_timer.timeout.connect(self._pump_main_queue)
+        self._pump_timer.start(40)
         self.setWindowTitle(APP_TITLE)
         ico = get_app_icon_path()
         if ico:
@@ -19400,6 +19602,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         self.reset_all()
         self._sync_watch_path()
+        self._watch_timer = QTimer(self)
+        self._watch_timer.timeout.connect(self._sync_watch_path)
+        self._watch_timer.start(1000)
 
         # مراقبة نشاط المستخدم لتصفير مؤقت الخمول 30 ثانية
         self._activity = _ActivityFilter(self)
@@ -19460,7 +19665,12 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def _run(t=t):
             self._timers.pop(id(t), None)
             t.deleteLater()
-            fn()
+            # v139: استثناء أي callback مجدولة يتسجل بدل ما يضيع في slot
+            # من غير أثر (ومع --noconsole مافيش stderr يظهر فيه).
+            try:
+                fn()
+            except Exception as e:
+                log_exception("after_callback", e)
         t.timeout.connect(_run)
         self._timers[id(t)] = t
         t.start(max(0, int(ms)))
@@ -19628,7 +19838,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         try: logging.warning("Tray exit %s by %s", "CONFIRMED" if ok else "cancelled", session_actor_label(self))
         except Exception as _e: _log_silent("confirm_quit_log", _e)
         if ok:
-            self.quit_app_completely()
+            self.quit_app_completely(reason="tray_exit")
 
     def changeEvent(self, e):
         # v119 (B1): أي تصغير (يدوي أو التصغير التلقائي) بيقفل وضع المشرف
@@ -19675,7 +19885,14 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 _save_app_prefs(**{MINI_POS_KEY: pos})
         except Exception as _e: _log_silent("save_mini_pos", _e)
 
-    def quit_app_completely(self, icon=None, item=None):
+    def quit_app_completely(self, icon=None, item=None, reason=""):
+        # v139: سبب أي خروج متعمد يتسجل — عشان نفرّق بين قفل بإيد المستخدم
+        # وقفل لوحده (اللي مالوش سطر خروج في اللوج).
+        try:
+            logging.info("[exit] quit_app_completely reason=%s uptime_min=%.0f",
+                         reason or "-", (time.time() - _PROCESS_STARTED_AT) / 60.0)
+        except Exception:
+            pass
         try: alive_touch(force=True)   # v119b phase 3 (C14)
         except Exception as _e: _log_silent("quit_alive", _e)
         self._cancel_auto_minimize()
@@ -19971,6 +20188,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         hl.addWidget(self.btn_back_to_mini)
         right.addWidget(self.header)
         self.update_live_clock()
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self.update_live_clock)
+        self._clock_timer.start(1000)
         try: self.after(2500, self._reports_moved_notice)               # v120
         except Exception as _e: _log_silent("moved_notice#sched", _e)
 
@@ -20526,16 +20746,22 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     # ---------- «آخر العمليات» ----------
     def _refresh_ops(self):
-        recs = self.last_detailed_records or []
-        sig = (id(recs), len(recs), sum(1 for r in recs if r.get("is_void")), self.current_lang,
-               tuple(r.get("kind", "") for r in recs[-3:]))
-        if sig == self._ops_sig:
-            return
-        self._ops_sig = sig
-        rows = ops_rows_from_records(recs)
-        self.ops_list.set_rows(rows)
-        self.lbl_ops_empty.configure(text="" if rows else T2("لسه مفيش عمليات النهارده", "No operations yet today"))
-        self.lbl_ops_empty.setVisible(not rows)
+        # v139: مؤقت كل 700ms — أي غلطة تتسجل وماتطلعش للـslot من غير أثر،
+        # والتوقيع يتصفّر عشان المحاولة الجاية تعيد البناء بدل ما تقف للأبد.
+        try:
+            recs = self.last_detailed_records or []
+            sig = (id(recs), len(recs), sum(1 for r in recs if r.get("is_void")), self.current_lang,
+                   tuple(r.get("kind", "") for r in recs[-3:]))
+            if sig == self._ops_sig:
+                return
+            self._ops_sig = sig
+            rows = ops_rows_from_records(recs)
+            self.ops_list.set_rows(rows)
+            self.lbl_ops_empty.configure(text="" if rows else T2("لسه مفيش عمليات النهارده", "No operations yet today"))
+            self.lbl_ops_empty.setVisible(not rows)
+        except Exception as e:
+            self._ops_sig = None
+            log_exception("refresh_ops", e)
 
     # =====================================================================
     #                           النوافذ الفرعية
@@ -22297,6 +22523,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             a.triggered.connect(self.show_auto_void_today)
             b = self.btn_manual_menu
             menu.exec(b.mapToGlobal(b.rect().bottomLeft()))
+            menu.deleteLater()   # v139: مافيش تراكم قوائم مقفولة
         except Exception as e:
             log_exception("open_manual_menu", e)
 
@@ -23228,7 +23455,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             try: logging.warning("[settings] restart by %s", session_actor_label(self))
             except Exception as _e: _log_silent("hub_restart_log", _e)
             if restart_program():
-                self.quit_app_completely()
+                self.quit_app_completely(reason="settings_restart")
         link(card(lay, "🔁 إعادة تشغيل البرنامج", "🔁 Restart the program"), "🔁 إعادة تشغيل", "🔁 Restart", _restart)
         lay.addStretch(1)
 
@@ -23355,7 +23582,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         if ok_:
             messagebox.showinfo(T2("تم", "Done"), T2("اترجعت القاعدة ✓ — البرنامج هيقفل ويفتح تاني.", "Restored ✓ — restarting."), parent=parent)
             if restart_program():
-                self.quit_app_completely()
+                self.quit_app_completely(reason="db_restore_restart")
 
     def _hub_rearchive_all(self, parent, folder):
         if getattr(self, "_hub_rearch_busy", False):
@@ -23508,7 +23735,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                       "\n\nThe program restarts now. Then set the PC number and press ↻ for the extension in Chrome.")
             messagebox.showinfo(T2("تم", "Done"), txt, parent=self)
             if restart_program():
-                self.quit_app_completely()
+                self.quit_app_completely(reason="reports_move_restart")
         b_go.configure(command=_start)
         win.protocol("WM_DELETE_WINDOW", _cancel)
         lay.addLayout(hbox(b_go, b_no, spacing=8))
@@ -23594,7 +23821,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                                 T2("اتمسحت بيانات البرنامج ✓", "Program data wiped ✓")
                                 + T2("\n\nالبرنامج هيقفل ويفتح تاني دلوقتي.", "\n\nThe program will restart now."), parent=self)
             if restart_program():
-                self.quit_app_completely()
+                self.quit_app_completely(reason="full_reset_restart")
         b_go.configure(command=go)
         win._wipe_run = go
         lay.addLayout(hbox(b_go, b_no, spacing=8))
@@ -24510,6 +24737,23 @@ def main():
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
+    # v139: أي خروج طبيعي من حلقة Qt يتسجل بمدته؛ تحذيرات Qt (زي لمس QObject
+    # من خيط غلط) تتسجل بدل ما تضيع — مع --noconsole مافيش stderr.
+    try:
+        app.aboutToQuit.connect(lambda: log_health_snapshot("about_to_quit"))
+    except Exception as _e:
+        _log_silent("about_to_quit_hook", _e)
+    try:
+        from PySide6.QtCore import qInstallMessageHandler
+
+        def _qt_msg(mode, _ctx, message):
+            try:
+                logging.warning("[qt:%s] %s", int(mode), str(message)[:300])
+            except Exception:
+                pass
+        qInstallMessageHandler(_qt_msg)
+    except Exception as _e:
+        _log_silent("qt_message_handler", _e)
     app.setFont(ui.app_base_font(9))
     ui.register_core_themes()
     ui.install_dialog_shims()
