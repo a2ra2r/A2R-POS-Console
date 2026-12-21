@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v141"  # v140: لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v142"  # v140: لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -215,7 +215,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v141"
+APP_VERSION = "v142"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -962,7 +962,7 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.
 # من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
 # وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
 # عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
-MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 142))  # v141: شامل لحد v141
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 143))  # v142: شامل لحد v142
 MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
 
 def manual_file_version(fname):
@@ -8522,13 +8522,9 @@ def read_pdf_record(path, manual_map):
         _cache_put(_PARSE_CACHE, key, None)
         return None
     f = parse_receipt(path, txt)
-    if _looks_glued(f.get("insured")) or str(f.get("insured") or "-") in ("", "-"):
-        # v140/v141: الاسم لازق أو فاضي بعد كل قرايات PDF — اسم صف البوابة/قراءة الدفع
-        # لنفس العربية بنفس الحروف بالظبط يكسب (مسافات بس، مفيش تخمين)
-        try:
-            f["insured"] = _spaced_name_from_sources(f)
-        except Exception as e:
-            _log_silent("spaced_name_sources", e)
+    # v142 (قاعدة أحمد): السجل العادي بياناته من ملف الإيصال بس؛ اللي ييجي
+    # من البوابة رقم المعاملة ونوع العربية فقط. ملء باقي البيانات من البوابة
+    # للمعاملة اليدوي الأوتوماتيك بس (_enrich_manual_record).
     rec = make_record(path, f["unit"], f["plate"], f["insured"], f["amount"], f["dt"], mdate, False,
                       chassis=f["chassis"], motor=f["motor"], make=f["make"],
                       model=f["model"], period=f["period"])
