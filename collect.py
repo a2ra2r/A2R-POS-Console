@@ -1816,7 +1816,30 @@ def _manual_same_pdf(m, r):
         if vm and vr and vm != vr:
             return False
     if all(cm) and all(cr):
-        return True                      # شاسيه+موتور متطابقين ومفيش أي اختلاف تاني
+        return True                      # شاسيه+موتور متطابقين (أو متبدلين) ومفيش اختلاف تاني
+    # صورة أحمد 2026-12-21 على v145: صف يدوي «زيرو» مكرر حرفيًا (نفس رقم
+    # المعاملة والاسم والمبلغ والشاسيه) والموتور فاضي ومفيش لوحة — كان بيقع
+    # بين القواعد: شاسيه+موتور ناقص موتور، ولوحة+اسم ناقص لوحة، ومبلغ+اسم
+    # بيشترط مفيش شاسيه أصلًا. رقم معاملة متطابق + هوية تانية متطابقة، أو
+    # شاسيه+اسم متطابقين، هوية مؤكدة (وكل الاختلافات اتفحصت فوق).
+    def _txn_of(d):
+        t = str((d or {}).get("txn") or "").strip()
+        if t in ("", "-"):
+            fn = globals().get("txn_for")
+            if fn:
+                try:
+                    t = str(fn(d) or "").strip()
+                except Exception:
+                    t = ""
+        return re.sub(r"\D", "", t.translate(_TXN_DIGITS)) if t not in ("", "-") else ""
+    tm_, tr_ = _txn_of(m), _txn_of(r)
+    _id_match = bool((cm[0] and cr[0] and cm[0] == cr[0])
+                     or (cm[1] and cr[1] and cm[1] == cr[1])
+                     or (pm and pr and pm == pr))
+    if tm_ and tr_ and tm_ == tr_ and len(tm_) >= 5 and (_id_match or (nm and nr and nm == nr)):
+        return True                      # نفس رقم المعاملة + نفس العربية/الاسم
+    if cm[0] and cr[0] and cm[0] == cr[0] and nm and nr and nm == nr:
+        return True                      # شاسيه+اسم+مبلغ (زيرو من غير موتور/لوحة)
     if pm and pr and nm and nr:
         # v125: لوحة+اسم+مبلغ — بشرط الوقت قريب (ساعة) عشان معاملتين لنفس العربية في نفس اليوم مايتلخبطوش
         return _time_close(m, r, 60 * 60)
