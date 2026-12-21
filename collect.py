@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v140"  # v140: لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v141"  # v140: لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -215,7 +215,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v140"
+APP_VERSION = "v141"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -962,7 +962,7 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.
 # من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
 # وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
 # عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
-MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 141))  # v140: شامل لحد v140
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 142))  # v141: شامل لحد v141
 MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
 
 def manual_file_version(fname):
@@ -7549,6 +7549,27 @@ def _clean_receipt_fields(f):
         f["insured"] = _space_glued(_strip_unit_prefix(f.get("chassis")))
         f["chassis"] = re.sub(r"\s+", "", f.get("model") or "")
         f["model"] = "-"
+    # v141: كود حروف+أرقام ملزوق في آخر/أول الاسم (صفوف زيرو) مش من الاسم
+    _ins = str(f.get("insured") or "-")
+    if _AR_LETTER_RE.search(_ins):
+        _ins = re.sub(r"\s+[A-Za-z][A-Za-z0-9]{5,}$", "", _ins)
+        _ins = re.sub(r"^[A-Za-z][A-Za-z0-9]{5,}\s+", "", _ins)
+        f["insured"] = _ins.strip() or "-"
+    # v141: الموتور فيه ماركة إنجليزي حروف بس والموديل في خانة الماركة والموديل
+    # فاضي = الموتور فاضي أصلًا والحقول مزحلقة خانة. نرجّع كل حقل مكانه.
+    _mo = str(f.get("motor") or "-").strip()
+    if (re.fullmatch(r"[A-Za-z][A-Za-z\-]{2,}", _mo)
+            and str(f.get("make") or "-") not in ("", "-")
+            and str(f.get("model") or "-") in ("", "-")):
+        f["model"] = f["make"]; f["make"] = _mo; f["motor"] = "-"
+    # v141: الماركة فيها 3 كلمات عربي أو أكتر والموديل فاضي = باقي اسم طويل
+    # اتقطع وراح الماركة. نرجّعه لآخر الاسم والماركة تفضل فاضية مش مخترعة.
+    _mk = str(f.get("make") or "-").strip()
+    if (len(_mk.split()) >= 3 and _AR_LETTER_RE.search(_mk)
+            and str(f.get("model") or "-") in ("", "-")
+            and str(f.get("insured") or "-") not in ("", "-")):
+        f["insured"] = (str(f["insured"]).strip() + " " + _mk).strip()
+        f["make"] = "-"
     return f
 
 def _tail_fields(tail):
@@ -7560,6 +7581,8 @@ def _tail_fields(tail):
     rest = tail[1:]
     if rest and _AR_LETTER_RE.search(rest[0]) and not _looks_like_id(rest[0]):
         motor = "-"
+    elif rest and re.fullmatch(r"[A-Za-z][A-Za-z\-]{2,}", rest[0].strip()):
+        motor = "-"  # v141: ماركة إنجليزي في مكان الموتور = الموتور فاضي
     elif rest:
         motor = re.sub(r"\s+", "", rest[0]); rest = rest[1:]
     else:
@@ -8176,10 +8199,29 @@ def parse_receipt(path, txt):
     # الغلط وخلاص. المبلغ/الوحدة/الوقت/المدة من القراية الأساسية دايمًا، فإعادة
     # قراية ملفات موجودة أصلًا تصلّح الحقول من غير ما تغيّر عد أو إجمالي أو إلغاء.
     old = _clean_receipt_fields(parse_receipt_text(txt))
-    # v138: قراية كاملة بس الاسم/الماركة/الموديل لازقين ما ترجعش لوحدها —
-    # قراية الأماكن ممكن تكون فاصلة الكلمات، والمقارنة تحت بتاخد اللي بمسافات
-    if _text_parse_complete(old) and not any(
-            _looks_glued(old.get(k)) for k in ("insured", "make", "model")):
+    # v141: قراية العناوين الكاملة هي الأساس زي v134 (كانت نضيفة) — قراية
+    # الأماكن ما تستبدلهاش عشان الاسم لازق، لأنها بتقطّع الاسم الطويل
+    # وترمي باقيه في الماركة. بناخد منها المسافات بس لو الحروف هي هي.
+    if _text_parse_complete(old):
+        if any(_looks_glued(old.get(k)) for k in ("insured", "make", "model")):
+            _vars = []
+            try:
+                _bb, _lines, _dbg = parse_receipt_bbox(path, txt)
+                if _bb:
+                    _vars.append(_clean_receipt_fields(_bb))
+                if _lines:
+                    _vars.append(_clean_receipt_fields(parse_receipt_by_type(_lines, txt)))
+            except Exception as e:
+                log_exception(f"parse_bbox:{os.path.basename(path)}", e)
+            _deep = None
+            for _k in ("insured", "make", "model"):
+                if _looks_glued(old.get(_k)):
+                    if _deep is None:
+                        _deep = _pdf_spaced_candidates(path)
+                    old[_k] = _spaced_variant(old.get(_k),
+                                              [v.get(_k) for v in _vars] + _deep)
+                    if _looks_glued(old.get(_k)):
+                        old[_k] = _space_glued(old.get(_k))
         return old
     bb, bb_lines, dbg = None, [], {}
     try:
@@ -8208,18 +8250,34 @@ def parse_receipt(path, txt):
     except Exception as e:
         log_exception(f"parse_variants:{os.path.basename(path)}", e)
 
-    chosen, method = None, None
+    # v141: الدمج حقل حقل — قراية العناوين أساس، وباقي القرايات تملأ الفاضي
+    # أو الغلط بس، ومفيش حقل سليم بيتستبدل بقراية تانية.
+    def _field_sane(k, v):
+        v = str(v or "").strip()
+        if v in ("", "-"):
+            return False
+        if k in ("chassis", "motor"):
+            return not _AR_LETTER_RE.search(v) and bool(re.search(r"\d", v))
+        if k == "insured":
+            return bool(_AR_LETTER_RE.search(v)) and not re.search(r"[A-Za-z][A-Za-z0-9]{5,}", v)
+        if k == "make":
+            return not (len(v.split()) >= 3 and _AR_LETTER_RE.search(v))
+        return True
+    chosen = dict(old)
+    method = "text-merged"
     for name, f in cands:
-        if _receipt_ok(f):
-            chosen, method = f, name
-            break
-    if chosen is None and cands:
-        # أعلى نقط تكسب، وعند التعادل ترتيب القايمة (أماكن ثم نص) زي ما كان
-        method, chosen = max(enumerate(cands),
-                             key=lambda kv: (_receipt_score(kv[1][1]), -kv[0]))[1]
-        method = method + "-unverified"
-    if chosen is None:
-        chosen, method = old, "text-unverified"
+        if f is old:
+            continue
+        for k in ("plate", "insured", "chassis", "motor", "make", "model", "period"):
+            if not _field_sane(k, chosen.get(k)) and _field_sane(k, f.get(k)):
+                chosen[k] = f[k]
+    if not _receipt_ok(chosen) and cands:
+        _best = max(cands, key=lambda kv: _receipt_score(kv[1]))[1]
+        if _receipt_score(_best) > _receipt_score(chosen):
+            for k in ("plate", "insured", "chassis", "motor", "make", "model", "period"):
+                if not _field_sane(k, chosen.get(k)) and _field_sane(k, _best.get(k)):
+                    chosen[k] = _best[k]
+        method = "text-merged-unverified"
 
     # v138: نفس الحروف بمسافات أكتر من أي قراية تكسب (اسم/ماركة/موديل)
     # v140: ولو كل القرايات لازقة، مصادر أعمق (أجزاء PDF و-raw) قبل ما نسيبه لازق
@@ -8464,8 +8522,8 @@ def read_pdf_record(path, manual_map):
         _cache_put(_PARSE_CACHE, key, None)
         return None
     f = parse_receipt(path, txt)
-    if _looks_glued(f.get("insured")):
-        # v140: الاسم لسه لازق بعد كل قرايات PDF — اسم صف البوابة/قراءة الدفع
+    if _looks_glued(f.get("insured")) or str(f.get("insured") or "-") in ("", "-"):
+        # v140/v141: الاسم لازق أو فاضي بعد كل قرايات PDF — اسم صف البوابة/قراءة الدفع
         # لنفس العربية بنفس الحروف بالظبط يكسب (مسافات بس، مفيش تخمين)
         try:
             f["insured"] = _spaced_name_from_sources(f)
@@ -9086,7 +9144,7 @@ def _spaced_name_from_sources(f):
     قراءة الدفع لنفس العربية (شاسيه+موتور، أو واحد منهم + لوحة)، بس لو
     الحروف هي هي بالظبط. غير كده الاسم زي ما هو — مفيش تخمين."""
     name = str((f or {}).get("insured") or "-")
-    if not _looks_glued(name):
+    if name not in ("", "-") and not _looks_glued(name):
         return name
     cands = []
     _txn_load()
@@ -9118,6 +9176,9 @@ def _spaced_name_from_sources(f):
                     cands.append(str(r["name"]))
     except Exception as e:
         _log_silent("spaced_name_pay", e)
+    if name in ("", "-"):
+        _uniq = [c for c in dict.fromkeys(cands) if str(c).strip() not in ("", "-")]
+        return _uniq[0] if len(_uniq) == 1 else name
     return _spaced_variant(name, cands)
 
 def _capture_txn_no_claim(rec):
