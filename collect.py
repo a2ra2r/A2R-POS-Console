@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v142"  # v140: لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v143"  # v140: لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -215,7 +215,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v142"
+APP_VERSION = "v143"
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -962,7 +962,7 @@ MANUAL_NAME_RE = re.compile(r"^[_]?\d+(?:\.\d{2})?_\d{6}(?:_v(\d+))?\.pdf$", re.
 # من v110 لحد الحالي. ملف يدوي من إصدار بره القايمة (أو من غير رقم إصدار) من بكره
 # وطالع ما يتحسبش في الإجمالي ويظهر بتنبيه، من غير ما يتمسح. اللي قبل النهارده زي ما هو
 # عشان شغل الأيام اللي فاتت ما يتغيّرش. كل إصدار جديد يزوّد رقمه هنا.
-MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 143))  # v142: شامل لحد v142
+MANUAL_ACCEPTED_VERSIONS = tuple(range(110, 144))  # v143: شامل لحد v143
 MANUAL_VERSION_GATE_FROM = datetime.date(2026, 12, 18)   # من بكره: يدوي النهارده اللي اتعمل قبل التحديث ما يقعش من الإجمالي
 
 def manual_file_version(fname):
@@ -8261,9 +8261,28 @@ def parse_receipt(path, txt):
         if k == "insured":
             return bool(_AR_LETTER_RE.search(v)) and not re.search(r"[A-Za-z][A-Za-z0-9]{5,}", v)
         if k == "make":
+            # v143: ماركة شكلها رقم شاسيه/موتور أو كلام اسم طويل = مزحلقة مش ماركة
+            if _looks_like_id(v) and len(re.sub(r"\s+", "", v)) >= 5:
+                return False
             return not (len(v.split()) >= 3 and _AR_LETTER_RE.search(v))
+        if k == "model":
+            return not (_looks_like_id(v) and len(re.sub(r"\s+", "", v)) >= 10)
         return True
     chosen = dict(old)
+    # v143: لو قراية العناوين مش سليمة (شاسيه=موتور أو ماركة مزحلقة) وفيه
+    # قراية تانية سليمة كلها، ناخد حقول العربية منها كمجموعة واحدة بدل دمج
+    # حقل حقل يصنع سجل مزحلق من أول الماركة. اللوحة/المبلغ/الوحدة/المدة
+    # والوقت يفضلوا من قراية العناوين، وقاعدة v142 (مفيش ملء من البوابة
+    # للعادي) زي ما هي لأن كل ده من ملف الإيصال نفسه.
+    if not _receipt_ok(chosen):
+        _ok_cands = [f for _n, f in cands if f is not old and _receipt_ok(f)]
+        if _ok_cands:
+            _best_ok = max(_ok_cands, key=_receipt_score)
+            if _receipt_score(_best_ok) >= _receipt_score(chosen):
+                for _k in ("insured", "chassis", "motor", "make", "model"):
+                    if _field_sane(_k, _best_ok.get(_k)):
+                        chosen[_k] = _best_ok[_k]
+                method = "candidate-set"
     method = "text-merged"
     for name, f in cands:
         if f is old:
