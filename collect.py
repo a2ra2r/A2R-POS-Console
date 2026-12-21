@@ -18981,6 +18981,19 @@ class _ActivityFilter(QObject):
 
     def eventFilter(self, obj, ev):
         t = ev.type()
+        if t == QEvent.MouseButtonPress:
+            # v146: دوسة بره قايمة الإشعارات تقفلها (الجرس نفسه بيفتح ويقفل)
+            try:
+                pop = getattr(self.app_win, "_notify_pop", None)
+                if pop is not None and pop.isVisible():
+                    gp = ev.globalPosition().toPoint()
+                    bell = getattr(self.app_win, "btn_notify", None)
+                    in_pop = pop.rect().contains(pop.mapFromGlobal(gp))
+                    in_bell = bell is not None and bell.rect().contains(bell.mapFromGlobal(gp))
+                    if not in_pop and not in_bell:
+                        self.app_win._close_notifications()
+            except Exception as e:
+                _log_silent("notify_outside_close", e)
         if t in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel, QEvent.MouseMove):
             now = time.monotonic()
             if t != QEvent.MouseMove or now - self._last > 0.5:
@@ -22572,18 +22585,20 @@ class MainWindow(QWidget, core.ConsoleLogic):
         كروت بنفس ألوان وشكل البرنامج. عرض بس: مفيش إشعار جديد بيطلع من
         هنا ومفيش تنبيه ملغي بيرجع."""
         from PySide6.QtWidgets import QScrollArea
-        win = Window(self, title=T2("🔔 إشعارات البرنامج", "🔔 Program notifications"), resizable=True)
-        # v146: قائمة منسدلة بزوايا دائرية بألوان التطبيق، بتتفتح تحت زرار 🔔
-        # وبتتقفل بدوسة براها (Popup) أو زرار «قفل» أو Esc.
-        win.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
-        win.setAttribute(Qt.WA_TranslucentBackground, True)
+        # v146: الجرس يفتح ويقفل — لو مفتوحة، الدوسة تقفلها وخلاص
+        if getattr(self, "_notify_pop", None) is not None and self._notify_pop.isVisible():
+            self._close_notifications()
+            return
+        # قائمة منسدلة صغيرة جوه نافذة البرنامج نفسها (مش نافذة لوحدها بره)،
+        # زوايا دائرية باينة بألوان التطبيق، وبتتقفل بالجرس أو دوسة براها.
         _p = ThemeState.p()
-        pop = Card(win, name="NotifyPop")
+        pop = Card(self, name="NotifyPop")
+        pop.setAttribute(Qt.WA_StyledBackground, True)
         pop.setStyleSheet(f"QFrame#NotifyPop {{ background: {_p['solid']}; "
-                          f"border: 1px solid {_p['edge']}; border-radius: 16px; }}")
-        _outer = QVBoxLayout(win); _outer.setContentsMargins(0, 0, 0, 0)
-        _outer.addWidget(pop)
-        lay = QVBoxLayout(pop); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
+                          f"border: 1px solid {_p['edge']}; border-radius: 18px; }}")
+        self._notify_pop = pop
+        pop.destroyed.connect(lambda *_: setattr(self, "_notify_pop", None))
+        lay = QVBoxLayout(pop); lay.setContentsMargins(12, 10, 12, 12); lay.setSpacing(7)
         rows = notify_log_list()
         lay.addLayout(hbox(Label(T2("🔔 إشعارات البرنامج", "🔔 Program notifications"),
                                  size=11, color_key="acc"),
@@ -22593,7 +22608,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                                  size=8.6, bold=False, color_key="muted")))
         sa = QScrollArea(); sa.setFrameShape(QFrame.NoFrame); sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sa.setMinimumSize(480, 360)
+        sa.setMinimumSize(0, 0)
         inner = QWidget(); il = QVBoxLayout(inner)
         il.setContentsMargins(2, 2, 2, 2); il.setSpacing(7)
         sa.setObjectName("a2rNotifySa"); sa.viewport().setObjectName("a2rNotifyVp")
@@ -22625,20 +22640,31 @@ class MainWindow(QWidget, core.ConsoleLogic):
         il.addStretch(1)
         sa.setWidget(inner)
         lay.addWidget(sa, 1)
-        lay.addLayout(hbox(None, Button(T2("قفل", "Close"), command=win.destroy,
-                                        role="primary"), spacing=6))
-        win.resize(540, 520)
+        # حجم أصغر ومحصور جوه نافذة البرنامج تحت الجرس
+        w = max(280, min(400, self.width() - 24))
+        h = max(240, min(440, self.height() - 90))
+        pop.resize(w, h)
         try:
             b = self.btn_notify
-            gp = b.mapToGlobal(b.rect().bottomLeft())
-            scr = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
-            x = min(max(gp.x() - win.width() + b.width(), scr.left() + 4),
-                    scr.right() - win.width() - 4)
-            y = min(gp.y() + 6, scr.bottom() - win.height() - 4)
-            win.move(int(x), int(max(y, scr.top() + 4)))
+            bp = b.mapTo(self, b.rect().bottomLeft())
+            x = min(max(bp.x() - w + b.width(), 8), max(8, self.width() - w - 8))
+            y = bp.y() + 6
+            if y + h > self.height() - 8:
+                y = max(8, self.height() - h - 8)
+            pop.move(int(x), int(y))
         except Exception as _e:
             _log_silent("notify_pop_pos", _e)
-        win.show(); win.raise_(); win.activateWindow()
+            pop.move(8, 60)
+        pop.show(); pop.raise_()
+
+    def _close_notifications(self):
+        pop = getattr(self, "_notify_pop", None)
+        self._notify_pop = None
+        if pop is not None:
+            try:
+                pop.hide(); pop.deleteLater()
+            except RuntimeError:
+                pass
 
     # ---------- v113d: تنبيه «دفع» من غير إيصال ----------
     def _pay_alert_setup(self):
