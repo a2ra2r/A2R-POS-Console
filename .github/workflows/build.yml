@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -78,8 +78,17 @@ jobs:
         run: |
           Copy-Item "dist/A2R POS Console.exe" "dist/$env:EXE_NAME"
 
-      # فرع المشرف المنفصل: Artifact بس، من غير Release عشان ما يزاحمش نسخة الموظفين (Latest)
-      - uses: actions/upload-artifact@v4
+      # فرع المشرف المنفصل: Release ثابت بتاج خاص بالمشرف، ما بيتمسحش لما إصدار جديد ينزل،
+      # وmake_latest=false عشان ما يبقاش Latest وما يزاحمش نسخة الموظفين.
+      - name: Publish supervisor release
+        uses: softprops/action-gh-release@v2
         with:
-          name: A2R SYSTEM ${{ env.APP_VERSION }} supervisor-cards
-          path: dist/${{ env.EXE_NAME }}
+          tag_name: supervisor-${{ env.APP_VERSION }}
+          name: A2R SYSTEM ${{ env.APP_VERSION }} — نسخة المشرف (فحص الكروت)
+          body: |
+            نسخة المشرف من فرع supervisor-cards: فحص الكروت + سحب الإكسل والفحص.
+            دي مش نسخة الموظفين، وفضلت موجودة في الريليز حتى بعد نزول إصدارات أحدث.
+          prerelease: false
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: dist/${{ env.EXE_NAME }}
