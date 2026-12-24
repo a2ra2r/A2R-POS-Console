@@ -36,6 +36,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install pyside6-essentials==6.12.0 pillow==13.0.0 reportlab==5.1.0 arabic-reshaper==3.1.0 python-bidi==0.6.12 openpyxl==3.1.5 pypdf==7.0.0 pypdfium2 rapidocr-onnxruntime pyinstaller==6.22.3
 
+      # Tesseract مدمج جوه البرنامج: الكود بيدوّر على tesseract.exe في BUNDLE_DIR
+      # (_MEIPASS) الأول، فمش محتاج تسطيب على جهاز المشرف. بننسخ الحد الأدنى بس:
+      # الـexe ومكتباته وبيانات الإنجليزي وملف إعداد tsv اللي الكود بيستخدمه.
+      - name: Bundle Tesseract OCR
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/tesseract-ocr/tesseract/releases/download/5.5.6/tesseract-ocr-w64-setup-5.5.6.20261219.exe'
+          $sha = '094084a2c183be3b2d834ae5e15a942ebb85695ea164b1364e50d650c931d7e8'
+          Invoke-WebRequest $url -OutFile tesseract-setup.exe
+          $got = (Get-FileHash tesseract-setup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $sha) { Write-Error "Tesseract installer SHA256 mismatch: $got"; exit 1 }
+          $p = Start-Process .\tesseract-setup.exe -ArgumentList '/S','/D=C:\tesseract-bundle' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Tesseract silent install failed: $($p.ExitCode)"; exit 1 }
+          $src = 'C:\tesseract-bundle'
+          foreach ($f in 'tesseract.exe','tessdata\eng.traineddata','tessdata\configs\tsv') {
+            if (-not (Test-Path "$src\$f")) { Write-Error "Missing Tesseract file: $f"; exit 1 }
+          }
+          New-Item -ItemType Directory -Force tesseract-bundle\tessdata\configs | Out-Null
+          Copy-Item "$src\tesseract.exe" tesseract-bundle\
+          Copy-Item "$src\*.dll" tesseract-bundle\
+          Copy-Item "$src\tessdata\eng.traineddata" tesseract-bundle\tessdata\
+          Copy-Item "$src\tessdata\configs\tsv" tesseract-bundle\tessdata\configs\
+          & .\tesseract-bundle\tesseract.exe --version
+          python -c "from PIL import Image,ImageDraw,ImageFont; im=Image.new('RGB',(700,140),'white'); ImageDraw.Draw(im).text((20,40),'AMOUNT 123.45',fill='black',font=ImageFont.load_default(size=48)); im.save('tess-smoke.png')"
+          $out = & .\tesseract-bundle\tesseract.exe tess-smoke.png stdout --psm 6 -l eng tsv
+          if (($out -join "`n") -notmatch '123') { Write-Error "Bundled Tesseract smoke OCR failed"; $out; exit 1 }
+          $mb = [math]::Round((Get-ChildItem tesseract-bundle -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          Write-Host "Bundled Tesseract OK ($mb MB before compression)"
+
       - name: Check files
         shell: pwsh
         run: |
@@ -69,6 +98,9 @@ jobs:
             '--exclude-module','customtkinter'
           )
           if (Test-Path 'SumatraPDF.exe') { $pyArgs += @('--add-binary','SumatraPDF.exe;.') }
+          foreach ($f in Get-ChildItem 'tesseract-bundle' -File) { $pyArgs += @('--add-binary', "$($f.FullName);.") }
+          $pyArgs += @('--add-data','tesseract-bundle\tessdata\eng.traineddata;tessdata')
+          $pyArgs += @('--add-data','tesseract-bundle\tessdata\configs\tsv;tessdata\configs')
           $pyArgs += 'collect.py'
           python -m PyInstaller @pyArgs
           if (-not (Test-Path "dist/A2R POS Console.exe")) { Write-Error "Build failed"; exit 1 }
@@ -87,6 +119,7 @@ jobs:
           name: A2R SYSTEM ${{ env.APP_VERSION }} — نسخة المشرف (فحص الكروت)
           body: |
             نسخة المشرف من فرع supervisor-cards: فحص الكروت + سحب الإكسل والفحص.
+            محرك Tesseract مدمج جوه البرنامج، مش محتاج تسطيب على جهاز المشرف.
             دي مش نسخة الموظفين، وفضلت موجودة في الريليز حتى بعد نزول إصدارات أحدث.
           prerelease: false
           make_latest: false
