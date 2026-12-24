@@ -60,7 +60,8 @@ jobs:
           Copy-Item "$src\tessdata\configs\tsv" tesseract-bundle\tessdata\configs\
           & .\tesseract-bundle\tesseract.exe --version
           python -c "from PIL import Image,ImageDraw,ImageFont; im=Image.new('RGB',(700,140),'white'); ImageDraw.Draw(im).text((20,40),'AMOUNT 123.45',fill='black',font=ImageFont.load_default(size=48)); im.save('tess-smoke.png')"
-          $out = & .\tesseract-bundle\tesseract.exe tess-smoke.png stdout --psm 6 -l eng tsv
+          $env:TESSDATA_PREFIX = 'C:\nonexistent-tessdata'
+          $out = & .\tesseract-bundle\tesseract.exe tess-smoke.png stdout --psm 6 -l eng --tessdata-dir .\tesseract-bundle\tessdata tsv
           if (($out -join "`n") -notmatch '123') { Write-Error "Bundled Tesseract smoke OCR failed"; $out; exit 1 }
           $mb = [math]::Round((Get-ChildItem tesseract-bundle -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
           Write-Host "Bundled Tesseract OK ($mb MB before compression)"
@@ -112,10 +113,12 @@ jobs:
 
       # فرع المشرف المنفصل: Release ثابت بتاج خاص بالمشرف، ما بيتمسحش لما إصدار جديد ينزل،
       # وmake_latest=false عشان ما يبقاش Latest وما يزاحمش نسخة الموظفين.
+      # target_commitish على كوميت البناء نفسه عشان التاج يرتبط بفرع supervisor-cards مش بالفرع الافتراضي.
       - name: Publish supervisor release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: supervisor-${{ env.APP_VERSION }}
+          target_commitish: ${{ github.sha }}
           name: A2R SYSTEM ${{ env.APP_VERSION }} — نسخة المشرف (فحص الكروت)
           body: |
             نسخة المشرف من فرع supervisor-cards: فحص الكروت + سحب الإكسل والفحص.
