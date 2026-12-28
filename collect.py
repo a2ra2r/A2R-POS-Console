@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v218"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
+APP_VERSION = "v220"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -30615,15 +30615,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         b_yest = Button(T2(f"أمس ({yest.isoformat()})", f"Yesterday ({yest.isoformat()})"))
         lay.addLayout(hbox(b_today, b_yest, spacing=8))
 
-        # تحديد تاريخ زي وضع المشرف، بس آخر 7 أيام: النهارده و6 أيام قديمة
-        cb_d = Combo(values=[f"{d:02d}" for d in range(1, 32)], center=True)
-        cb_m = Combo(values=[f"{m:02d}" for m in range(1, 13)], center=True)
-        cb_y = Combo(values=[str(y) for y in range(today.year - 1, today.year + 2)], center=True)
-        for c, w in ((cb_d, 46), (cb_m, 46), (cb_y, 58)):
-            c.setFixedWidth(w)
-            c.setLayoutDirection(Qt.LeftToRight)
-        lay.addLayout(hbox(Label(T2("أو حدّد تاريخ:", "Or pick a date:"), size=8.3, color_key="muted"),
-                           cb_d, cb_m, cb_y, None, spacing=5))
+        # اختيار تاريخ يفتح قائمة باقي الأيام: آخر 7 أيام بس
+        b_pick_date = Button(T2("اختيار تاريخ ▾", "Pick a date ▾"))
+        lay.addWidget(b_pick_date)
 
         lbl_dest = Label("", size=8.0, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True)
         lay.addWidget(lbl_dest)
@@ -30662,6 +30656,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         b_full_stop = Button(T2("إيقاف — اقفل الـ USB", "Stop — lock USB"), role="danger", big=True)
         fl.addLayout(hbox(b_full_open, b_full_stop, spacing=8))
         lay.addWidget(box_full)
+        full_revealed = {"v": False}
+        for _w in (lbl_full_info, e_full, lbl_full_msg):
+            _w.setVisible(False)
 
         def _full_info_refresh():
             info = otp_info(); pcid = info.get("pcid") or "—"
@@ -30678,6 +30675,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
             st = self._usb_state_obj()
             lbl_full_state.configure(text=usb_status_text(st))
             b_full_stop.setVisible(st.is_openish or st.state == "error")
+            for _w in (lbl_full_info, e_full, lbl_full_msg):
+                _w.setVisible(full_revealed["v"])
             _busy = self._usb_auto_is_running() or st.state in ("opening", "locking")
             b_full_open.configure(state="disabled" if _busy else "normal")
             b_full_stop.configure(state="disabled" if self._usb_auto_is_running() else "normal")
@@ -30686,6 +30685,13 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         def _full_open(event=None):
             if self._usb_auto_is_running():
+                return
+            if not full_revealed["v"]:
+                # كود/باسورد المشرف يظهر بس لما يدوس فتح الـ USB
+                full_revealed["v"] = True
+                _full_info_refresh(); _full_hook()
+                try: e_full.setFocus()
+                except Exception: pass
                 return
             lbl_full_msg.set_color_key("muted"); lbl_full_msg.configure(text=T2("جاري الفتح…", "Opening…"))
             b_full_open.configure(state="disabled")
@@ -30704,6 +30710,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if win.winfo_exists():
                     lbl_full_msg.set_color_key("good" if ok else "bad"); lbl_full_msg.configure(text=m); _full_hook()
                 if ok:
+                    full_revealed["v"] = False; e_full.delete(0, "end"); _full_hook()
                     quiet_toast(T2("نقل ملفات USB", "USB file transfer"), m, 6000)
                 else:
                     messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"), m, parent=win if win.winfo_exists() else parent)
@@ -30734,11 +30741,6 @@ class MainWindow(QWidget, core.ConsoleLogic):
             lbl_dest.configure(text=T2(f"الحفظ في: أرشيف {sel_date['v']}{bak_note}",
                                        f"Save to: archive {sel_date['v']}{bak_note}"))
 
-        def _sync_combos():
-            o = _sel_obj()
-            if o:
-                cb_d.set(f"{o.day:02d}"); cb_m.set(f"{o.month:02d}"); cb_y.set(str(o.year))
-
         def _fresh_dates():
             t_ = datetime.date.today()
             b_today.configure(text=T2(f"اليوم ({t_.isoformat()})", f"Today ({t_.isoformat()})"))
@@ -30748,17 +30750,16 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 sel_date["v"] = t_.isoformat()
             elif sel_date["kind"] == "yesterday":
                 sel_date["v"] = (t_ - datetime.timedelta(days=1)).isoformat()
-            _sync_combos()
 
         def _pick(kind):
             sel_date["kind"] = kind
             _fresh_dates()
             _refresh_sel()
 
-        def _pick_date(*_a):
-            try:
-                o = datetime.date(int(cb_y.get()), int(cb_m.get()), int(cb_d.get()))
-            except Exception:
+        def _pick_date(o=None):
+            if o is None:
+                o = _sel_obj()
+            if o is None:
                 msg.set_color_key("bad"); msg.configure(text=T2("التاريخ المختار مش صحيح", "Invalid date")); return False
             t_ = datetime.date.today()
             if o > t_ or o < t_ - datetime.timedelta(days=6):
@@ -30772,12 +30773,32 @@ class MainWindow(QWidget, core.ConsoleLogic):
             _refresh_sel()
             return True
 
+        def _open_date_list():
+            if self._usb_auto_is_running():
+                return
+            t_ = datetime.date.today()
+            names_ar = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+            names_en = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            dw = Window(win, title=T2("اختيار تاريخ", "Pick a date"))
+            dl = QVBoxLayout(dw); dl.setContentsMargins(14, 12, 14, 12); dl.setSpacing(7)
+            dl.addWidget(Label(T2("اختار يوم من آخر 7 أيام", "Pick a day from the last 7 days"),
+                               size=9, color_key="acc", align=Qt.AlignCenter))
+            for back in range(7):
+                o = t_ - datetime.timedelta(days=back)
+                tag = T2("النهارده", "Today") if back == 0 else T2("أمس", "Yesterday") if back == 1 else T2(f"من {back} أيام", f"{back} days ago")
+                txt = T2(f"{tag} — {names_ar[o.weekday()]} {o.isoformat()}",
+                         f"{tag} — {names_en[o.weekday()]} {o.isoformat()}")
+                b = Button(txt, role="primary" if o.isoformat() == sel_date["v"] else "soft", big=True)
+                b.configure(command=lambda o=o: (_pick_date(o), dw.destroy()))
+                dl.addWidget(b)
+            dl.addWidget(Button(T2("إغلاق", "Close"), command=dw.destroy))
+            dw.show_centered(win, 360, 470)
+
         def _set_busy(busy):
             b_go.configure(state="disabled" if busy else "normal")
             b_today.configure(state="disabled" if busy else "normal")
             b_yest.configure(state="disabled" if busy else "normal")
-            for c in (cb_d, cb_m, cb_y):
-                c.configure(state="disabled" if busy else "normal")
+            b_pick_date.configure(state="disabled" if busy else "normal")
             b_stop.setVisible(busy)
             _full_hook()
 
@@ -30822,9 +30843,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         b_today.configure(command=lambda: _pick("today"))
         b_yest.configure(command=lambda: _pick("yesterday"))
-        for c in (cb_d, cb_m, cb_y):
-            c.configure(command=_pick_date)
-            c.bind("<Return>", _pick_date)
+        b_pick_date.configure(command=_open_date_list)
         b_go.configure(command=_start)
         b_stop.configure(command=self._usb_auto_cancel)
         _fresh_dates(); _refresh_sel(); _full_hook(); self._usb_status_async()
@@ -30845,7 +30864,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     msg.set_color_key("good" if res.get("ok") else ("warn" if res.get("code") == 5 else "bad"))
                     msg.configure(text=res.get("msg") or "")
             self._usb_auto_attach(_att_status, _att_prog, _att_done)
-        win.show_centered(parent, 460, 620)
+        win.show_centered(parent, 460, 560)
 
     def _usb_sup_dialog(self, parent):
         today = datetime.date.today()
