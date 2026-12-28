@@ -53,11 +53,12 @@ jobs:
             if ($got -ne $f.Sha) { Write-Error "Model SHA256 mismatch $($f.Name): $got"; exit 1 }
             Write-Host "$($f.Name) OK ($([math]::Round((Get-Item "ocr-models\$($f.Name)").Length / 1MB, 1)) MB)"
           }
-          # شيل موديلات small الافتراضية من الحزمة قبل الدمج عشان الحجم:
-          # الكود بيستخدم medium المدمج صراحة، وcls الصغير يفضل زي ما هو
-          python -c "import rapidocr,os,glob; d=os.path.join(os.path.dirname(rapidocr.__file__),'models'); [os.remove(f) for f in glob.glob(os.path.join(d,'PP-OCRv6_*_small.onnx'))]; print('small models removed')"
+          # موديلات small لازم تفضل في الحزمة: قراءة الأعمدة الأولى بيها،
+          # والكود بيفتحها بمسار صريح من الحزمة فمفيش تنزيل وقت التشغيل
+          python -c "import rapidocr,os; d=os.path.join(os.path.dirname(rapidocr.__file__),'models'); fs=['PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx']; assert all(os.path.isfile(os.path.join(d,f)) for f in fs), 'PP-OCRv6 small models missing from bundle'; print('small models bundled', [(f, round(os.path.getsize(os.path.join(d,f))/1048576,1)) for f in fs])"
           python -c "from PIL import Image,ImageDraw,ImageFont; im=Image.new('RGB',(900,220),'white'); d=ImageDraw.Draw(im); d.text((30,30),'VISA SALE',fill='black',font=ImageFont.load_default(size=54)); d.text((30,110),'AMOUNT 123.45 EGP',fill='black',font=ImageFont.load_default(size=54)); im.save('ocr-smoke.png')"
           python -c "from rapidocr import RapidOCR; from rapidocr.utils.typings import ModelType,OCRVersion; e=RapidOCR(params={'Global.log_level':'error','Det.model_type':ModelType.MEDIUM,'Det.ocr_version':OCRVersion.PPOCRV6,'Det.model_path':'ocr-models/PP-OCRv6_det_medium.onnx','Rec.model_type':ModelType.MEDIUM,'Rec.ocr_version':OCRVersion.PPOCRV6,'Rec.model_path':'ocr-models/PP-OCRv6_rec_medium.onnx'}); r=e('ocr-smoke.png'); print(r.txts); assert r.txts and any('123' in t for t in r.txts), 'PP-OCRv6 medium smoke OCR failed'"
+          python -c "import rapidocr,os; from rapidocr import RapidOCR; from rapidocr.utils.typings import ModelType,OCRVersion; d=os.path.join(os.path.dirname(rapidocr.__file__),'models'); e=RapidOCR(params={'Global.log_level':'error','Det.model_type':ModelType.SMALL,'Det.ocr_version':OCRVersion.PPOCRV6,'Det.model_path':os.path.join(d,'PP-OCRv6_det_small.onnx'),'Rec.model_type':ModelType.SMALL,'Rec.ocr_version':OCRVersion.PPOCRV6,'Rec.model_path':os.path.join(d,'PP-OCRv6_rec_small.onnx')}); r=e('ocr-smoke.png'); print(r.txts); assert r.txts and any('123' in t for t in r.txts), 'PP-OCRv6 small smoke OCR failed'"
 
       # Tesseract مدمج جوه البرنامج: الكود بيدوّر على tesseract.exe في BUNDLE_DIR
       # (_MEIPASS) الأول، فمش محتاج تسطيب على جهاز المشرف. بننسخ الحد الأدنى بس:
@@ -149,7 +150,7 @@ jobs:
           name: A2R SYSTEM ${{ env.APP_VERSION }} — نسخة المشرف (فحص الكروت)
           body: |
             نسخة المشرف من فرع supervisor-cards: فحص الكروت + سحب الإكسل والفحص.
-            أقوى قراءة محلية PP-OCRv6 medium مدمجة جوه البرنامج (من غير سحابة، ومفيش صورة بتطلع بره الجهاز) + Tesseract للتصويت.
+            أقوى قراءة محلية PP-OCRv6 small للأعمدة وmedium للناقص والمراجعة، مدمجة جوه البرنامج (من غير سحابة، ومفيش صورة بتطلع بره الجهاز) + Tesseract للتصويت.
             بيانات A2R الداخلية والبصمة والجودة وإحصائية الكروت المكررة المصنفة بالوحدة والجهاز زي POS2.
             حجم البرنامج: ${{ env.EXE_MB }} MB.
             دي مش نسخة الموظفين، وفضلت موجودة في الريليز حتى بعد نزول إصدارات أحدث.
