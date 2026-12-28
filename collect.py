@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v217"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v221"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -34026,7 +34026,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if self.is_supervisor:
                     b.setToolTip(T2("نقل ملفات A2R / USB — ", "A2R / USB transfer — ") + usb_status_text(st))
                 else:
-                    b.setToolTip(T2("نقل ملفات اليوم / أمس", "Transfer today / yesterday"))
+                    b.setToolTip(T2("نقل ملفات آخر 7 أيام / فتح الـ USB كله", "Transfer last 7 days / open full USB"))
         except Exception as _e:
             _log_silent("usb_refresh_tip", _e)
         hooks = getattr(self, "_usb_ui_hooks", None)
@@ -34097,9 +34097,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
         threading.Thread(target=_work, daemon=True, name="usb-status").start()
 
     def _usb_do_open(self, parent, code_text, on_result):
-        """فتح الـ USB: فحوصات الأول (من غير حرق كود)، بعدين حرق كود النقل
-        فورًا، بعدين BEGIN. code_text=None يعني جلسة مشرف (من غير كود ولا
-        باسورد تاني). on_result(ok, msg) على الخيط الرئيسي."""
+        """فتح الـ USB كله: فحوصات الأول (من غير حرق كود). code_text=None يعني
+        جلسة مشرف (من غير كود ولا باسورد تاني)؛ غير كده نفس الخانة تقبل
+        باسورد المشرف (من غير حرق كود ومن غير دخول وضع المشرف) أو كود نقل
+        لمرة واحدة زي الأول (يتحرق فورًا قبل BEGIN). on_result(ok, msg)
+        على الخيط الرئيسي."""
         st = self._usb_state_obj()
         supervisor = code_text is None
         def _done(ok, msg):
@@ -34114,7 +34116,12 @@ class MainWindow(QWidget, core.ConsoleLogic):
             st.apply_status(r); self._usb_refresh_main()
             state = str(r.get("state") or "").upper()
             if state == "OPEN":
-                _done(True, T2("الـ USB مفتوح أصلًا", "USB is already open")); return
+                if supervisor or (sup_lock_remaining() <= 0 and is_supervisor_password(code_text or "")):
+                    if not supervisor:
+                        sup_register_success()
+                    _done(True, T2("الـ USB مفتوح أصلًا", "USB is already open")); return
+                # الكود ما يتحرقش والـ USB مفتوح أصلًا
+                _done(False, T2("الـ USB مفتوح أصلًا — الكود ما اتحرقش", "USB is already open — the code was not spent")); return
             if r.get("lockEnabled") == "0" or state == "DISABLED":
                 _done(False, usb_err_text("LOCK_DISABLED")); return
             if state in ("OPENING", "LOCKING"):
@@ -34123,12 +34130,30 @@ class MainWindow(QWidget, core.ConsoleLogic):
             if supervisor and not self.is_supervisor:
                 _done(False, T2("وضع المشرف خلص — ادخل تاني", "Supervisor session ended — log in again")); return
             if not supervisor:
-                ok, key, msg = transfer_code_redeem(code_text)
-                if not ok:
-                    _done(False, msg); return
-                spent = otp_fmt(key)
-                try: logging.warning("[usb] transfer code used: %s", spent)
-                except Exception: pass
+                val = str(code_text or "").strip()
+                if not val:
+                    _done(False, T2("اكتب باسورد المشرف أو كود النقل", "Type the supervisor password or a transfer code")); return
+                if sup_lock_remaining() <= 0 and is_supervisor_password(val):
+                    sup_register_success()
+                    try: logging.warning("[usb] full USB opened with supervisor password")
+                    except Exception: pass
+                else:
+                    _clean = _otp_clean(val)
+                    _code = _clean[2:] if len(_clean) == _OTP6_LEN + 2 and _clean[:2].isdigit() else _clean
+                    if len(_code) == _OTP6_LEN and otp_mixed_ok(_code):
+                        ok, key, msg = transfer_code_redeem(val)
+                        if not ok:
+                            _done(False, msg); return
+                        spent = otp_fmt(key)
+                        try: logging.warning("[usb] transfer code used: %s", spent)
+                        except Exception: pass
+                    elif sup_lock_remaining() > 0:
+                        _left = sup_lock_remaining()
+                        _done(False, T2(f"محاولات باسورد غلط كتير — استنى {(_left + 59) // 60} دقيقة أو استخدم كود نقل",
+                                        f"Too many wrong passwords — wait {(_left + 59) // 60} min or use a transfer code")); return
+                    else:
+                        sup_register_fail()
+                        _done(False, T2("باسورد المشرف أو كود النقل غلط", "Wrong supervisor password or transfer code")); return
             st.begin_started(); self._usb_refresh_main()
             try:
                 r = usb_parse_reply(usb_pipe_cmd("BEGIN", timeout=120))
@@ -34542,7 +34567,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
     def open_usb_transfer(self, parent=None):
         """دوسة أيقونة الفلاشة: مشرف = نقل أي يوم + فتح/قفل USB الكامل؛
-        مستخدم عادي = نقل ملفات اليوم أو أمس فقط (بدون أي أزرار قفل/فتح)."""
+        مستخدم عادي = نقل أي يوم من آخر 7 أيام + فتح الـ USB كله بباسورد
+        المشرف أو كود نقل لمرة واحدة، كله في نفس النافذة."""
         if self.is_supervisor:
             self._usb_sup_dialog(parent or self)
         else:
@@ -34557,9 +34583,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         win = Window(parent, title=T2("نقل ملفات A2R", "A2R file transfer"))
         lay = QVBoxLayout(win); lay.setContentsMargins(16, 14, 16, 14); lay.setSpacing(9)
         lay.addWidget(Label(
-            T2("اختار اليوم واضغط نقل — الملفات بتتحفظ في فولدر الاستقبال وبتتأرشف تاني يوم"
+            T2("اختار اليوم واضغط نقل — تقدر تختار أي يوم من آخر 7 أيام (النهارده و6 أيام قديمة)، والملفات بتتحفظ في فولدر الاستقبال وبتتأرشف تاني يوم"
                + (" والأرشيف الاحتياطي" if cfg.get("backup", True) else ""),
-               "Pick Today or Yesterday — files save directly to the day archive"
+               "Pick any day from the last 7 days (today and 6 days back) — files save to the reception folder and archive the next day"
                + (" and backup archive" if cfg.get("backup", True) else "")),
             size=8.8, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True
         ))
@@ -34567,6 +34593,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
         b_today = Button(T2(f"اليوم ({today.isoformat()})", f"Today ({today.isoformat()})"), role="primary")
         b_yest = Button(T2(f"أمس ({yest.isoformat()})", f"Yesterday ({yest.isoformat()})"))
         lay.addLayout(hbox(b_today, b_yest, spacing=8))
+
+        # اختيار تاريخ يفتح قائمة باقي الأيام: آخر 7 أيام بس
+        b_pick_date = Button(T2("اختيار تاريخ ▾", "Pick a date ▾"))
+        lay.addWidget(b_pick_date)
 
         lbl_dest = Label("", size=8.0, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True)
         lay.addWidget(lbl_dest)
@@ -34587,11 +34617,104 @@ class MainWindow(QWidget, core.ConsoleLogic):
         b_close = Button(T2("إغلاق", "Close"), command=win.destroy)
         lay.addLayout(hbox(b_stop, b_close, spacing=8))
 
+        # --- فتح الـ USB كله بباسورد المشرف أو كود نقل، في نفس النافذة ---
+        box_full = self._v110_box(dashed=True)
+        fl = QVBoxLayout(box_full); fl.setContentsMargins(10, 8, 10, 8); fl.setSpacing(6)
+        fl.addWidget(Label(T2("فتح الـ USB كله", "Open full USB"), size=9.2, color_key="acc"))
+        lbl_full_info = Label("", size=8.2, bold=False, color_key="muted", align=Qt.AlignCenter, wrap=True)
+        fl.addWidget(lbl_full_info)
+        lbl_full_state = Label("", size=8.6, color_key="acc", align=Qt.AlignCenter)
+        fl.addWidget(lbl_full_state)
+        e_full = Entry(placeholder=T2("باسورد المشرف أو كود النقل", "Supervisor password or transfer code"),
+                       justify="center", show="*")
+        e_full.setMinimumHeight(36)
+        fl.addWidget(e_full)
+        lbl_full_msg = Label("", size=8.2, align=Qt.AlignCenter, wrap=True)
+        fl.addWidget(lbl_full_msg)
+        b_full_open = Button(T2("افتح الـ USB كله", "Open full USB"), role="primary", big=True)
+        b_full_stop = Button(T2("إيقاف — اقفل الـ USB", "Stop — lock USB"), role="danger", big=True)
+        fl.addLayout(hbox(b_full_open, b_full_stop, spacing=8))
+        lay.addWidget(box_full)
+        full_revealed = {"v": False}
+        for _w in (lbl_full_info, e_full, lbl_full_msg):
+            _w.setVisible(False)
+
+        def _full_info_refresh():
+            info = otp_info(); pcid = info.get("pcid") or "—"
+            nx = transfer_next_code_no()
+            lbl_full_info.configure(text=T2(
+                f"الجهاز ده رقم {pcid}" + (f" — الكود اللي عليه الدور: رقم {nx[1]}" if nx else " — أكواد النقل مش متفعّلة على الجهاز ده")
+                + " — كل كود لفتحة واحدة بس، والفتح يفضل لحد ما البرنامج يقفل خالص أو تدوس إيقاف.",
+                f"This is PC {pcid}" + (f" — next code: no. {nx[1]}" if nx else " — transfer codes are not set up on this PC")
+                + " — each code opens once; it stays open until the program fully closes or you press Stop."))
+
+        def _full_hook():
+            if not win.winfo_exists():
+                return False
+            st = self._usb_state_obj()
+            lbl_full_state.configure(text=usb_status_text(st))
+            b_full_stop.setVisible(st.is_openish or st.state == "error")
+            for _w in (lbl_full_info, e_full, lbl_full_msg):
+                _w.setVisible(full_revealed["v"])
+            _busy = self._usb_auto_is_running() or st.state in ("opening", "locking")
+            b_full_open.configure(state="disabled" if _busy else "normal")
+            b_full_stop.configure(state="disabled" if self._usb_auto_is_running() else "normal")
+            e_full.configure(state="disabled" if _busy else "normal")
+            return True
+
+        def _full_open(event=None):
+            if self._usb_auto_is_running():
+                return
+            if not full_revealed["v"]:
+                # كود/باسورد المشرف يظهر بس لما يدوس فتح الـ USB
+                full_revealed["v"] = True
+                _full_info_refresh(); _full_hook()
+                try: e_full.setFocus()
+                except Exception: pass
+                return
+            lbl_full_msg.set_color_key("muted"); lbl_full_msg.configure(text=T2("جاري الفتح…", "Opening…"))
+            b_full_open.configure(state="disabled")
+            def _res(ok, m):
+                e_full.delete(0, "end")
+                _full_info_refresh()
+                if win.winfo_exists():
+                    lbl_full_msg.set_color_key("good" if ok else "bad"); lbl_full_msg.configure(text=m); _full_hook()
+                if ok:
+                    self._usb_opened_ui(parent, m)
+            self._usb_do_open(win, e_full.get(), _res)
+
+        def _full_stop():
+            lbl_full_msg.set_color_key("muted"); lbl_full_msg.configure(text=T2("جاري القفل…", "Locking…"))
+            def _res(ok, m):
+                if win.winfo_exists():
+                    lbl_full_msg.set_color_key("good" if ok else "bad"); lbl_full_msg.configure(text=m); _full_hook()
+                if ok:
+                    full_revealed["v"] = False; e_full.delete(0, "end"); _full_hook()
+                    quiet_toast(T2("نقل ملفات USB", "USB file transfer"), m, 6000)
+                else:
+                    messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"), m, parent=win if win.winfo_exists() else parent)
+            self._usb_do_stop(win, _res)
+
+        e_full.bind("<Return>", _full_open)
+        b_full_open.configure(command=_full_open)
+        b_full_stop.configure(command=_full_stop)
+        _full_info_refresh()
+        self._usb_ui_hooks = getattr(self, "_usb_ui_hooks", []) + [_full_hook]
+
+        def _sel_obj():
+            try:
+                return datetime.date.fromisoformat(sel_date["v"])
+            except Exception:
+                return None
+
         def _refresh_sel():
             is_t = (sel_date["kind"] == "today")
+            is_y = (sel_date["kind"] == "yesterday")
             b_today.set_role("primary" if is_t else "soft")
-            b_yest.set_role("primary" if not is_t else "soft")
-            lbl_go = T2("نقل ملفات اليوم", "Transfer today") if is_t else T2("نقل ملفات أمس", "Transfer yesterday")
+            b_yest.set_role("primary" if is_y else "soft")
+            lbl_go = (T2("نقل ملفات اليوم", "Transfer today") if is_t else
+                      T2("نقل ملفات أمس", "Transfer yesterday") if is_y else
+                      T2(f"نقل ملفات {sel_date['v']}", f"Transfer {sel_date['v']}"))
             b_go.configure(text=lbl_go)
             bak_note = T2(" + الأرشيف الاحتياطي", " + backup") if cfg.get("backup", True) else ""
             lbl_dest.configure(text=T2(f"الحفظ في: أرشيف {sel_date['v']}{bak_note}",
@@ -34602,23 +34725,73 @@ class MainWindow(QWidget, core.ConsoleLogic):
             b_today.configure(text=T2(f"اليوم ({t_.isoformat()})", f"Today ({t_.isoformat()})"))
             b_yest.configure(text=T2(f"أمس ({(t_ - datetime.timedelta(days=1)).isoformat()})",
                                      f"Yesterday ({(t_ - datetime.timedelta(days=1)).isoformat()})"))
-            sel_date["v"] = t_.isoformat() if sel_date["kind"] == "today" else (t_ - datetime.timedelta(days=1)).isoformat()
+            if sel_date["kind"] == "today":
+                sel_date["v"] = t_.isoformat()
+            elif sel_date["kind"] == "yesterday":
+                sel_date["v"] = (t_ - datetime.timedelta(days=1)).isoformat()
 
         def _pick(kind):
             sel_date["kind"] = kind
             _fresh_dates()
             _refresh_sel()
 
+        def _pick_date(o=None):
+            if o is None:
+                o = _sel_obj()
+            if o is None:
+                msg.set_color_key("bad"); msg.configure(text=T2("التاريخ المختار مش صحيح", "Invalid date")); return False
+            t_ = datetime.date.today()
+            if o > t_ or o < t_ - datetime.timedelta(days=6):
+                msg.set_color_key("bad")
+                msg.configure(text=T2("اليوزر يقدر ينقل آخر 7 أيام بس: النهارده و6 أيام قديمة",
+                                      "Users can transfer the last 7 days only: today and 6 days back"))
+                return False
+            msg.configure(text="")
+            sel_date["kind"] = "today" if o == t_ else "yesterday" if o == t_ - datetime.timedelta(days=1) else "date"
+            sel_date["v"] = o.isoformat()
+            _refresh_sel()
+            return True
+
+        def _open_date_list():
+            if self._usb_auto_is_running():
+                return
+            t_ = datetime.date.today()
+            names_ar = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+            names_en = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            dw = Window(win, title=T2("اختيار تاريخ", "Pick a date"))
+            dl = QVBoxLayout(dw); dl.setContentsMargins(14, 12, 14, 12); dl.setSpacing(7)
+            dl.addWidget(Label(T2("اختار يوم من آخر 7 أيام", "Pick a day from the last 7 days"),
+                               size=9, color_key="acc", align=Qt.AlignCenter))
+            for back in range(7):
+                o = t_ - datetime.timedelta(days=back)
+                tag = T2("النهارده", "Today") if back == 0 else T2("أمس", "Yesterday") if back == 1 else T2(f"من {back} أيام", f"{back} days ago")
+                txt = T2(f"{tag} — {names_ar[o.weekday()]} {o.isoformat()}",
+                         f"{tag} — {names_en[o.weekday()]} {o.isoformat()}")
+                b = Button(txt, role="primary" if o.isoformat() == sel_date["v"] else "soft", big=True)
+                b.configure(command=lambda o=o: (_pick_date(o), dw.destroy()))
+                dl.addWidget(b)
+            dl.addWidget(Button(T2("إغلاق", "Close"), command=dw.destroy))
+            dw.show_centered(win, 360, 470)
+
         def _set_busy(busy):
             b_go.configure(state="disabled" if busy else "normal")
             b_today.configure(state="disabled" if busy else "normal")
             b_yest.configure(state="disabled" if busy else "normal")
+            b_pick_date.configure(state="disabled" if busy else "normal")
             b_stop.setVisible(busy)
+            _full_hook()
 
         def _start():
             if self._usb_auto_is_running():
                 return
+            if not _pick_date():
+                return
             _fresh_dates(); _refresh_sel()
+            _o = _sel_obj(); _t = datetime.date.today()
+            if not _o or _o > _t or _o < _t - datetime.timedelta(days=6):
+                msg.set_color_key("bad")
+                msg.configure(text=T2("اليوزر يقدر ينقل آخر 7 أيام بس: النهارده و6 أيام قديمة",
+                                      "Users can transfer the last 7 days only: today and 6 days back")); return
             _set_busy(True)
             bar.set(0.05)
             lbl_live.configure(text=T2("جاري البدء…", "Starting…"))
@@ -34649,9 +34822,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
 
         b_today.configure(command=lambda: _pick("today"))
         b_yest.configure(command=lambda: _pick("yesterday"))
+        b_pick_date.configure(command=_open_date_list)
         b_go.configure(command=_start)
         b_stop.configure(command=self._usb_auto_cancel)
-        _refresh_sel()
+        _fresh_dates(); _refresh_sel(); _full_hook(); self._usb_status_async()
         if self._usb_auto_is_running():
             _set_busy(True)
             def _att_status(txt, pct):
@@ -34669,7 +34843,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
                     msg.set_color_key("good" if res.get("ok") else ("warn" if res.get("code") == 5 else "bad"))
                     msg.configure(text=res.get("msg") or "")
             self._usb_auto_attach(_att_status, _att_prog, _att_done)
-        win.show_centered(parent, 440, 330)
+        win.show_centered(parent, 460, 560)
 
     def _usb_sup_dialog(self, parent):
         today = datetime.date.today()
@@ -34877,8 +35051,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         ca = card(lay, "⚡ النقل التلقائي من A2R#A2R (أرشيف اليوم + الاحتياطي)",
                   "⚡ Auto transfer from A2R#A2R (day archive + backup)")
         note(ca,
-             "بيشتغل على أي تلفون (MTP) أو فلاشة فيها A2R#A2R. الافتراضي: الملفات تنتقل لفولدر الاستقبال في التنزيلات (A2R-استقبال/التاريخ)، وتاني يوم مع الأرشيف تنتقل لأرشيف اليوم (_Receipts_Archive_/YYYY/MM-Month/DD) مع نسخة في الأرشيف الاحتياطي المخفي (Documents\\.archive_backup)، مش في نفس اليوم. اليوزر بينقل اليوم/أمس بس بدون أزرار قفل أو فتح، والمشرف بينقل أي يوم.",
-             "Works on any phone (MTP) or USB drive containing A2R#A2R. Default saves into the day archive and mirrors to the hidden backup archive (Documents\\.archive_backup). Users can transfer Today/Yesterday only; supervisors can transfer any day.")
+             "بيشتغل على أي تلفون (MTP) أو فلاشة فيها A2R#A2R. الافتراضي: الملفات تنتقل لفولدر الاستقبال في التنزيلات (A2R-استقبال/التاريخ)، وتاني يوم مع الأرشيف تنتقل لأرشيف اليوم (_Receipts_Archive_/YYYY/MM-Month/DD) مع نسخة في الأرشيف الاحتياطي المخفي (Documents\\.archive_backup)، مش في نفس اليوم. اليوزر بينقل أي يوم من آخر 7 أيام (النهارده و6 أيام قديمة) وبيفتح الـ USB كله من نفس النافذة بباسورد المشرف أو كود نقل لمرة واحدة، والمشرف بينقل أي يوم.",
+             "Works on any phone (MTP) or USB drive containing A2R#A2R. Default saves into the day archive and mirrors to the hidden backup archive (Documents\\.archive_backup). Users can transfer any of the last 7 days and open full USB from the same window with the supervisor password or a one-time transfer code; supervisors can transfer any day.")
         acfg = usb_auto_cfg()
 
         def _mk_chk(key, ar, en):
