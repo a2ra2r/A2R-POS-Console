@@ -222,13 +222,13 @@ jobs:
 
       # الأجهزة من غير نت: الاختيارات الاختيارية بتتحزم أوفلاين جوه
       # الإنستولر وقت البناء (هنا فيه نت)، والجهاز ما بينزّلش حاجة.
-      - name: Bundle offline extras (Chrome 115 + printer driver + Excel)
+      - name: Bundle offline extras (Chrome 115 + printer driver + ONLYOFFICE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           $payload = 'installer/extras/payload'
-          New-Item -ItemType Directory -Force "$payload/printer", "$payload/excel" | Out-Null
+          New-Item -ItemType Directory -Force "$payload/printer", "$payload/onlyoffice" | Out-Null
           # Chrome 115 exact version, official Chrome for Testing zip
           $chromeZip = "$payload/chrome-win64.zip"
           Invoke-WebRequest 'https://storage.googleapis.com/chrome-for-testing-public/115.0.5790.102/win64/chrome-win64.zip' -OutFile $chromeZip -UseBasicParsing
@@ -268,38 +268,21 @@ jobs:
             Write-Error 'Printer driver payload is not a valid exe'; exit 1 }
           (Get-FileHash $driverExe -Algorithm SHA256).Hash.ToLower() | Set-Content "$driverExe.sha256" -Encoding ascii
           Write-Host "Printer driver payload $([math]::Round((Get-Item $driverExe).Length/1MB,1)) MB"
-          # Excel latest, offline: ODT download mode at build time
-          $page = Invoke-WebRequest 'https://www.microsoft.com/en-us/download/details.aspx?id=49117' -UseBasicParsing
-          $m = [regex]::Match($page.Content, 'https://download\.microsoft\.com/download/[a-z0-9\-/]+/officedeploymenttool_[0-9\-]+\.exe')
-          if (-not $m.Success) { Write-Error 'ODT link not found'; exit 1 }
-          Invoke-WebRequest $m.Value -OutFile odt.exe -UseBasicParsing
-          $sig = Get-AuthenticodeSignature odt.exe
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
-            Write-Error 'ODT signature invalid'; exit 1 }
-          Start-Process .\odt.exe -ArgumentList "/extract:`"$(Resolve-Path $payload/excel)`"",'/quiet' -Wait
-          $excelSrc = (Resolve-Path "$payload/excel").Path
-          $dlConfig = 'excel-download.xml'
-          @"
-          <Configuration>
-            <Add OfficeClientEdition="64" Channel="Current" SourcePath="$excelSrc">
-              <Product ID="O365ProPlusRetail">
-                <Language ID="ar-eg" />
-                <ExcludeApp ID="Access" /><ExcludeApp ID="Groove" />
-                <ExcludeApp ID="Lync" /><ExcludeApp ID="OneDrive" />
-                <ExcludeApp ID="OneNote" /><ExcludeApp ID="Outlook" />
-                <ExcludeApp ID="PowerPoint" /><ExcludeApp ID="Publisher" />
-                <ExcludeApp ID="Teams" /><ExcludeApp ID="Word" />
-              </Product>
-            </Add>
-            <Display Level="None" AcceptEULA="TRUE" />
-          </Configuration>
-          "@ | Set-Content $dlConfig -Encoding UTF8
-          $p = Start-Process "$payload/excel/setup.exe" -ArgumentList '/download',"`"$(Resolve-Path $dlConfig)`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Write-Error "Excel offline download failed: $($p.ExitCode)"; exit 1 }
-          if (-not (Test-Path "$payload/excel/Office")) { Write-Error 'Excel Office payload missing'; exit 1 }
-          $mb = [math]::Round((Get-ChildItem "$payload/excel" -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
-          Write-Host "Excel offline payload $mb MB"
-
+          # ONLYOFFICE Desktop Editors (Excel alternative), offline:
+          # official x64 installer pinned by version + SHA256 from the
+          # ONLYOFFICE GitHub release. ~286 MB instead of the 1.8-3 GB
+          # Microsoft Office offline payload; no licence/account needed.
+          $ooExe = "$payload/onlyoffice/DesktopEditors_x64.exe"
+          $ooUrl = 'https://github.com/ONLYOFFICE/DesktopEditors/releases/download/v10.0.0/DesktopEditors_x64.exe'
+          $ooSha = 'e9f6df29bb09770cfc14c9ebb9bce881ff7ad9705d76b3faf038831fe248e46b'
+          Invoke-WebRequest $ooUrl -OutFile $ooExe -UseBasicParsing
+          $got = (Get-FileHash $ooExe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $ooSha) { Write-Error "ONLYOFFICE SHA256 mismatch: $got"; exit 1 }
+          $oh = [IO.File]::ReadAllBytes((Resolve-Path $ooExe))[0..1]
+          if ($oh[0] -ne 0x4D -or $oh[1] -ne 0x5A -or (Get-Item $ooExe).Length -lt 100MB) {
+            Write-Error 'ONLYOFFICE payload is not a valid exe'; exit 1 }
+          $ooSha | Set-Content "$ooExe.sha256" -Encoding ascii
+          Write-Host "ONLYOFFICE payload $([math]::Round((Get-Item $ooExe).Length/1MB,1)) MB"
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y
@@ -334,7 +317,7 @@ jobs:
           Per-user onedir installers (no admin for install or update).
           The program is installed with its files in the install folder (exe + _internal); it no longer unpacks a onefile exe into TEMP on every start.
           Staff $env:STAFF_VER from main $env:STAFF_SHA, Supervisor $env:SUP_VER from supervisor-cards $env:SUP_SHA.
-          Download ALL files (setup exe + .bin slices) into one folder before running setup; slices keep every release asset under the 2 GiB limit (Excel offline payload). Close the old program before running an update installer. Data and archive stay outside the install folder.
+          Optional extras are bundled offline inside setup (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
           Built from installer branch ${{ github.sha }}
           "@
           gh release view $tag *> $null
