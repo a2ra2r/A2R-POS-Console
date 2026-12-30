@@ -37,7 +37,7 @@ Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
 Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
 Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 57x90 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
-Name: "onlyoffice"; Description: "بديل إكسل ONLYOFFICE (بيفتح ملفات xlsx، أوفلاين جوه الإنستولر، من غير ترخيص — بيطلب أدمن ليه هو بس)"; Types: custom
+Name: "onlyoffice"; Description: "بديل إكسل ONLYOFFICE (بيفتح ملفات xlsx، أوفلاين جوه الإنستولر، من غير ترخيص — لليوزر بس من غير أدمن)"; Types: custom
 
 [Tasks]
 Name: "desktopicon"; Description: "إنشاء اختصار على سطح المكتب"; GroupDescription: "اختصارات:"
@@ -55,8 +55,8 @@ Source: "extras\install-printer-xp80t.ps1"; DestDir: "{tmp}"; Flags: deleteafter
 Source: "extras\payload\printer\XPrinterDriverSetup.exe"; DestDir: "{tmp}\payload\printer"; Flags: deleteafterinstall; Components: printer
 Source: "extras\payload\printer\XPrinterDriverSetup.exe.sha256"; DestDir: "{tmp}\payload\printer"; Flags: deleteafterinstall; Components: printer
 Source: "extras\install-onlyoffice.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: onlyoffice
-Source: "extras\payload\onlyoffice\DesktopEditors_x64.exe"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
-Source: "extras\payload\onlyoffice\DesktopEditors_x64.exe.sha256"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
+Source: "extras\payload\onlyoffice\DesktopEditors_x64.zip"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
+Source: "extras\payload\onlyoffice\DesktopEditors_x64.zip.sha256"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
 
 [Icons]
 Name: "{userprograms}\A2R SYSTEM"; Filename: "{app}\A2R_SYSTEM.exe"
