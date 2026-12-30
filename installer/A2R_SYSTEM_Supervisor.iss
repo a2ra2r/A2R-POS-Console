@@ -29,6 +29,16 @@ RestartApplications=no
 UsePreviousAppDir=no
 CreateUninstallRegKey=yes
 
+[Types]
+Name: "console"; Description: "الكونسول بس"
+Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
+
+[Components]
+Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
+Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — لليوزر بس، من غير أدمن"; Types: custom
+Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 90x57 — بيطلب أدمن ليه هو بس"; Types: custom
+Name: "excel"; Description: "إكسل أحدث إصدار (Microsoft 365 — إكسل بس)"; Types: custom
+
 [Tasks]
 Name: "desktopicon"; Description: "إنشاء اختصار على سطح المكتب"; GroupDescription: "اختصارات:"
 
@@ -37,11 +47,17 @@ Name: "desktopicon"; Description: "إنشاء اختصار على سطح الم�
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: console
+Source: "extras\install-chrome115.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: chrome115
+Source: "extras\install-printer-xp80t.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: printer
+Source: "extras\install-excel-latest.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: excel
 
 [Icons]
 Name: "{userprograms}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"
 Name: "{userdesktop}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-chrome115.ps1"""; StatusMsg: "تثبيت جوجل كروم 115 لليوزر..."; Flags: waituntilterminated; Components: chrome115
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-printer-xp80t.ps1"""; StatusMsg: "تثبيت تعريف البرنتر ومقاس 90x57..."; Flags: waituntilterminated; Components: printer
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-excel-latest.ps1"""; StatusMsg: "تثبيت إكسل أحدث إصدار..."; Flags: waituntilterminated; Components: excel
 Filename: "{app}\A2R_SYSTEM_Supervisor.exe"; Description: "تشغيل A2R SYSTEM Supervisor"; Flags: nowait postinstall skipifsilent
