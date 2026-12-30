@@ -235,34 +235,33 @@ jobs:
           if ((Get-Item $chromeZip).Length -lt 50MB) { Write-Error 'Chrome payload too small'; exit 1 }
           (Get-FileHash $chromeZip -Algorithm SHA256).Hash.ToLower() | Set-Content "$chromeZip.sha256" -Encoding ascii
           Write-Host "Chrome payload $([math]::Round((Get-Item $chromeZip).Length/1MB,1)) MB"
-          # Xprinter driver: official zip first, validate it is really a zip;
-          # fallback regional Xprinter rar. Build fails if neither works.
+          # Xprinter driver: current official 58/80/76 receipt driver from
+          # xprinter.net. Its CDN returns 403 without the official page as
+          # Referer (the old xprintertech zip also 403s and the regional rar
+          # 429s from build runners), so send that Referer and pin the hash.
+          # If the pinned file ever moves, re-read the link from the official
+          # download page instead of using a third-party mirror.
           $driverExe = "$payload/printer/XPrinterDriverSetup.exe"
+          $driverPage = 'https://www.xprinter.net/Download_Details/3.html'
+          $driverHeaders = @{
+            'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+            'Referer' = $driverPage
+          }
+          $driverUrl = 'https://omo-oss-file110.thefastfile.com/portal-saas/pg2024111120325781066/cms/file/%E8%8A%AF%E7%83%A858%E3%80%8180%E3%80%8176%E7%A5%A8%E6%8D%AE%E7%B3%BB%E5%88%97%E9%80%9A%E7%94%A8%E9%A9%B1%E5%8A%A82025.12.22.01.exe'
+          $driverSha = '68d6b8a3fceba2b6d1680a11aa2a6440e454b07ef95d0a5a44c6b89f97ec2999'
           $gotDriver = $false
           try {
-            Invoke-WebRequest 'https://www.xprintertech.com/download/XP-58IIH%20Driver%20Setup%20V7.77.zip' -OutFile driver.zip -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-            $head = [IO.File]::ReadAllBytes((Resolve-Path driver.zip))[0..1]
-            if ($head[0] -eq 0x50 -and $head[1] -eq 0x4B) {
-              Expand-Archive driver.zip -DestinationPath driver-x -Force
-              $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
-              if ($exe) { Copy-Item $exe.FullName $driverExe; $gotDriver = $true }
-            } else { Write-Host 'Official driver URL did not return a zip' }
-          } catch { Write-Host "Official driver download failed: $($_.Exception.Message)" }
-          if (-not $gotDriver) {
-            try {
-              Invoke-WebRequest 'https://www.xprinter.com.ua/image/data/tovar/download/XPrinter%20Driver%20Setup%20V7.77.rar' -OutFile driver.rar -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-              $rh = [IO.File]::ReadAllBytes((Resolve-Path driver.rar))[0..3]
-              if ($rh[0] -ne 0x52 -or $rh[1] -ne 0x61 -or $rh[2] -ne 0x72 -or $rh[3] -ne 0x21) { throw 'Fallback URL did not return a rar' }
-              choco install 7zip --no-progress -y | Out-Null
-              & 'C:\Program Files\7-Zip\7z.exe' x driver.rar -odriver-x -y | Out-Null
-              $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
-              if ($exe) { Copy-Item $exe.FullName $driverExe; $gotDriver = $true }
-            } catch { Write-Host "Regional driver download failed: $($_.Exception.Message)" }
-          }
-          if (-not $gotDriver) {
-            # Third source: direct exe (XPrinter Driver Setup V7.77, 3.7 MB)
-            Invoke-WebRequest 'https://yespos.uz/downloads/get?b=28' -OutFile $driverExe -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+            Invoke-WebRequest $driverUrl -OutFile $driverExe -UseBasicParsing -Headers $driverHeaders
+            $got = (Get-FileHash $driverExe -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $driverSha) { throw "Pinned driver SHA256 mismatch: $got" }
             $gotDriver = $true
+          } catch { Write-Host "Pinned official driver failed: $($_.Exception.Message)" }
+          if (-not $gotDriver) {
+            $page = Invoke-WebRequest $driverPage -UseBasicParsing -Headers $driverHeaders
+            $m = [regex]::Match($page.Content, 'https://[^"''<> ]+\.exe')
+            if (-not $m.Success) { Write-Error 'Official Xprinter driver link not found'; exit 1 }
+            Invoke-WebRequest $m.Value -OutFile $driverExe -UseBasicParsing -Headers $driverHeaders
+            Write-Host 'Printer driver taken from the current official Xprinter page'
           }
           $dh = [IO.File]::ReadAllBytes((Resolve-Path $driverExe))[0..1]
           if ($dh[0] -ne 0x4D -or $dh[1] -ne 0x5A -or (Get-Item $driverExe).Length -lt 1MB) {
