@@ -41,9 +41,7 @@ Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
 #ifndef ConsoleOnly
 Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
-#ifndef ConsoleOnly
 Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 57x90 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
-#ifndef ConsoleOnly
 Name: "onlyoffice"; Description: "بديل إكسل ONLYOFFICE (بيفتح ملفات xlsx، أوفلاين جوه الإنستولر، من غير ترخيص — لليوزر بس من غير أدمن)"; Types: custom
 #endif
 
