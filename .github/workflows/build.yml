@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-installers:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       # فرع installer فيه ملفات الإنستولر بس. البرنامج نفسه بيتبني من
       # مصدره الحالي: اليوزر من main والمشرف من supervisor-cards،
@@ -219,6 +219,79 @@ jobs:
           $files = Get-ChildItem $root -Recurse -File
           $mb = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 1)
           Write-Host "Supervisor onedir OK: $($files.Count) files, $mb MB installed"
+
+      # الأجهزة من غير نت: الاختيارات الاختيارية بتتحزم أوفلاين جوه
+      # الإنستولر وقت البناء (هنا فيه نت)، والجهاز ما بينزّلش حاجة.
+      - name: Bundle offline extras (Chrome 115 + printer driver + Excel)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $payload = 'installer/extras/payload'
+          New-Item -ItemType Directory -Force "$payload/printer", "$payload/excel" | Out-Null
+          # Chrome 115 exact version, official Chrome for Testing zip
+          $chromeZip = "$payload/chrome-win64.zip"
+          Invoke-WebRequest 'https://storage.googleapis.com/chrome-for-testing-public/115.0.5790.102/win64/chrome-win64.zip' -OutFile $chromeZip -UseBasicParsing
+          if ((Get-Item $chromeZip).Length -lt 50MB) { Write-Error 'Chrome payload too small'; exit 1 }
+          (Get-FileHash $chromeZip -Algorithm SHA256).Hash.ToLower() | Set-Content "$chromeZip.sha256" -Encoding ascii
+          Write-Host "Chrome payload $([math]::Round((Get-Item $chromeZip).Length/1MB,1)) MB"
+          # Xprinter driver: official zip first, validate it is really a zip;
+          # fallback regional Xprinter rar. Build fails if neither works.
+          $driverExe = "$payload/printer/XPrinterDriverSetup.exe"
+          $gotDriver = $false
+          try {
+            Invoke-WebRequest 'https://www.xprintertech.com/download/XP-58IIH%20Driver%20Setup%20V7.77.zip' -OutFile driver.zip -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+            $head = [IO.File]::ReadAllBytes((Resolve-Path driver.zip))[0..1]
+            if ($head[0] -eq 0x50 -and $head[1] -eq 0x4B) {
+              Expand-Archive driver.zip -DestinationPath driver-x -Force
+              $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
+              if ($exe) { Copy-Item $exe.FullName $driverExe; $gotDriver = $true }
+            } else { Write-Host 'Official driver URL did not return a zip' }
+          } catch { Write-Host "Official driver download failed: $($_.Exception.Message)" }
+          if (-not $gotDriver) {
+            Invoke-WebRequest 'https://www.xprinter.com.ua/image/data/tovar/download/XPrinter%20Driver%20Setup%20V7.77.rar' -OutFile driver.rar -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+            choco install 7zip --no-progress -y | Out-Null
+            & 'C:\Program Files\7-Zip\7z.exe' x driver.rar -odriver-x -y | Out-Null
+            $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
+            if (-not $exe) { Write-Error 'Printer driver exe not found in fallback archive'; exit 1 }
+            Copy-Item $exe.FullName $driverExe; $gotDriver = $true
+          }
+          $dh = [IO.File]::ReadAllBytes((Resolve-Path $driverExe))[0..1]
+          if ($dh[0] -ne 0x4D -or $dh[1] -ne 0x5A -or (Get-Item $driverExe).Length -lt 1MB) {
+            Write-Error 'Printer driver payload is not a valid exe'; exit 1 }
+          (Get-FileHash $driverExe -Algorithm SHA256).Hash.ToLower() | Set-Content "$driverExe.sha256" -Encoding ascii
+          Write-Host "Printer driver payload $([math]::Round((Get-Item $driverExe).Length/1MB,1)) MB"
+          # Excel latest, offline: ODT download mode at build time
+          $page = Invoke-WebRequest 'https://www.microsoft.com/en-us/download/details.aspx?id=49117' -UseBasicParsing
+          $m = [regex]::Match($page.Content, 'https://download\.microsoft\.com/download/[a-z0-9\-/]+/officedeploymenttool_[0-9\-]+\.exe')
+          if (-not $m.Success) { Write-Error 'ODT link not found'; exit 1 }
+          Invoke-WebRequest $m.Value -OutFile odt.exe -UseBasicParsing
+          $sig = Get-AuthenticodeSignature odt.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+            Write-Error 'ODT signature invalid'; exit 1 }
+          Start-Process .\odt.exe -ArgumentList "/extract:`"$(Resolve-Path $payload/excel)`"",'/quiet' -Wait
+          $excelSrc = (Resolve-Path "$payload/excel").Path
+          $dlConfig = 'excel-download.xml'
+          @"
+          <Configuration>
+            <Add OfficeClientEdition="64" Channel="Current" SourcePath="$excelSrc">
+              <Product ID="O365ProPlusRetail">
+                <Language ID="ar-eg" />
+                <ExcludeApp ID="Access" /><ExcludeApp ID="Groove" />
+                <ExcludeApp ID="Lync" /><ExcludeApp ID="OneDrive" />
+                <ExcludeApp ID="OneNote" /><ExcludeApp ID="Outlook" />
+                <ExcludeApp ID="PowerPoint" /><ExcludeApp ID="Publisher" />
+                <ExcludeApp ID="Teams" /><ExcludeApp ID="Word" />
+              </Product>
+            </Add>
+            <Display Level="None" AcceptEULA="TRUE" />
+          </Configuration>
+          "@ | Set-Content $dlConfig -Encoding UTF8
+          $p = Start-Process "$payload/excel/setup.exe" -ArgumentList '/download',"`"$(Resolve-Path $dlConfig)`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Excel offline download failed: $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path "$payload/excel/Office")) { Write-Error 'Excel Office payload missing'; exit 1 }
+          $mb = [math]::Round((Get-ChildItem "$payload/excel" -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          Write-Host "Excel offline payload $mb MB"
 
       - name: Install Inno Setup
         shell: pwsh
