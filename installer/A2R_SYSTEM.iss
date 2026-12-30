@@ -33,13 +33,13 @@ RestartApplications=no
 UsePreviousAppDir=no
 CreateUninstallRegKey=yes
 
+#ifndef ConsoleOnly
 [Types]
 Name: "console"; Description: "الكونسول بس"
 Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 
 [Components]
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
-#ifndef ConsoleOnly
 Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
 Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 57x90 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
 Name: "onlyoffice"; Description: "بديل إكسل ONLYOFFICE (بيفتح ملفات xlsx، أوفلاين جوه الإنستولر، من غير ترخيص — لليوزر بس من غير أدمن)"; Types: custom
@@ -53,7 +53,11 @@ Name: "desktopicon"; Description: "إنشاء اختصار على سطح الم�
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
+#ifdef ConsoleOnly
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#else
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: console
+#endif
 #ifndef ConsoleOnly
 Source: "extras\install-chrome115.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: chrome115
 Source: "extras\payload\chrome-win64.zip"; DestDir: "{tmp}\payload"; Flags: deleteafterinstall; Components: chrome115
