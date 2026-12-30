@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v225"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v227"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -34607,11 +34607,48 @@ class MainWindow(QWidget, core.ConsoleLogic):
     def open_usb_transfer(self, parent=None):
         """دوسة أيقونة الفلاشة: مشرف = نقل أي يوم + فتح/قفل USB الكامل؛
         مستخدم عادي = نقل أي يوم من آخر 7 أيام + فتح الـ USB كله بباسورد
-        المشرف أو كود نقل لمرة واحدة، كله في نفس النافذة."""
-        if self.is_supervisor:
-            self._usb_sup_dialog(parent or self)
-        else:
-            self._usb_user_dialog(parent or self)
+        المشرف أو كود نقل لمرة واحدة، كله في نفس النافذة.
+        أول مرة على جهاز المساعد مش مفعّل فيه: الدوسة نفسها تطلب أدمن
+        الجهاز (UAC) وتفعّل المساعد، من غير دخول يوزر المشرف ولا إعدادات."""
+        parent = parent or self
+        def _open():
+            if self.is_supervisor:
+                self._usb_sup_dialog(parent)
+            else:
+                self._usb_user_dialog(parent)
+        if getattr(self, "_usb_first_click_busy", False):
+            return
+        self._usb_first_click_busy = True
+        quiet_toast(T2("نقل ملفات USB", "USB file transfer"),
+                    T2("جاري التأكد من مساعد الـ USB…", "Checking the USB helper…"), 4000)
+        def _work():
+            try:
+                try:
+                    r = usb_parse_reply(usb_pipe_cmd("STATUS", timeout=3))
+                except Exception:
+                    r = {"ok": False}
+                if r.get("ok"):
+                    self.run_on_main(lambda: (setattr(self, "_usb_first_click_busy", False), _open()))
+                    return
+                # أول مرة: تفعيل بأدمن الجهاز من دوسة الفلاشة نفسها
+                ok, m = self._usb_sup_work("activate")
+                def _after():
+                    self._usb_first_click_busy = False
+                    self._usb_refresh_ui(); self._usb_status_async()
+                    if ok:
+                        quiet_toast(T2("نقل ملفات USB", "USB file transfer"), m, 6000)
+                    else:
+                        messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"), m, parent=parent)
+                    _open()
+                self.run_on_main(_after)
+            except Exception as e:
+                def _err():
+                    self._usb_first_click_busy = False
+                    messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"),
+                                         usb_err_text(str(e)), parent=parent)
+                    _open()
+                self.run_on_main(_err)
+        threading.Thread(target=_work, daemon=True, name="usb-first-click").start()
 
     def _usb_user_dialog(self, parent):
         cfg = usb_auto_cfg()
