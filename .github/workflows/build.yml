@@ -129,6 +129,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "generic-build-${{ github.run_number }}"
-          gh release create $tag "dist/$env:EXE_NAME" "dist-installer/$env:SETUP_NAME" --title "A2R SYSTEM Generic $env:APP_VERSION (generic build ${{ github.run_number }})" --notes "نسخة عامة تشتغل في أي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة، التسجيل اختياري من الميني واسم الوحدة من الإيصال لو ما اتسجلش. باسورد اليوزر a2r وباسورد المشرف زي ما هو. ملف Setup إنستولر لليوزر من غير أدمن (فولدر منفصل A2R SYSTEM Generic، ما بيبدلش نسخة الموظفين) وملف Generic.exe نسخة مباشرة. Built from ${{ github.sha }}"
-          $old = gh release list --limit 100 --json tagName --jq '.[].tagName' | Where-Object { $_ -like "generic-build-*" } | Select-Object -Skip 2
-          foreach ($t in $old) { gh release delete $t --yes --cleanup-tag }
+          # تنظيم الإصدارات: النسخة العامة ما بتبقاش Latest (Latest لليوزر الموظفين)، وآخر إصدارين عامة بس.
+          gh release create $tag "dist/$env:EXE_NAME" "dist-installer/$env:SETUP_NAME" --latest=false --title "النسخة العامة — A2R SYSTEM $env:APP_VERSION" --notes "نسخة عامة تشتغل في أي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة، التسجيل اختياري من الميني واسم الوحدة من الإيصال لو ما اتسجلش. باسورد اليوزر a2r وباسورد المشرف زي ما هو. ملف Setup إنستولر لليوزر من غير أدمن (فولدر منفصل A2R SYSTEM Generic، ما بيبدلش نسخة الموظفين) وملف Generic.exe نسخة مباشرة. Built from ${{ github.sha }}"
+          $rels = gh release list --limit 100 --json tagName,publishedAt | ConvertFrom-Json
+          $old = $rels | Where-Object { $_.tagName -like "generic-build-*" } | Sort-Object { [datetime]$_.publishedAt } -Descending | Select-Object -Skip 2
+          foreach ($r in $old) { gh release delete $r.tagName --yes --cleanup-tag }
