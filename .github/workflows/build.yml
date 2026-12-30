@@ -1,4 +1,4 @@
-name: Build A2R SYSTEM installers
+name: Build A2R SYSTEM onedir installers
 
 on:
   push:
@@ -11,68 +11,256 @@ permissions:
 jobs:
   build-installers:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # فرع installer فيه ملفات الإنستولر بس. البرنامج نفسه بيتبني من
+      # مصدره الحالي: اليوزر من main والمشرف من supervisor-cards،
+      # من غير أي تغيير في كود البرنامج أو قراءة البيانات.
+      - name: Checkout installer branch
+        uses: actions/checkout@v4
 
-      - name: Download latest staff and supervisor exes
+      - name: Checkout staff source
+        id: staffsrc
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: src-staff
+
+      - name: Checkout supervisor source
+        id: supsrc
+        uses: actions/checkout@v4
+        with:
+          ref: supervisor-cards
+          path: src-supervisor
+
+      - name: Read versions
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAFF_SHA: ${{ steps.staffsrc.outputs.commit }}
+          SUP_SHA: ${{ steps.supsrc.outputs.commit }}
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force payload/staff, payload/supervisor | Out-Null
-          $tags = gh release list --limit 100 --json tagName --jq '.[].tagName'
-          $staffTag = $tags | Where-Object { $_ -like 'build-*' } | Select-Object -First 1
-          $supTag = $tags | Where-Object { $_ -like 'supervisor-v*' } | Select-Object -First 1
-          if (-not $staffTag) { Write-Error 'No staff release found'; exit 1 }
-          if (-not $supTag) { Write-Error 'No supervisor release found'; exit 1 }
-          gh release download $staffTag --pattern 'A2R_SYSTEM_*.exe' --dir payload/staff
-          gh release download $supTag --pattern 'A2R_SYSTEM_*.exe' --dir payload/supervisor
-          $staffExe = Get-ChildItem payload/staff/A2R_SYSTEM_*.exe | Select-Object -First 1
-          $supExe = Get-ChildItem payload/supervisor/A2R_SYSTEM_*.exe | Select-Object -First 1
-          if (-not $staffExe -or -not $supExe) { Write-Error 'Release exe missing'; exit 1 }
-          $staffVer = $staffExe.BaseName -replace '^A2R_SYSTEM_',''
-          $supVer = $supExe.BaseName -replace '^A2R_SYSTEM_',''
-          "STAFF_TAG=$staffTag" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "SUP_TAG=$supTag" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          function Read-Version($path) {
+            $m = Select-String -Path $path -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) { Write-Error "APP_VERSION not found in $path"; exit 1 }
+            $v = $m.Matches[0].Groups[1].Value
+            if ($v -notmatch '^[A-Za-z0-9._-]+$') { Write-Error "Bad APP_VERSION: $v"; exit 1 }
+            return $v
+          }
+          $staffVer = Read-Version 'src-staff/collect.py'
+          $supVer = Read-Version 'src-supervisor/collect.py'
           "STAFF_VER=$staffVer" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "SUP_VER=$supVer" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "STAFF_EXE=$($staffExe.FullName)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "SUP_EXE=$($supExe.FullName)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Staff $staffVer ($staffTag), Supervisor $supVer ($supTag)"
+          "STAFF_SHA=$env:STAFF_SHA" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "SUP_SHA=$env:SUP_SHA" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Staff $staffVer ($env:STAFF_SHA), Supervisor $supVer ($env:SUP_SHA)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # نفس مكتبات بناء المشرف (هي الأوسع وبتشمل مكتبات اليوزر كلها)
+      - name: Install libraries
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyside6-essentials==6.12.0 pillow==13.0.0 reportlab==5.1.0 arabic-reshaper==3.1.0 python-bidi==0.6.12 openpyxl==3.1.5 pypdf==7.0.0 pypdfium2 rapidocr==3.10.1 onnxruntime==1.32.0 pyinstaller==6.22.3
+
+      # أقوى محرك قراءة محلي: PP-OCRv6 medium بيتنزل وقت البناء بس
+      # وبيتدمج جوه فولدر البرنامج — وقت التشغيل مفيش تنزيل ومفيش
+      # أي صورة بتطلع بره جهاز المشرف. التحقق بالبصمة قبل الدمج.
+      - name: Bundle PP-OCRv6 medium models
+        shell: pwsh
+        working-directory: src-supervisor
+        run: |
+          New-Item -ItemType Directory -Force ocr-models | Out-Null
+          $files = @(
+            @{ Url = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx'; Sha = '92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2'; Name = 'PP-OCRv6_det_medium.onnx' },
+            @{ Url = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx'; Sha = 'eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b'; Name = 'PP-OCRv6_rec_medium.onnx' }
+          )
+          foreach ($f in $files) {
+            Invoke-WebRequest $f.Url -OutFile "ocr-models\$($f.Name)"
+            $got = (Get-FileHash "ocr-models\$($f.Name)" -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $f.Sha) { Write-Error "Model SHA256 mismatch $($f.Name): $got"; exit 1 }
+            Write-Host "$($f.Name) OK ($([math]::Round((Get-Item "ocr-models\$($f.Name)").Length / 1MB, 1)) MB)"
+          }
+          python -c "import rapidocr,os; d=os.path.join(os.path.dirname(rapidocr.__file__),'models'); fs=['PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx']; assert all(os.path.isfile(os.path.join(d,f)) for f in fs), 'PP-OCRv6 small models missing from bundle'; print('small models bundled', [(f, round(os.path.getsize(os.path.join(d,f))/1048576,1)) for f in fs])"
+          python -c "from PIL import Image,ImageDraw,ImageFont; im=Image.new('RGB',(900,220),'white'); d=ImageDraw.Draw(im); d.text((30,30),'VISA SALE',fill='black',font=ImageFont.load_default(size=54)); d.text((30,110),'AMOUNT 123.45 EGP',fill='black',font=ImageFont.load_default(size=54)); im.save('ocr-smoke.png')"
+          python -c "from rapidocr import RapidOCR; from rapidocr.utils.typings import ModelType,OCRVersion; e=RapidOCR(params={'Global.log_level':'error','Det.model_type':ModelType.MEDIUM,'Det.ocr_version':OCRVersion.PPOCRV6,'Det.model_path':'ocr-models/PP-OCRv6_det_medium.onnx','Rec.model_type':ModelType.MEDIUM,'Rec.ocr_version':OCRVersion.PPOCRV6,'Rec.model_path':'ocr-models/PP-OCRv6_rec_medium.onnx'}); r=e('ocr-smoke.png'); print(r.txts); assert r.txts and any('123' in t for t in r.txts), 'PP-OCRv6 medium smoke OCR failed'"
+          python -c "import rapidocr,os; from rapidocr import RapidOCR; from rapidocr.utils.typings import ModelType,OCRVersion; d=os.path.join(os.path.dirname(rapidocr.__file__),'models'); e=RapidOCR(params={'Global.log_level':'error','Det.model_type':ModelType.SMALL,'Det.ocr_version':OCRVersion.PPOCRV6,'Det.model_path':os.path.join(d,'PP-OCRv6_det_small.onnx'),'Rec.model_type':ModelType.SMALL,'Rec.ocr_version':OCRVersion.PPOCRV6,'Rec.model_path':os.path.join(d,'PP-OCRv6_rec_small.onnx')}); r=e('ocr-smoke.png'); print(r.txts); assert r.txts and any('123' in t for t in r.txts), 'PP-OCRv6 small smoke OCR failed'"
+
+      # Tesseract مدمج جوه فولدر البرنامج: الكود بيدوّر على tesseract.exe
+      # في BUNDLE_DIR الأول، وفي onedir ده فولدر _internal جوه التثبيت.
+      - name: Bundle Tesseract OCR
+        shell: pwsh
+        working-directory: src-supervisor
+        run: |
+          $url = 'https://github.com/tesseract-ocr/tesseract/releases/download/5.5.6/tesseract-ocr-w64-setup-5.5.6.20261219.exe'
+          $sha = '094084a2c183be3b2d834ae5e15a942ebb85695ea164b1364e50d650c931d7e8'
+          Invoke-WebRequest $url -OutFile tesseract-setup.exe
+          $got = (Get-FileHash tesseract-setup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $sha) { Write-Error "Tesseract installer SHA256 mismatch: $got"; exit 1 }
+          $p = Start-Process .\tesseract-setup.exe -ArgumentList '/S','/D=C:\tesseract-bundle' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Tesseract silent install failed: $($p.ExitCode)"; exit 1 }
+          $src = 'C:\tesseract-bundle'
+          foreach ($f in 'tesseract.exe','tessdata\eng.traineddata','tessdata\configs\tsv') {
+            if (-not (Test-Path "$src\$f")) { Write-Error "Missing Tesseract file: $f"; exit 1 }
+          }
+          New-Item -ItemType Directory -Force tesseract-bundle\tessdata\configs | Out-Null
+          Copy-Item "$src\tesseract.exe" tesseract-bundle\
+          Copy-Item "$src\*.dll" tesseract-bundle\
+          Copy-Item "$src\tessdata\eng.traineddata" tesseract-bundle\tessdata\
+          Copy-Item "$src\tessdata\configs\tsv" tesseract-bundle\tessdata\configs\
+          & .\tesseract-bundle\tesseract.exe --version
+          python -c "from PIL import Image,ImageDraw,ImageFont; im=Image.new('RGB',(700,140),'white'); ImageDraw.Draw(im).text((20,40),'AMOUNT 123.45',fill='black',font=ImageFont.load_default(size=48)); im.save('tess-smoke.png')"
+          $env:TESSDATA_PREFIX = 'C:\nonexistent-tessdata'
+          $out = & .\tesseract-bundle\tesseract.exe tess-smoke.png stdout --psm 6 -l eng --tessdata-dir .\tesseract-bundle\tessdata tsv
+          if (($out -join "`n") -notmatch '123') { Write-Error "Bundled Tesseract smoke OCR failed"; $out; exit 1 }
+          $mb = [math]::Round((Get-ChildItem tesseract-bundle -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          Write-Host "Bundled Tesseract OK ($mb MB before compression)"
+
+      - name: Check source files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile src-staff/collect.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m py_compile src-supervisor/collect.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($dir in 'src-staff','src-supervisor') {
+            foreach ($f in 'collect.py','app.ico','pdftotext.exe') {
+              if (-not (Test-Path "$dir/$f")) { Write-Error "Missing required file: $dir/$f"; exit 1 }
+            }
+            if (-not (Test-Path "$dir/SumatraPDF.exe")) { Write-Warning "$dir/SumatraPDF.exe not found: printing falls back to default Windows printing." }
+          }
+
+      # onedir: البرنامج بملفاته جوه فولدر التثبيت (exe + _internal)،
+      # مش ملف واحد بيفك نفسه في TEMP كل مرة يفتح.
+      - name: Build staff onedir
+        shell: pwsh
+        working-directory: src-staff
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pyArgs = @(
+            '--clean','--noconsole','--onedir',
+            '--name','A2R_SYSTEM',
+            '--icon=app.ico',
+            '--add-data','app.ico;.',
+            '--add-binary','pdftotext.exe;.',
+            '--collect-all','reportlab',
+            '--collect-all','arabic_reshaper',
+            '--collect-all','bidi',
+            '--hidden-import','pypdf',
+            '--hidden-import','openpyxl',
+            '--hidden-import','hmac',
+            '--hidden-import','PySide6.QtSvg',
+            '--exclude-module','tkinter',
+            '--exclude-module','customtkinter'
+          )
+          if (Test-Path 'SumatraPDF.exe') { $pyArgs += @('--add-binary','SumatraPDF.exe;.') }
+          $pyArgs += 'collect.py'
+          python -m PyInstaller @pyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in 'dist/A2R_SYSTEM/A2R_SYSTEM.exe','dist/A2R_SYSTEM/_internal/pdftotext.exe','dist/A2R_SYSTEM/_internal/app.ico') {
+            if (-not (Test-Path $f)) { Write-Error "Onedir output missing: $f"; exit 1 }
+          }
+          if ((Test-Path 'SumatraPDF.exe') -and -not (Test-Path 'dist/A2R_SYSTEM/_internal/SumatraPDF.exe')) {
+            Write-Error 'Onedir output missing: dist/A2R_SYSTEM/_internal/SumatraPDF.exe'; exit 1
+          }
+          $files = Get-ChildItem 'dist/A2R_SYSTEM' -Recurse -File
+          $mb = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 1)
+          Write-Host "Staff onedir OK: $($files.Count) files, $mb MB installed"
+
+      - name: Build supervisor onedir
+        shell: pwsh
+        working-directory: src-supervisor
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pyArgs = @(
+            '--clean','--noconsole','--onedir',
+            '--name','A2R_SYSTEM_Supervisor',
+            '--icon=app.ico',
+            '--add-data','app.ico;.',
+            '--add-binary','pdftotext.exe;.',
+            '--collect-all','reportlab',
+            '--collect-all','arabic_reshaper',
+            '--collect-all','bidi',
+            '--collect-all','rapidocr',
+            '--add-data','ocr-models;ocr-models',
+            '--collect-all','onnxruntime',
+            '--collect-all','pypdfium2',
+            '--hidden-import','pypdf',
+            '--hidden-import','openpyxl',
+            '--hidden-import','hmac',
+            '--hidden-import','PySide6.QtSvg',
+            '--hidden-import','cv2',
+            '--exclude-module','tkinter',
+            '--exclude-module','customtkinter'
+          )
+          if (Test-Path 'SumatraPDF.exe') { $pyArgs += @('--add-binary','SumatraPDF.exe;.') }
+          foreach ($f in Get-ChildItem 'tesseract-bundle' -File) { $pyArgs += @('--add-binary', "$($f.FullName);.") }
+          $pyArgs += @('--add-data','tesseract-bundle\tessdata\eng.traineddata;tessdata')
+          $pyArgs += @('--add-data','tesseract-bundle\tessdata\configs\tsv;tessdata\configs')
+          $pyArgs += 'collect.py'
+          python -m PyInstaller @pyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = 'dist/A2R_SYSTEM_Supervisor'
+          foreach ($f in "$root/A2R_SYSTEM_Supervisor.exe","$root/_internal/pdftotext.exe","$root/_internal/app.ico","$root/_internal/tesseract.exe","$root/_internal/tessdata/eng.traineddata","$root/_internal/tessdata/configs/tsv","$root/_internal/ocr-models/PP-OCRv6_det_medium.onnx","$root/_internal/ocr-models/PP-OCRv6_rec_medium.onnx") {
+            if (-not (Test-Path $f)) { Write-Error "Onedir output missing: $f"; exit 1 }
+          }
+          if ((Test-Path 'SumatraPDF.exe') -and -not (Test-Path "$root/_internal/SumatraPDF.exe")) {
+            Write-Error "Onedir output missing: $root/_internal/SumatraPDF.exe"; exit 1
+          }
+          foreach ($name in 'PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx') {
+            if (-not (Get-ChildItem "$root/_internal" -Recurse -File -Filter $name | Select-Object -First 1)) {
+              Write-Error "Onedir output missing small model: $name"; exit 1
+            }
+          }
+          $files = Get-ChildItem $root -Recurse -File
+          $mb = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 1)
+          Write-Host "Supervisor onedir OK: $($files.Count) files, $mb MB installed"
 
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y
 
-      - name: Build per-user installers
+      - name: Build per-user onedir installers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { Write-Error 'ISCC not found'; exit 1 }
-          & $iscc "/DVersion=$env:STAFF_VER" "/DSourceExe=$env:STAFF_EXE" installer/A2R_SYSTEM.iss
+          $staffDir = (Resolve-Path 'src-staff/dist/A2R_SYSTEM').Path
+          $supDir = (Resolve-Path 'src-supervisor/dist/A2R_SYSTEM_Supervisor').Path
+          & $iscc "/DVersion=$env:STAFF_VER" "/DSourceDir=$staffDir" installer/A2R_SYSTEM.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $iscc "/DVersion=$env:SUP_VER" "/DSourceExe=$env:SUP_EXE" installer/A2R_SYSTEM_Supervisor.iss
+          & $iscc "/DVersion=$env:SUP_VER" "/DSourceDir=$supDir" installer/A2R_SYSTEM_Supervisor.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist-installer/*.exe | ForEach-Object { Write-Host "$($_.Name) $([math]::Round($_.Length/1MB,1)) MB" }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: A2R SYSTEM installers ${{ env.STAFF_VER }} ${{ env.SUP_VER }}
+          name: A2R SYSTEM onedir installers ${{ env.STAFF_VER }} ${{ env.SUP_VER }}
           path: dist-installer/*.exe
 
-      - name: Publish installer release
+      - name: Publish onedir installer release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "installer-$env:STAFF_VER-$env:SUP_VER"
+          $tag = "installer-onedir-$env:STAFF_VER-$env:SUP_VER"
           $files = (Get-ChildItem dist-installer/*.exe).FullName
+          $notes = @"
+          Per-user onedir installers (no admin for install or update).
+          The program is installed with its files in the install folder (exe + _internal); it no longer unpacks a onefile exe into TEMP on every start.
+          Staff $env:STAFF_VER from main $env:STAFF_SHA, Supervisor $env:SUP_VER from supervisor-cards $env:SUP_SHA.
+          Close the old program before running an update installer. Data and archive stay outside the install folder.
+          Built from installer branch ${{ github.sha }}
+          "@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
           } else {
-            gh release create $tag @files --title "A2R SYSTEM installers $env:STAFF_VER / Supervisor $env:SUP_VER" --notes "Per-user installers (no admin for install or update). Staff $env:STAFF_VER from $env:STAFF_TAG, Supervisor $env:SUP_VER from $env:SUP_TAG. Built from installer branch ${{ github.sha }}"
+            gh release create $tag @files --title "A2R SYSTEM onedir installers $env:STAFF_VER / Supervisor $env:SUP_VER" --notes $notes
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
