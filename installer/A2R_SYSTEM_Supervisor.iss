@@ -35,9 +35,9 @@ Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 
 [Components]
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
-Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — لليوزر بس، من غير أدمن"; Types: custom
-Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 90x57 — بيطلب أدمن ليه هو بس"; Types: custom
-Name: "excel"; Description: "إكسل أحدث إصدار (Microsoft 365 — إكسل بس)"; Types: custom
+Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
+Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 90x57 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
+Name: "excel"; Description: "إكسل أحدث إصدار (Microsoft 365 — إكسل بس، أوفلاين جوه الإنستولر)"; Types: custom
 
 [Tasks]
 Name: "desktopicon"; Description: "إنشاء اختصار على سطح المكتب"; GroupDescription: "اختصارات:"
@@ -49,8 +49,13 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: console
 Source: "extras\install-chrome115.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: chrome115
+Source: "extras\payload\chrome-win64.zip"; DestDir: "{tmp}\payload"; Flags: deleteafterinstall; Components: chrome115
+Source: "extras\payload\chrome-win64.zip.sha256"; DestDir: "{tmp}\payload"; Flags: deleteafterinstall; Components: chrome115
 Source: "extras\install-printer-xp80t.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: printer
+Source: "extras\payload\printer\XPrinterDriverSetup.exe"; DestDir: "{tmp}\payload\printer"; Flags: deleteafterinstall; Components: printer
+Source: "extras\payload\printer\XPrinterDriverSetup.exe.sha256"; DestDir: "{tmp}\payload\printer"; Flags: deleteafterinstall; Components: printer
 Source: "extras\install-excel-latest.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: excel
+Source: "extras\payload\excel\*"; DestDir: "{tmp}\payload\excel"; Flags: deleteafterinstall recursesubdirs createallsubdirs; Components: excel
 
 [Icons]
 Name: "{userprograms}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"
