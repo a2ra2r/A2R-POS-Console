@@ -298,6 +298,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $iscc "/DVersion=$env:SUP_VER" "/DSourceDir=$supDir" installer/A2R_SYSTEM_Supervisor.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc "/DVersion=$env:STAFF_VER" "/DSourceDir=$staffDir" /DConsoleOnly installer/A2R_SYSTEM.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc "/DVersion=$env:SUP_VER" "/DSourceDir=$supDir" /DConsoleOnly installer/A2R_SYSTEM_Supervisor.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist-installer/* | ForEach-Object { Write-Host "$($_.Name) $([math]::Round($_.Length/1MB,1)) MB"; if ($_.Length -ge 2GB) { Write-Error "Release asset too large: $($_.Name)"; exit 1 } }
 
       - uses: actions/upload-artifact@v4
@@ -316,7 +320,7 @@ jobs:
           Per-user onedir installers (no admin for install or update).
           The program is installed with its files in the install folder (exe + _internal); it no longer unpacks a onefile exe into TEMP on every start.
           Staff $env:STAFF_VER from main $env:STAFF_SHA, Supervisor $env:SUP_VER from supervisor-cards $env:SUP_SHA.
-          Optional extras are bundled offline inside setup (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative, per-user with no admin); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
+          ConsoleOnly setups contain the console alone (no extras, much smaller). Optional extras are bundled offline inside the full setups (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative, per-user with no admin); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
           Built from installer branch ${{ github.sha }}
           "@
           gh release view $tag *> $null
