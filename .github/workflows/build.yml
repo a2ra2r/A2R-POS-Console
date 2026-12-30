@@ -323,10 +323,17 @@ jobs:
           ConsoleOnly setups contain the console alone (no extras, much smaller). Optional extras are bundled offline inside the full setups (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative, per-user with no admin); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
           Built from installer branch ${{ github.sha }}
           "@
+          # تنظيم الإصدارات: الإنستولر ما بيبقاش Latest (Latest لليوزر الموظفين)، وآخر إصدارين إنستولر بس.
+          $title = "إنستولر — يوزر $env:STAFF_VER / مشرف $env:SUP_VER"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title $title --latest=false
           } else {
-            gh release create $tag @files --title "A2R SYSTEM onedir installers $env:STAFF_VER / Supervisor $env:SUP_VER" --notes $notes
+            gh release create $tag @files --latest=false --title $title --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rels = gh release list --limit 100 --json tagName,publishedAt | ConvertFrom-Json
+          $old = $rels | Where-Object { $_.tagName -like "installer-*" } | Sort-Object { [datetime]$_.publishedAt } -Descending | Select-Object -Skip 2
+          foreach ($r in $old) { gh release delete $r.tagName --yes --cleanup-tag }
