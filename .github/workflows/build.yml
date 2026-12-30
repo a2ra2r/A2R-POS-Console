@@ -25,6 +25,7 @@ jobs:
           if ($v -notmatch '^[A-Za-z0-9._-]+$') { Write-Error "Bad APP_VERSION: $v"; exit 1 }
           "APP_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "EXE_NAME=A2R_SYSTEM_${v}_Generic.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SETUP_NAME=A2R_SYSTEM_${v}_Generic_Setup.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Version: $v"
 
       - uses: actions/setup-python@v5
@@ -41,7 +42,7 @@ jobs:
         shell: pwsh
         run: |
           python -m py_compile collect.py
-          foreach ($f in 'collect.py','app.ico','pdftotext.exe') {
+          foreach ($f in 'collect.py','app.ico','pdftotext.exe','installer/A2R_SYSTEM_Generic.iss') {
             if (-not (Test-Path $f)) { Write-Error "Missing required file: $f"; exit 1 }
           }
           if (-not (Test-Path 'SumatraPDF.exe')) { Write-Warning "SumatraPDF.exe not found: printing falls back to default Windows printing." }
@@ -75,10 +76,52 @@ jobs:
         run: |
           Copy-Item "dist/A2R POS Console.exe" "dist/$env:EXE_NAME"
 
+      - name: Build onedir for installer
+        shell: pwsh
+        run: |
+          $pyArgs = @(
+            '--clean','--noconsole','--onedir',
+            '--name','A2R_SYSTEM_Generic',
+            '--distpath','dist-onedir',
+            '--icon=app.ico',
+            '--add-data','app.ico;.',
+            '--add-binary','pdftotext.exe;.',
+            '--collect-all','reportlab',
+            '--collect-all','arabic_reshaper',
+            '--collect-all','bidi',
+            '--hidden-import','pypdf',
+            '--hidden-import','openpyxl',
+            '--hidden-import','hmac',
+            '--hidden-import','PySide6.QtSvg',
+            '--exclude-module','tkinter',
+            '--exclude-module','customtkinter'
+          )
+          if (Test-Path 'SumatraPDF.exe') { $pyArgs += @('--add-binary','SumatraPDF.exe;.') }
+          $pyArgs += 'collect.py'
+          python -m PyInstaller @pyArgs
+          if (-not (Test-Path "dist-onedir/A2R_SYSTEM_Generic/A2R_SYSTEM_Generic.exe")) { Write-Error "Onedir build failed"; exit 1 }
+          if (-not (Test-Path "dist-onedir/A2R_SYSTEM_Generic/_internal")) { Write-Error "Onedir _internal missing"; exit 1 }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { Write-Error 'ISCC not found'; exit 1 }
+          & $iscc "/DVersion=$env:APP_VERSION" "/DSourceDir=$PWD\dist-onedir\A2R_SYSTEM_Generic" installer/A2R_SYSTEM_Generic.iss
+          if (-not (Test-Path "dist-installer/$env:SETUP_NAME")) { Write-Error "Installer build failed"; exit 1 }
+          $mb = [math]::Round((Get-Item "dist-installer/$env:SETUP_NAME").Length / 1MB, 1)
+          Write-Host "Generic installer OK: $mb MB"
+
       - uses: actions/upload-artifact@v4
         with:
           name: A2R SYSTEM Generic ${{ env.APP_VERSION }}
-          path: dist/${{ env.EXE_NAME }}
+          path: |
+            dist/${{ env.EXE_NAME }}
+            dist-installer/${{ env.SETUP_NAME }}
 
       - name: Publish release (keep latest two)
         shell: pwsh
@@ -86,6 +129,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "generic-build-${{ github.run_number }}"
-          gh release create $tag "dist/$env:EXE_NAME" --title "A2R SYSTEM Generic $env:APP_VERSION (generic build ${{ github.run_number }})" --notes "نسخة عامة تشتغل في أي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة، التسجيل اختياري من الميني واسم الوحدة من الإيصال لو ما اتسجلش. باسورد اليوزر a2r وباسورد المشرف زي ما هو. Built from ${{ github.sha }}"
+          gh release create $tag "dist/$env:EXE_NAME" "dist-installer/$env:SETUP_NAME" --title "A2R SYSTEM Generic $env:APP_VERSION (generic build ${{ github.run_number }})" --notes "نسخة عامة تشتغل في أي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة، التسجيل اختياري من الميني واسم الوحدة من الإيصال لو ما اتسجلش. باسورد اليوزر a2r وباسورد المشرف زي ما هو. ملف Setup إنستولر لليوزر من غير أدمن (فولدر منفصل A2R SYSTEM Generic، ما بيبدلش نسخة الموظفين) وملف Generic.exe نسخة مباشرة. Built from ${{ github.sha }}"
           $old = gh release list --limit 100 --json tagName --jq '.[].tagName' | Where-Object { $_ -like "generic-build-*" } | Select-Object -Skip 2
           foreach ($t in $old) { gh release delete $t --yes --cleanup-tag }
