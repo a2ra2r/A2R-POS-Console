@@ -1,8 +1,8 @@
-name: Build A2R POS Console
+name: Build A2R SYSTEM Generic
 
 on:
   push:
-    branches: [ main ]
+    branches: [ generic-user ]
   workflow_dispatch:
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
           $v = $m.Matches[0].Groups[1].Value
           if ($v -notmatch '^[A-Za-z0-9._-]+$') { Write-Error "Bad APP_VERSION: $v"; exit 1 }
           "APP_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "EXE_NAME=A2R_SYSTEM_$v.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXE_NAME=A2R_SYSTEM_${v}_Generic.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Version: $v"
 
       - uses: actions/setup-python@v5
@@ -77,7 +77,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: A2R SYSTEM ${{ env.APP_VERSION }}
+          name: A2R SYSTEM Generic ${{ env.APP_VERSION }}
           path: dist/${{ env.EXE_NAME }}
 
       - name: Publish release (keep latest two)
@@ -85,7 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "build-${{ github.run_number }}"
-          gh release create $tag "dist/$env:EXE_NAME" --title "A2R SYSTEM $env:APP_VERSION (build ${{ github.run_number }})" --notes "A2R SYSTEM $env:APP_VERSION - Built from ${{ github.sha }}"
-          $old = gh release list --limit 100 --json tagName --jq '.[].tagName' | Where-Object { $_ -like "build-*" } | Select-Object -Skip 2
+          $tag = "generic-build-${{ github.run_number }}"
+          gh release create $tag "dist/$env:EXE_NAME" --title "A2R SYSTEM Generic $env:APP_VERSION (generic build ${{ github.run_number }})" --notes "نسخة عامة تشتغل في أي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة، التسجيل اختياري من الميني واسم الوحدة من الإيصال لو ما اتسجلش. باسورد اليوزر a2r وباسورد المشرف زي ما هو. Built from ${{ github.sha }}"
+          $old = gh release list --limit 100 --json tagName --jq '.[].tagName' | Where-Object { $_ -like "generic-build-*" } | Select-Object -Skip 2
           foreach ($t in $old) { gh release delete $t --yes --cleanup-tag }
