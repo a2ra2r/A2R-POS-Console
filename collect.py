@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v226"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
+APP_VERSION = "v228"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -30640,34 +30640,65 @@ class MainWindow(QWidget, core.ConsoleLogic):
         if getattr(self, "_usb_first_click_busy", False):
             return
         self._usb_first_click_busy = True
-        quiet_toast(T2("نقل ملفات USB", "USB file transfer"),
-                    T2("جاري التأكد من مساعد الـ USB…", "Checking the USB helper…"), 4000)
+        # يوزر/ميني: مفيش أي حاجة تظهر غير طلب باسورد الأدمن أول مرة بس
+        _quiet = (not self.is_supervisor) or getattr(self, "is_mini_mode", False)
+        if not _quiet:
+            quiet_toast(T2("نقل ملفات USB", "USB file transfer"),
+                        T2("جاري التأكد من مساعد الـ USB…", "Checking the USB helper…"), 4000)
         def _work():
             try:
-                try:
-                    r = usb_parse_reply(usb_pipe_cmd("STATUS", timeout=3))
-                except Exception:
-                    r = {"ok": False}
+                r = {"ok": False}
+                for _try in range(3):
+                    try:
+                        r = usb_parse_reply(usb_pipe_cmd("STATUS", timeout=10))
+                    except Exception:
+                        r = {"ok": False}
+                    if r.get("ok"):
+                        break
                 if r.get("ok"):
                     self.run_on_main(lambda: (setattr(self, "_usb_first_click_busy", False), _open()))
                     return
-                # أول مرة: تفعيل بأدمن الجهاز من دوسة الفلاشة نفسها
-                ok, m = self._usb_sup_work("activate")
-                def _after():
-                    self._usb_first_click_busy = False
-                    self._usb_refresh_ui(); self._usb_status_async()
-                    if ok:
-                        quiet_toast(T2("نقل ملفات USB", "USB file transfer"), m, 6000)
-                    else:
-                        messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"), m, parent=parent)
-                    _open()
-                self.run_on_main(_after)
+                if _quiet:
+                    ok, m = self._usb_sup_work("activate")
+                    def _after_q():
+                        self._usb_first_click_busy = False
+                        self._usb_refresh_ui(); self._usb_status_async()
+                        if ok:
+                            _open()
+                        else:
+                            _log_silent("usb_first_activate", Exception(str(m)))
+                    self.run_on_main(_after_q)
+                    return
+                # مشرف: نسأل الأول، وبعد الموافقة بس نطلب أدمن الجهاز
+                def _ask():
+                    if not messagebox.askyesno(
+                            T2("نقل ملفات USB", "USB file transfer"),
+                            T2("مساعد الـ USB مش مفعّل على الجهاز ده. التفعيل هيطلب صلاحيات أدمن الجهاز مرة واحدة. أكمّل؟",
+                               "The USB helper is not activated on this device. Activation will ask for device admin rights once. Continue?"),
+                            parent=parent):
+                        self._usb_first_click_busy = False
+                        return
+                    def _act():
+                        ok, m = self._usb_sup_work("activate")
+                        def _after():
+                            self._usb_first_click_busy = False
+                            self._usb_refresh_ui(); self._usb_status_async()
+                            if ok:
+                                quiet_toast(T2("نقل ملفات USB", "USB file transfer"), m, 6000)
+                                _open()
+                            else:
+                                messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"), m, parent=parent)
+                        self.run_on_main(_after)
+                    threading.Thread(target=_act, daemon=True, name="usb-first-activate").start()
+                self.run_on_main(_ask)
             except Exception as e:
                 def _err():
                     self._usb_first_click_busy = False
-                    messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"),
-                                         usb_err_text(str(e)), parent=parent)
-                    _open()
+                    if _quiet:
+                        _log_silent("usb_first_click", e)
+                    else:
+                        messagebox.showerror(T2("نقل ملفات USB", "USB file transfer"),
+                                             usb_err_text(str(e)), parent=parent)
                 self.run_on_main(_err)
         threading.Thread(target=_work, daemon=True, name="usb-first-click").start()
 
@@ -31360,7 +31391,6 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 if not getattr(sys, "frozen", False):
                     return False, T2("التفعيل لازم من نسخة البرنامج الـ exe", "Activation must run from the console exe")
                 pkg = ensure_usb_helper_package()
-                self.run_on_main(lambda: _startfile(USB_HELPER_DIR))
                 params = '/install /helper-folder "%s" /console "%s" /expect-sha256 %s' % (
                     USB_HELPER_DIR, exe, USB_HELPER_SHA256)
                 code = usb_run_elevated(pkg, params, timeout=300)
