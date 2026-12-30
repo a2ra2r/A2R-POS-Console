@@ -1,9 +1,9 @@
-; A2R SYSTEM Supervisor - per-user installer (no admin for install or update)
+; A2R SYSTEM Supervisor - per-user onedir installer (no admin for install or update)
 #ifndef Version
   #define Version "v223"
 #endif
-#ifndef SourceExe
-  #define SourceExe "..\payload\supervisor\A2R_SYSTEM_v223.exe"
+#ifndef SourceDir
+  #define SourceDir "..\src-supervisor\dist\A2R_SYSTEM_Supervisor"
 #endif
 
 [Setup]
@@ -18,7 +18,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist-installer
-OutputBaseFilename=A2R_SYSTEM_{#Version}_Supervisor_Setup
+OutputBaseFilename=A2R_SYSTEM_{#Version}_Supervisor_Onedir_Setup
 SetupIconFile=..\app.ico
 UninstallDisplayIcon={app}\A2R_SYSTEM_Supervisor.exe
 Compression=lzma2/max
@@ -32,8 +32,12 @@ CreateUninstallRegKey=yes
 [Tasks]
 Name: "desktopicon"; Description: "إنشاء اختصار على سطح المكتب"; GroupDescription: "اختصارات:"
 
+[InstallDelete]
+; تحديث onedir: شيل ملفات النسخة القديمة الأول عشان ما يفضلش ملف زائد
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "A2R_SYSTEM_Supervisor.exe"; Flags: ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"
