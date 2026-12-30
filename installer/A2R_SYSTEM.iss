@@ -23,6 +23,9 @@ SetupIconFile=..\app.ico
 UninstallDisplayIcon={app}\A2R_SYSTEM.exe
 Compression=lzma2/max
 SolidCompression=yes
+DiskSpanning=yes
+DiskSliceSize=1800000000
+SlicesPerDisk=1
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
@@ -36,7 +39,7 @@ Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 [Components]
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
 Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
-Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 90x57 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
+Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 57x90 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
 Name: "excel"; Description: "إكسل أحدث إصدار (Microsoft 365 — إكسل بس، أوفلاين جوه الإنستولر)"; Types: custom
 
 [Tasks]
@@ -63,6 +66,6 @@ Name: "{userdesktop}\A2R SYSTEM"; Filename: "{app}\A2R_SYSTEM.exe"; Tasks: deskt
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-chrome115.ps1"""; StatusMsg: "تثبيت جوجل كروم 115 لليوزر..."; Flags: waituntilterminated; Components: chrome115
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-printer-xp80t.ps1"""; StatusMsg: "تثبيت تعريف البرنتر ومقاس 90x57..."; Flags: waituntilterminated; Components: printer
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-printer-xp80t.ps1"""; StatusMsg: "تثبيت تعريف البرنتر ومقاس 57x90..."; Flags: waituntilterminated; Components: printer
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-excel-latest.ps1"""; StatusMsg: "تثبيت إكسل أحدث إصدار..."; Flags: waituntilterminated; Components: excel
 Filename: "{app}\A2R_SYSTEM.exe"; Description: "تشغيل A2R SYSTEM"; Flags: nowait postinstall skipifsilent

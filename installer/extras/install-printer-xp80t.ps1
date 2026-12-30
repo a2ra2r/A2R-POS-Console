@@ -1,4 +1,4 @@
-# Xprinter XP-80T driver + custom paper size 90x57 mm, OFFLINE payload
+# Xprinter XP-80T driver + custom paper size 57x90 mm, OFFLINE payload
 # bundled in setup at build time. Only component that asks for admin.
 # No internet needed on the device.
 $ErrorActionPreference = 'Stop'
@@ -29,7 +29,7 @@ try {
     Start-Process $setup -Wait
     $printer = Get-XpPrinter
   }
-  $formName = '90x57'
+  $formName = '57x90'
   Add-Type -Namespace A2R -Name PrintForms -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("winspool.drv", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
 public static extern bool AddFormW(string pName, int Level, ref FORM_INFO_1 pForm);
@@ -45,13 +45,13 @@ public struct RECT { public int left; public int top; public int right; public i
   $form = New-Object A2R.PrintForms+FORM_INFO_1
   $form.Flags = 0; $form.pName = $formName
   $form.Size = New-Object A2R.PrintForms+SIZE
-  $form.Size.cx = 90000; $form.Size.cy = 57000
+  $form.Size.cx = 57000; $form.Size.cy = 90000
   $form.ImageableArea = New-Object A2R.PrintForms+RECT
   $form.ImageableArea.left = 0; $form.ImageableArea.top = 0
-  $form.ImageableArea.right = 90000; $form.ImageableArea.bottom = 57000
+  $form.ImageableArea.right = 57000; $form.ImageableArea.bottom = 90000
   [void][A2R.PrintForms]::DeleteFormW($null, $formName)
   if ([A2R.PrintForms]::AddFormW($null, 1, [ref]$form)) {
-    Write-Host "Custom paper size $formName (90x57 mm) added."
+    Write-Host "Custom paper size $formName (57x90 mm) added."
   } else {
     Write-Host "Could not add custom paper size $formName (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
   }
@@ -63,7 +63,7 @@ public struct RECT { public int left; public int top; public int right; public i
       Write-Host "Paper size $formName is added; pick it once in '$($printer.Name)' printing preferences if it is not the default yet."
     }
   } else {
-    Write-Host 'Driver setup did not create the XP-80 printer yet. Connect the printer by USB, finish the Xprinter setup (XP-80C), then run this component again - the 90x57 size is already added.'
+    Write-Host 'Driver setup did not create the XP-80 printer yet. Connect the printer by USB, finish the Xprinter setup (XP-80C), then run this component again - the 57x90 size is already added.'
     Read-Host 'Press Enter to close'
   }
 } catch {
