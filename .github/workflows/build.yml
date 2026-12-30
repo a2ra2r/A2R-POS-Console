@@ -249,12 +249,20 @@ jobs:
             } else { Write-Host 'Official driver URL did not return a zip' }
           } catch { Write-Host "Official driver download failed: $($_.Exception.Message)" }
           if (-not $gotDriver) {
-            Invoke-WebRequest 'https://www.xprinter.com.ua/image/data/tovar/download/XPrinter%20Driver%20Setup%20V7.77.rar' -OutFile driver.rar -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-            choco install 7zip --no-progress -y | Out-Null
-            & 'C:\Program Files\7-Zip\7z.exe' x driver.rar -odriver-x -y | Out-Null
-            $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
-            if (-not $exe) { Write-Error 'Printer driver exe not found in fallback archive'; exit 1 }
-            Copy-Item $exe.FullName $driverExe; $gotDriver = $true
+            try {
+              Invoke-WebRequest 'https://www.xprinter.com.ua/image/data/tovar/download/XPrinter%20Driver%20Setup%20V7.77.rar' -OutFile driver.rar -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+              $rh = [IO.File]::ReadAllBytes((Resolve-Path driver.rar))[0..3]
+              if ($rh[0] -ne 0x52 -or $rh[1] -ne 0x61 -or $rh[2] -ne 0x72 -or $rh[3] -ne 0x21) { throw 'Fallback URL did not return a rar' }
+              choco install 7zip --no-progress -y | Out-Null
+              & 'C:\Program Files\7-Zip\7z.exe' x driver.rar -odriver-x -y | Out-Null
+              $exe = Get-ChildItem driver-x -Recurse -Filter '*.exe' | Select-Object -First 1
+              if ($exe) { Copy-Item $exe.FullName $driverExe; $gotDriver = $true }
+            } catch { Write-Host "Regional driver download failed: $($_.Exception.Message)" }
+          }
+          if (-not $gotDriver) {
+            # Third source: direct exe (XPrinter Driver Setup V7.77, 3.7 MB)
+            Invoke-WebRequest 'https://yespos.uz/downloads/get?b=28' -OutFile $driverExe -UseBasicParsing -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+            $gotDriver = $true
           }
           $dh = [IO.File]::ReadAllBytes((Resolve-Path $driverExe))[0..1]
           if ($dh[0] -ne 0x4D -or $dh[1] -ne 0x5A -or (Get-Item $driverExe).Length -lt 1MB) {
@@ -309,12 +317,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $iscc "/DVersion=$env:SUP_VER" "/DSourceDir=$supDir" installer/A2R_SYSTEM_Supervisor.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem dist-installer/*.exe | ForEach-Object { Write-Host "$($_.Name) $([math]::Round($_.Length/1MB,1)) MB" }
+          Get-ChildItem dist-installer/* | ForEach-Object { Write-Host "$($_.Name) $([math]::Round($_.Length/1MB,1)) MB"; if ($_.Length -ge 2GB) { Write-Error "Release asset too large: $($_.Name)"; exit 1 } }
 
       - uses: actions/upload-artifact@v4
         with:
           name: A2R SYSTEM onedir installers ${{ env.STAFF_VER }} ${{ env.SUP_VER }}
-          path: dist-installer/*.exe
+          path: dist-installer/*
 
       - name: Publish onedir installer release
         shell: pwsh
@@ -322,12 +330,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "installer-onedir-$env:STAFF_VER-$env:SUP_VER"
-          $files = (Get-ChildItem dist-installer/*.exe).FullName
+          $files = (Get-ChildItem dist-installer/* -File).FullName
           $notes = @"
           Per-user onedir installers (no admin for install or update).
           The program is installed with its files in the install folder (exe + _internal); it no longer unpacks a onefile exe into TEMP on every start.
           Staff $env:STAFF_VER from main $env:STAFF_SHA, Supervisor $env:SUP_VER from supervisor-cards $env:SUP_SHA.
-          Close the old program before running an update installer. Data and archive stay outside the install folder.
+          Download ALL files (setup exe + .bin slices) into one folder before running setup; slices keep every release asset under the 2 GiB limit (Excel offline payload). Close the old program before running an update installer. Data and archive stay outside the install folder.
           Built from installer branch ${{ github.sha }}
           "@
           gh release view $tag *> $null
