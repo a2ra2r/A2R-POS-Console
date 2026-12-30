@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v231"  # لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v233"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v232"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
+APP_VERSION = "v233"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
 APP_OWNER = "A2R"
 
 _SILENT_SEEN = {}
@@ -9655,7 +9655,7 @@ def reprint_allowed(rec, is_sup):
 
 
 EMPLOYEE_HASHES = {
-    "05f4864771acdcc7eace3db592b2a46be867e28332dbd78e34752e51f446c1f1",  # يوزر a2r بس
+    "922da9fd247cabfaa88ac472af4e4910cab8b5a5cd1f243ce15a9cd80b844384",  # يوزر a2r بس (sha256)
 }
 
 # v118: باسوردات الموظفين على الجهاز = PBKDF2 بـ salt خاص بالجهاز (جدول emp_pw). أول دخول ناجح بالطريقة القديمة
