@@ -18,7 +18,11 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist-installer
+#ifdef ConsoleOnly
+OutputBaseFilename=A2R_SYSTEM_{#Version}_Supervisor_Onedir_Setup_ConsoleOnly
+#else
 OutputBaseFilename=A2R_SYSTEM_{#Version}_Supervisor_Onedir_Setup
+#endif
 SetupIconFile=..\app.ico
 UninstallDisplayIcon={app}\A2R_SYSTEM_Supervisor.exe
 Compression=lzma2/max
@@ -35,9 +39,13 @@ Name: "custom"; Description: "اختيار اللي ينزل"; Flags: iscustom
 
 [Components]
 Name: "console"; Description: "الكونسول {#Version}"; Types: console custom; Flags: fixed
+#ifndef ConsoleOnly
 Name: "chrome115"; Description: "جوجل كروم 115.0.5790.102 (64-bit) — أوفلاين جوه الإنستولر، لليوزر بس من غير أدمن"; Types: custom
+#ifndef ConsoleOnly
 Name: "printer"; Description: "تعريف برنتر Xprinter XP-80T + مقاس 57x90 — أوفلاين، بيطلب أدمن ليه هو بس"; Types: custom
+#ifndef ConsoleOnly
 Name: "onlyoffice"; Description: "بديل إكسل ONLYOFFICE (بيفتح ملفات xlsx، أوفلاين جوه الإنستولر، من غير ترخيص — لليوزر بس من غير أدمن)"; Types: custom
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "إنشاء اختصار على سطح المكتب"; GroupDescription: "اختصارات:"
@@ -48,6 +56,7 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: console
+#ifndef ConsoleOnly
 Source: "extras\install-chrome115.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: chrome115
 Source: "extras\payload\chrome-win64.zip"; DestDir: "{tmp}\payload"; Flags: deleteafterinstall; Components: chrome115
 Source: "extras\payload\chrome-win64.zip.sha256"; DestDir: "{tmp}\payload"; Flags: deleteafterinstall; Components: chrome115
@@ -57,13 +66,16 @@ Source: "extras\payload\printer\XPrinterDriverSetup.exe.sha256"; DestDir: "{tmp}
 Source: "extras\install-onlyoffice.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: onlyoffice
 Source: "extras\payload\onlyoffice\DesktopEditors_x64.zip"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
 Source: "extras\payload\onlyoffice\DesktopEditors_x64.zip.sha256"; DestDir: "{tmp}\payload\onlyoffice"; Flags: deleteafterinstall; Components: onlyoffice
+#endif
 
 [Icons]
 Name: "{userprograms}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"
 Name: "{userdesktop}\A2R SYSTEM Supervisor"; Filename: "{app}\A2R_SYSTEM_Supervisor.exe"; Tasks: desktopicon
 
 [Run]
+#ifndef ConsoleOnly
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-chrome115.ps1"""; StatusMsg: "تثبيت جوجل كروم 115 لليوزر..."; Flags: waituntilterminated; Components: chrome115
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-printer-xp80t.ps1"""; StatusMsg: "تثبيت تعريف البرنتر ومقاس 57x90..."; Flags: waituntilterminated; Components: printer
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-onlyoffice.ps1"""; StatusMsg: "تثبيت بديل إكسل ONLYOFFICE..."; Flags: waituntilterminated; Components: onlyoffice
+#endif
 Filename: "{app}\A2R_SYSTEM_Supervisor.exe"; Description: "تشغيل A2R SYSTEM Supervisor"; Flags: nowait postinstall skipifsilent
