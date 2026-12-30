@@ -1,0 +1,81 @@
+name: Organize console releases
+
+# تشغيل يدوي بس: بينظّم إصدارات الكونسول الموجودة.
+# آخر إصدارين من كل نوع (يوزر موظفين / مشرف / إنستولر / نسخة عامة)،
+# عناوين عربي واضحة، وLatest لليوزر الموظفين بس. المسودات ما بتتلمسش.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  organize:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Organize releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $all = gh api "repos/$repo/releases?per_page=100" | ConvertFrom-Json
+          $rels = @($all | Where-Object { -not $_.draft })
+          Write-Host "Published releases before: $($rels.Count)"
+
+          function Category($tag) {
+            if ($tag -like 'supervisor-v*')    { return 'supervisor' }
+            if ($tag -like 'installer-*')      { return 'installer' }
+            if ($tag -like 'generic-build-*')  { return 'generic' }
+            if ($tag -like 'build-*')          { return 'staff' }
+            return 'other'
+          }
+          function Title($cat, $r) {
+            $v = @([regex]::Matches($r.name, 'v\d+') | ForEach-Object { $_.Value })
+            if ($v.Count -eq 0) { $v = @([regex]::Matches($r.tag_name, 'v\d+') | ForEach-Object { $_.Value }) }
+            switch ($cat) {
+              'staff'      { return "يوزر الموظفين — A2R SYSTEM $($v[0])" }
+              'supervisor' { return "مشرف (فحص الكروت) — A2R SYSTEM $($v[0])" }
+              'installer'  { return "إنستولر — يوزر $($v[0]) / مشرف $($v[1])" }
+              'generic'    { return "النسخة العامة — A2R SYSTEM $($v[0])" }
+            }
+          }
+
+          $keep = @(); $delete = @()
+          foreach ($cat in 'staff','supervisor','installer','generic') {
+            $group = @($rels | Where-Object { (Category $_.tag_name) -eq $cat } |
+                       Sort-Object { [datetime]$_.published_at } -Descending)
+            if ($group.Count -eq 0) { throw "No $cat releases found - aborting, nothing changed." }
+            $keep   += $group | Select-Object -First 2
+            $delete += $group | Select-Object -Skip 2
+            Write-Host "$cat : keep $(($group | Select-Object -First 2).tag_name -join ', ')"
+          }
+          $other = @($rels | Where-Object { (Category $_.tag_name) -eq 'other' })
+          if ($other) { Write-Host "Untouched (unknown type): $($other.tag_name -join ', ')" }
+
+          # العناوين + شيل Latest من الكل الأول، وبعدين الحذف، وLatest لليوزر في الآخر.
+          foreach ($r in $keep) {
+            $cat = Category $r.tag_name
+            $body = @{ name = (Title $cat $r); make_latest = 'false' } | ConvertTo-Json
+            $body | gh api -X PATCH "repos/$repo/releases/$($r.id)" --input - | Out-Null
+            Write-Host "Renamed $($r.tag_name) -> $(Title $cat $r)"
+          }
+          foreach ($r in $delete) {
+            gh release delete $r.tag_name --yes --cleanup-tag
+            Write-Host "Deleted $($r.tag_name)"
+          }
+          $staffNewest = $keep | Where-Object { (Category $_.tag_name) -eq 'staff' } |
+                         Sort-Object { [datetime]$_.published_at } -Descending | Select-Object -First 1
+          @{ make_latest = 'true' } | ConvertTo-Json |
+            gh api -X PATCH "repos/$repo/releases/$($staffNewest.id)" --input - | Out-Null
+
+          $after = @(gh api "repos/$repo/releases?per_page=100" | ConvertFrom-Json |
+                     Where-Object { -not $_.draft } |
+                     Sort-Object { [datetime]$_.published_at } -Descending)
+          $latest = gh api "repos/$repo/releases/latest" --jq .tag_name
+          Write-Host "Published releases after: $($after.Count) ; Latest: $latest"
+          $after | ForEach-Object { Write-Host "$($_.published_at)  $($_.tag_name)  |  $($_.name)" }
+          if ($latest -ne $staffNewest.tag_name) { throw "Latest is $latest, expected $($staffNewest.tag_name)" }
+          if ($after.Count -gt ($keep.Count + $other.Count)) { throw "More releases left than expected" }
