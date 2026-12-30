@@ -269,20 +269,19 @@ jobs:
           (Get-FileHash $driverExe -Algorithm SHA256).Hash.ToLower() | Set-Content "$driverExe.sha256" -Encoding ascii
           Write-Host "Printer driver payload $([math]::Round((Get-Item $driverExe).Length/1MB,1)) MB"
           # ONLYOFFICE Desktop Editors (Excel alternative), offline:
-          # official x64 installer pinned by version + SHA256 from the
-          # ONLYOFFICE GitHub release. ~286 MB instead of the 1.8-3 GB
-          # Microsoft Office offline payload; no licence/account needed.
-          $ooExe = "$payload/onlyoffice/DesktopEditors_x64.exe"
-          $ooUrl = 'https://github.com/ONLYOFFICE/DesktopEditors/releases/download/v10.0.0/DesktopEditors_x64.exe'
-          $ooSha = 'e9f6df29bb09770cfc14c9ebb9bce881ff7ad9705d76b3faf038831fe248e46b'
-          Invoke-WebRequest $ooUrl -OutFile $ooExe -UseBasicParsing
-          $got = (Get-FileHash $ooExe -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $ooSha) { Write-Error "ONLYOFFICE SHA256 mismatch: $got"; exit 1 }
-          $oh = [IO.File]::ReadAllBytes((Resolve-Path $ooExe))[0..1]
-          if ($oh[0] -ne 0x4D -or $oh[1] -ne 0x5A -or (Get-Item $ooExe).Length -lt 100MB) {
-            Write-Error 'ONLYOFFICE payload is not a valid exe'; exit 1 }
-          $ooSha | Set-Content "$ooExe.sha256" -Encoding ascii
-          Write-Host "ONLYOFFICE payload $([math]::Round((Get-Item $ooExe).Length/1MB,1)) MB"
+          # official x64 ZIP (portable) from the ONLYOFFICE GitHub
+          # release, NOT the exe installer - that one is machine-wide
+          # and asks for admin. The zip is unpacked per-user on the
+          # device with no admin. ~397 MB instead of the 1.8-3 GB
+          # Microsoft Office offline payload; no licence/account.
+          $ooZip = "$payload/onlyoffice/DesktopEditors_x64.zip"
+          $ooUrl = 'https://github.com/ONLYOFFICE/DesktopEditors/releases/download/v10.0.0/DesktopEditors_x64.zip'
+          Invoke-WebRequest $ooUrl -OutFile $ooZip -UseBasicParsing
+          $oh = [IO.File]::ReadAllBytes((Resolve-Path $ooZip))[0..1]
+          if ($oh[0] -ne 0x50 -or $oh[1] -ne 0x4B -or (Get-Item $ooZip).Length -lt 300MB) {
+            Write-Error 'ONLYOFFICE payload is not a valid zip'; exit 1 }
+          (Get-FileHash $ooZip -Algorithm SHA256).Hash.ToLower() | Set-Content "$ooZip.sha256" -Encoding ascii
+          Write-Host "ONLYOFFICE payload $([math]::Round((Get-Item $ooZip).Length/1MB,1)) MB"
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y
@@ -317,7 +316,7 @@ jobs:
           Per-user onedir installers (no admin for install or update).
           The program is installed with its files in the install folder (exe + _internal); it no longer unpacks a onefile exe into TEMP on every start.
           Staff $env:STAFF_VER from main $env:STAFF_SHA, Supervisor $env:SUP_VER from supervisor-cards $env:SUP_SHA.
-          Optional extras are bundled offline inside setup (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
+          Optional extras are bundled offline inside setup (Chrome 115, Xprinter XP-80T driver + 57x90 paper, ONLYOFFICE as Excel alternative, per-user with no admin); devices need no internet. Close the old program before running an update installer. Data and archive stay outside the install folder.
           Built from installer branch ${{ github.sha }}
           "@
           gh release view $tag *> $null
