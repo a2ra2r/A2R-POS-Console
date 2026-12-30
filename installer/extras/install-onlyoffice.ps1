@@ -22,18 +22,26 @@ try {
   if (-not $exe) { throw 'DesktopEditors.exe not found inside the ONLYOFFICE zip.' }
   # Flatten: if the zip wraps everything in one folder, use that folder.
   $root = $exe.Directory.FullName
+  # Close a running ONLYOFFICE from this install folder first, or the
+  # update fails on locked files (same as Chrome 115 script).
+  $oldExe = Join-Path $dest 'DesktopEditors.exe'
+  Get-Process -Name 'DesktopEditors' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $oldExe } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
   if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
   Move-Item $root $dest
   if (Test-Path $stage) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }
   $exePath = Join-Path $dest 'DesktopEditors.exe'
   if (-not (Test-Path $exePath)) { throw 'ONLYOFFICE install folder is incomplete.' }
-  # Start-menu shortcut for this user only.
-  $programs = [Environment]::GetFolderPath('Programs')
+  # Desktop + Start-menu shortcuts for this user only.
   $ws = New-Object -ComObject WScript.Shell
-  $lnk = $ws.CreateShortcut((Join-Path $programs 'ONLYOFFICE Desktop Editors.lnk'))
-  $lnk.TargetPath = $exePath
-  $lnk.WorkingDirectory = $dest
-  $lnk.Save()
+  foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
+    $lnk = $ws.CreateShortcut((Join-Path $dir 'ONLYOFFICE Desktop Editors.lnk'))
+    $lnk.TargetPath = $exePath
+    $lnk.WorkingDirectory = $dest
+    $lnk.IconLocation = "$exePath,0"
+    $lnk.Save()
+  }
   # Offer it in "Open with" for spreadsheets, and become the xlsx/xls
   # handler only when the user has no handler chosen yet (never steal
   # the default from an installed Excel).
@@ -41,6 +49,8 @@ try {
   $classes = 'HKCU:\Software\Classes'
   New-Item -Path "$classes\$progId\shell\open\command" -Force | Out-Null
   Set-ItemProperty -Path "$classes\$progId" -Name '(default)' -Value 'ONLYOFFICE Spreadsheet'
+  New-Item -Path "$classes\$progId\DefaultIcon" -Force | Out-Null
+  Set-ItemProperty -Path "$classes\$progId\DefaultIcon" -Name '(default)' -Value "`"$exePath`",0"
   Set-ItemProperty -Path "$classes\$progId\shell\open\command" -Name '(default)' -Value "`"$exePath`" `"%1`""
   foreach ($ext in '.xlsx','.xls','.csv','.ods') {
     New-Item -Path "$classes\$ext\OpenWithProgids" -Force | Out-Null
@@ -48,7 +58,11 @@ try {
     $userChoice = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoice"
     $current = $null
     try { $current = (Get-ItemProperty -Path "$classes\$ext" -Name '(default)' -ErrorAction Stop).'(default)' } catch {}
-    if (-not (Test-Path $userChoice) -and [string]::IsNullOrEmpty($current)) {
+    # Machine-wide handler too: Excel installed for all users registers in
+    # HKLM, and a HKCU default would override it even with no UserChoice.
+    $machine = $null
+    try { $machine = (Get-ItemProperty -Path "HKLM:\Software\Classes\$ext" -Name '(default)' -ErrorAction Stop).'(default)' } catch {}
+    if (-not (Test-Path $userChoice) -and [string]::IsNullOrEmpty($current) -and [string]::IsNullOrEmpty($machine)) {
       Set-ItemProperty -Path "$classes\$ext" -Name '(default)' -Value $progId
     }
   }
