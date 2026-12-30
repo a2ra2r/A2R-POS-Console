@@ -147,14 +147,24 @@ jobs:
         with:
           tag_name: supervisor-${{ env.APP_VERSION }}
           target_commitish: ${{ github.sha }}
-          name: A2R SYSTEM ${{ env.APP_VERSION }} — نسخة المشرف (فحص الكروت)
+          name: مشرف (فحص الكروت) — A2R SYSTEM ${{ env.APP_VERSION }}
           body: |
             نسخة المشرف من فرع supervisor-cards: فحص الكروت + سحب الإكسل والفحص.
             أقوى قراءة محلية PP-OCRv6 small للأعمدة وmedium للناقص والمراجعة، مدمجة جوه البرنامج (من غير سحابة، ومفيش صورة بتطلع بره الجهاز) + Tesseract للتصويت.
             بيانات A2R الداخلية والبصمة والجودة وإحصائية الكروت المكررة المصنفة بالوحدة والجهاز زي POS2.
             حجم البرنامج: ${{ env.EXE_MB }} MB.
-            دي مش نسخة الموظفين، وفضلت موجودة في الريليز حتى بعد نزول إصدارات أحدث.
+            دي مش نسخة الموظفين. بيبقى آخر إصدارين مشرف بس في الريليز.
           prerelease: false
           make_latest: false
           fail_on_unmatched_files: true
           files: dist/${{ env.EXE_NAME }}
+
+      # تنظيم الإصدارات: آخر إصدارين مشرف بس (مرتبين بتاريخ النشر)، والمشرف ما بيبقاش Latest.
+      - name: Keep latest two supervisor releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $rels = gh release list --limit 100 --json tagName,publishedAt | ConvertFrom-Json
+          $old = $rels | Where-Object { $_.tagName -like "supervisor-v*" } | Sort-Object { [datetime]$_.publishedAt } -Descending | Select-Object -Skip 2
+          foreach ($r in $old) { gh release delete $r.tagName --yes --cleanup-tag }
