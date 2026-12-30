@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_THIS_VERSION = "v233"  # لازم يطابق APP_VERSION تحت
+_THIS_VERSION = "v234"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
 
@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v233"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
+APP_VERSION = "v234"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
 APP_OWNER = "A2R"
 
 _SILENT_SEEN = {}
@@ -2850,9 +2850,10 @@ def clean_arabic(text):
     return unicodedata.normalize('NFKC', text)
 
 # النسخة العامة: مفيش أسامي ولا وحدات ولا أرقام ترمنال جاهزة جوه النسخة.
-# التسجيل اختياري من زر الميني وبيتحفظ على الجهاز ده بس؛ لو مفيش تسجيل،
-# اسم الوحدة في الملخص بيتاخد من الإيصال نفسه.
+# الحساب اختياري وحساب واحد بس من أيقونة الحساب في الميني، وبيتحفظ على
+# الجهاز ده بس؛ لو مفيش حساب، اسم الوحدة في الملخص بيتاخد من الإيصال نفسه.
 GENERIC_REG_KEY = "generic_registration"
+GENERIC_ACCOUNT = {}
 UNITS_LIST = []
 UNIT_TERMINALS = {}
 EMPLOYEES_LIST = []
@@ -2860,26 +2861,26 @@ STRICT_UNITS = []
 UNIT_NAMES = []
 
 def _generic_clean_registration(raw):
-    rows = []
-    seen = set()
+    """حساب واحد بس زي A2R شير + المبنى اختياري + الترمنال.
+    التسجيل القديم اللي كان سطور بيتحول لأول حساب صالح فيه."""
+    if isinstance(raw, dict):
+        raw = [raw]
     if not isinstance(raw, list):
-        return rows
+        return []
     for item in raw:
         if not isinstance(item, dict):
             continue
         name = re.sub(r"\s+", " ", str(item.get("name") or "")).strip()[:80]
         unit = re.sub(r"\s+", " ", clean_arabic(str(item.get("unit") or ""))).strip(" :：")[:100]
+        building = re.sub(r"\s+", " ", clean_arabic(str(item.get("building") or ""))).strip(" :：")[:80]
         terminal = re.sub(r"[^0-9A-Za-z\-]", "", str(item.get("terminal") or ""))[:32]
-        if not (name or unit or terminal):
-            continue
-        key = (name, unit, terminal)
-        if key in seen:
-            continue
-        seen.add(key)
-        rows.append({"name": name, "unit": unit, "terminal": terminal})
-        if len(rows) >= 100:
-            break
-    return rows
+        if name or unit or building or terminal:
+            return [{"name": name, "unit": unit, "building": building, "terminal": terminal}]
+    return []
+
+def generic_account():
+    rows = generic_registration_rows()
+    return rows[0] if rows else {}
 
 def generic_registration_rows():
     try:
@@ -2888,8 +2889,9 @@ def generic_registration_rows():
         return []
 
 def refresh_generic_registration(rows=None):
-    global UNITS_LIST, UNIT_TERMINALS, EMPLOYEES_LIST, UNIT_NAMES
+    global GENERIC_ACCOUNT, UNITS_LIST, UNIT_TERMINALS, EMPLOYEES_LIST, UNIT_NAMES
     rows = generic_registration_rows() if rows is None else _generic_clean_registration(rows)
+    GENERIC_ACCOUNT = rows[0] if rows else {}
     UNITS_LIST = []
     UNIT_TERMINALS = {}
     EMPLOYEES_LIST = []
@@ -2900,6 +2902,7 @@ def refresh_generic_registration(rows=None):
             UNITS_LIST.append(r["unit"])
         if r["unit"] and r["terminal"]:
             UNIT_TERMINALS[r["unit"]] = r["terminal"]
+            UNIT_TERMINALS[generic_unit_display(r["unit"])] = r["terminal"]
     UNIT_NAMES = list(UNITS_LIST)
     return rows
 
@@ -2925,6 +2928,33 @@ def generic_registered_unit(text):
         if uk and (key == uk or uk in key or key in uk):
             return unit
     return ""
+
+def generic_unit_display(unit=None):
+    """اسم الوحدة للعرض في الملخص/إيصال التصوير: الوحدة + المبنى لو الحساب فيه مبنى.
+    اسم الوحدة الأصلي في قراءة البيانات ما بيتغيرش."""
+    account = GENERIC_ACCOUNT or {}
+    unit = str(account.get("unit") or "").strip() if unit is None else str(unit or "").strip()
+    building = str(account.get("building") or "").strip()
+    account_unit = str(account.get("unit") or "").strip()
+    if unit and building and account_unit:
+        uk, ak = _generic_unit_key(unit), _generic_unit_key(account_unit)
+        if uk and ak and (uk == ak or ak in uk) and _generic_unit_key(building) not in uk:
+            return f"{account_unit} - {building}"
+    return unit
+
+def generic_terminal_for(unit=None):
+    """ترمنال الحساب الواحد، حتى لو الوحدة فاضية أو الاسم جاي من الإيصال مطابقًا للحساب."""
+    account = GENERIC_ACCOUNT or {}
+    terminal = str(account.get("terminal") or "").strip()
+    if terminal:
+        account_unit = str(account.get("unit") or "").strip()
+        unit = str(unit or "").strip()
+        if not account_unit or not unit:
+            return terminal
+        uk, ak = _generic_unit_key(unit), _generic_unit_key(account_unit)
+        if uk and ak and (uk == ak or ak in uk or uk in ak):
+            return terminal
+    return UNIT_TERMINALS.get(str(unit or "").strip(), "")
 
 def detect_unit_from_text(text):
     """اسم الوحدة من التسجيل الاختياري لو مطابق، وإلا الاسم زي ما هو مكتوب في الإيصال."""
@@ -3882,7 +3912,7 @@ def summary_unit_save(day_iso, unit, tid="", source=""):
     unit = str(unit or "").strip()
     if not day_iso or not unit:
         return False
-    tid = str(tid or "").strip() or UNIT_TERMINALS.get(unit, "")
+    tid = str(tid or "").strip() or generic_terminal_for(unit)
     try:
         conn = db_connect()
         try:
@@ -6932,7 +6962,7 @@ def start_local_chrome_bridge(app):
                             "unit": info.get("unit", UNSPEC),
                             "date_label": info.get("date_label", ""),
                         },
-                        "units": list(dict.fromkeys(list(UNITS_LIST) + ([info.get("unit")] if info.get("unit") and info.get("unit") != UNSPEC else []))),
+                        "units": list(dict.fromkeys([generic_unit_display(u) for u in UNITS_LIST] + ([generic_unit_display(info.get("unit"))] if info.get("unit") and info.get("unit") != UNSPEC else []))),
                         "terminals": UNIT_TERMINALS,
                         "employees": EMPLOYEES_LIST,
                     })
@@ -7376,8 +7406,8 @@ def start_local_chrome_bridge(app):
 
                 if p == "/api/slip":
                     emp_val = (data.get("emp") or "").strip()
-                    unit_val = (data.get("unit") or "").strip()
-                    tid_val = UNIT_TERMINALS.get(unit_val, "")
+                    unit_val = generic_unit_display((data.get("unit") or "").strip())
+                    tid_val = generic_terminal_for(unit_val)
                     date_val = datetime.date.today().strftime("%d/%m/%Y")
                     if unit_val:
                         _today_iso = datetime.date.today().isoformat()
@@ -7423,8 +7453,8 @@ def start_local_chrome_bridge(app):
                 if p == "/api/summary_pdf":
                     if not REPORTLAB_AVAILABLE:
                         return self._send_json({"ok": False, "error": "ReportLab غير مثبت"})
-                    unit = (data.get("unit") or "").strip()
-                    tid = UNIT_TERMINALS.get(unit, "")
+                    unit = generic_unit_display((data.get("unit") or "").strip())
+                    tid = generic_terminal_for(unit)
                     # لو الفحص لسه متعملش النهارده نعمله تلقائيًا قبل الطباعة
                     if not app.last_summary_info:
                         td = datetime.date.today()
@@ -7448,8 +7478,8 @@ def start_local_chrome_bridge(app):
                         return self._send_json({"ok": False, "error": "لا توجد إيصالات اليوم لعمل الملخص"})
                     info = dict(app.last_summary_info)
                     if not unit:
-                        unit = str(info.get("unit") or "").strip() or UNSPEC
-                        tid = UNIT_TERMINALS.get(unit, "")
+                        unit = generic_unit_display(str(info.get("unit") or "").strip()) or UNSPEC
+                        tid = generic_terminal_for(unit)
                     day_iso = _day_iso_from_label(info.get("date_label", "")) or datetime.date.today().isoformat()
                     if unit and unit != UNSPEC:
                         summary_unit_save(day_iso, unit, tid, source="summary")
@@ -18939,6 +18969,7 @@ ICON_PATHS = dict(
     boom="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8",
     undo2="M3 12a9 9 0 1 0 3-6.7M3 4v5h5",
     fileusb="M9 2.5h6V8H9zM7 8h10v11a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 19zM10.2 5h.01M13.8 5h.01M12 12.5v4.5",   # نقل ملفات USB: فلاشة
+    account="M3 5h18v14H3zM8 8a2 2 0 1 0 0 4a2 2 0 0 0 0-4M5.3 16.5c.5-2.2 4.9-2.2 5.4 0M14 9h4M14 12.5h4M18.5 15.5v4M16.5 17.5h4",   # حساب النسخة العامة: بطاقة شخص وبيانات وإضافة
 )
 EMOJI_ICON = {
     "🌐": "globe", "⚡": "bolt", "➕": "plus", "📊": "chart", "🖨": "printer", "📚": "books", "🔍": "search",
@@ -18980,7 +19011,7 @@ _ICON_SEM = {
     "gear": ("#CBD5E1", "#475569"), "sliders": ("#94A3B8", "#475569"), "clock": ("#94A3B8", "#475569"),
     "hourglass": ("#FBBF24", "#B45309"), "building": ("#60A5FA", "#334155"), "broom": ("#FBBF24", "#C2410C"),
     "play": ("#34D399", "#059669"), "chevd": ("#CBD5E1", "#64748B"), "x": ("#94A3B8", "#64748B"),
-    "fileusb": ("#38BDF8", "#0369A1"),
+    "fileusb": ("#38BDF8", "#0369A1"), "account": ("#2DD4BF", "#0F766E"),
 }
 
 
@@ -19066,6 +19097,7 @@ def _icon_svg(name, color, style):
             "stop": f'<rect x="5" y="5" width="14" height="14" rx="3" fill="{color}" opacity="0.88"/>',
             "play": f'<circle cx="12" cy="12" r="10" fill="{color}" opacity="0.2"/><path d="M9.5 7.5l7 4.5-7 4.5z" fill="{color}"/>',
             "fileusb": f'<rect x="9" y="2" width="6" height="6" rx="0.8" fill="{color}" opacity="0.45" stroke="{color}" stroke-width="1.6"/><path d="M7 8h10v11a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 19z" fill="{color}" opacity="0.25" stroke="{color}" stroke-width="1.7"/><path d="M10.2 5h.01M13.8 5h.01M12 12.5v4.5" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round"/>',
+            "account": f'<rect x="2.5" y="4.5" width="19" height="15" rx="3" fill="{color}" opacity="0.24" stroke="{color}" stroke-width="1.8"/><circle cx="8" cy="10" r="2" fill="{color}"/><path d="M5.3 16.5c.5-2.2 4.9-2.2 5.4 0M14 9h4M14 12.5h4" stroke="{color}" stroke-width="1.8" fill="none" stroke-linecap="round"/><circle cx="18.5" cy="17.5" r="3" fill="{color}"/><path d="M18.5 15.8v3.4M16.8 17.5h3.4" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>',
         }.get(name)
         body = duo_body or (
             f'<circle cx="12" cy="12" r="9.5" fill="{color}" opacity="0.16"/>'
@@ -19105,6 +19137,7 @@ def _icon_svg(name, color, style):
         "sliders": '<path d="M4 7h16M4 12h16M4 17h16" stroke="#94A3B8" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.4" fill="#FBBF24"/><circle cx="9" cy="12" r="2.4" fill="#60A5FA"/><circle cx="17" cy="17" r="2.4" fill="#34D399"/>',
         "play": f'<path d="M6.5 4.2l13 7.8-13 7.8z" fill="{color}"/>',
         "fileusb": f'<defs><linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0369A1"/></linearGradient></defs><rect x="8.8" y="1.8" width="6.4" height="6.2" rx="1" fill="#CBD5E1" stroke="#64748B" stroke-width="1"/><circle cx="10.6" cy="4.9" r="0.9" fill="#334155"/><circle cx="13.4" cy="4.9" r="0.9" fill="#334155"/><path d="M6.8 8h10.4v11.2a2.8 2.8 0 0 1-2.8 2.8H9.6a2.8 2.8 0 0 1-2.8-2.8z" fill="url(#{gid})"/><path d="M12 12.5v5" stroke="#E0F2FE" stroke-width="2.2" stroke-linecap="round"/>',
+        "account": f'<defs><linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="100%" stop-color="#0F766E"/></linearGradient></defs><rect x="2.5" y="4.5" width="19" height="15" rx="3" fill="url(#{gid})"/><circle cx="8" cy="10" r="2" fill="#FFFFFF"/><path d="M5.3 16.5c.5-2.2 4.9-2.2 5.4 0M14 9h4M14 12.5h4" stroke="#FFFFFF" stroke-width="1.8" fill="none" stroke-linecap="round"/><circle cx="18.5" cy="17.5" r="3.2" fill="#22C55E" stroke="#FFFFFF" stroke-width="1.2"/><path d="M18.5 15.7v3.6M16.7 17.5h3.6" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>',
         "reset": f'<circle cx="12" cy="12" r="9.5" fill="{c1}" opacity="0.22"/><path d="{path_d}" stroke="{c1}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
         "undo2": f'<circle cx="12" cy="12" r="9.5" fill="{c1}" opacity="0.22"/><path d="{path_d}" stroke="{c1}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
     }
@@ -22965,6 +22998,17 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self._notify_dot.setStyleSheet("background: #E53935; border-radius: 3px; border: none;")
         self._notify_dot.hide()
         hl.addWidget(self.btn_notify)
+        # النسخة العامة: أيقونة حساب صغيرة في الميني بين الجرس والفلاشة.
+        # مكانها في التخطيط بعد زر الوضع عشان _dock_chrome يحط اللغة والصوت
+        # والفلاشة قبلها، فتفضل بين الفلاشة والجرس زي التصور المعتمد.
+        self.btn_generic_account = Button("", command=self.open_generic_registration, role="pill", icon="account")
+        self.btn_generic_account._icon_only = True
+        self.btn_generic_account.setFixedSize(30, 30)
+        self.btn_generic_account.setIconSize(QSize(17, 17))
+        self.btn_generic_account.setToolTip(T2("الحساب — الاسم والوحدة والمبنى والترمنال (اختياري)",
+                                               "Account — name, unit, building & terminal (optional)"))
+        hl.insertWidget(hl.indexOf(self.btn_mode) + 1, self.btn_generic_account)
+        self.btn_generic_account.hide()
         # v119 (B1): «🔒 خروج» من وضع المشرف (الشاشة بترجع للميني)
         self.btn_sup_logout = Button(T2("🔒 خروج", "🔒 Log out"), command=lambda: self.end_sup_session("logout"), role="pill")
         self.btn_sup_logout.setToolTip(T2("خروج من وضع المشرف", "Leave supervisor mode"))
@@ -23033,10 +23077,6 @@ class MainWindow(QWidget, core.ConsoleLogic):
         g.addWidget(self.btn_mini_reprint, 1)
         g.addWidget(self.btn_elevate, 1)
         ml.addLayout(g)
-        self.btn_generic_register = Button(T2("➕ إضافة الاسم والوحدة والترمنال (اختياري)",
-                                              "➕ Add name, unit & terminal (optional)"),
-                                           command=self.open_generic_registration, role="soft", big=True)
-        ml.addWidget(self.btn_generic_register)
         ml.addStretch(1)
         self.lbl_mini_foot = Label(FOOT_TEXT, size=7.2, color_key="muted", align=Qt.AlignCenter)
         ml.addWidget(self.lbl_mini_foot, 0, Qt.AlignHCenter)
@@ -23246,8 +23286,10 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 b.setFixedSize(25, 25)   # ٣ أيقونات في عرض الشريط الجانبي
                 self._rail_tail.addWidget(b, 0, Qt.AlignCenter)
             self._cap_reports.setVisible(not self.btn_excel.isHidden())
+            self.btn_generic_account.hide()
             self._dock_defaults(full=True)
             self._hl.setContentsMargins(8, 0, 8, 0)
+            self._hl.setSpacing(6)
             self.clock_pill.layout().setContentsMargins(9, 1, 9, 1)
             self.lbl_clock._fixed_icon = "clock"
             self.layout().setContentsMargins(8, 8, 8, 8)
@@ -23256,6 +23298,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
             self.rail.hide()
             # الميني ضيقة (440): هيدر مضغوط زي القديم
             hl.setContentsMargins(6, 0, 6, 0)
+            hl.setSpacing(4)
             self.clock_pill.layout().setContentsMargins(6, 1, 6, 1)
             self.lbl_clock._fixed_icon = None
             self.layout().setContentsMargins(5, 5, 5, 5)
@@ -23268,6 +23311,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 b.setFixedSize(30, 30)
                 b.setIconSize(QSize(16, 16))
                 hl.insertWidget(idx + 1 if idx >= 0 else hl.count(), b)
+            self.btn_generic_account.setFixedSize(30, 30)
+            self.btn_generic_account.setIconSize(QSize(17, 17))
+            self.btn_generic_account.show()
             self._dock_defaults(full=False)
         self.lbl_clock.configure(text=self.lbl_clock.cget("text"))
         self._paint_logo()
@@ -23421,7 +23467,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         self.cb_theme.configure(values=labs)
         self.cb_theme.set(names[ui.theme_palette(ThemeState.key)][i])
         fm = QFontMetrics(self.cb_theme.lineEdit().font())
-        self.cb_theme.setFixedWidth(max(96, max(fm.horizontalAdvance(x) for x in labs) + 46))
+        self.cb_theme.setFixedWidth(max(62 if self.is_mini_mode else 96,
+                                        max(fm.horizontalAdvance(x) for x in labs) + (34 if self.is_mini_mode else 46)))
         # الزرار بيوري الوضع اللي هيتحول له
         nxt = "dark" if ui.is_light() else "light"
         self.btn_mode.configure(text=ui.MODE_LABELS[nxt][i] if not self.is_mini_mode else ui.MODE_LABELS[nxt][i].split(" ")[0])
@@ -29773,86 +29820,77 @@ class MainWindow(QWidget, core.ConsoleLogic):
             return False, usb_err_text(str(e))
 
 
-    # ---------- تسجيل اختياري للنسخة العامة ----------
+    # ---------- حساب اختياري واحد للنسخة العامة ----------
     def open_generic_registration(self):
-        """زر الميني: إضافة/تعديل الاسم والوحدة والترمنال اختياريًا على الجهاز ده بس.
-        لو مفيش تسجيل، ملخص الفحص ياخد اسم الوحدة من الإيصال."""
+        """أيقونة الحساب في الميني: حساب واحد بس زي A2R شير + المبنى اختياري + الترمنال.
+        بيتحفظ على الجهاز ده بس، ولو فاضي اسم الوحدة بيتاخد من الإيصال."""
         old = getattr(self, "_generic_reg_win", None)
         try:
             if old is not None and old.winfo_exists():
                 old.lift(); old.focus_force(); return
         except Exception as _e: _log_silent("generic_reg#exists", _e)
         self._cancel_auto_minimize()
-        win = Window(self, title=T2("إضافة الاسم والوحدة والترمنال", "Add name, unit & terminal"))
+        win = Window(self, title=T2("إدخال الحساب", "Account"))
         self._generic_reg_win = win
         lay = QVBoxLayout(win)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
-        lay.addWidget(Label(T2("التسجيل اختياري وبيتحفظ على الجهاز ده بس. لو سيبته فاضي، اسم الوحدة هيتاخد من الإيصال.",
-                               "Optional and saved on this PC only. If left empty, the unit name comes from the receipt."),
-                            size=8.8, color_key="muted", wrap=True))
-        head = QHBoxLayout(); head.setSpacing(6)
-        for txt, w in ((T2("الاسم", "Name"), 150), (T2("الوحدة", "Unit"), 150), (T2("الترمنال", "Terminal"), 110)):
-            lab = Label(txt, size=8.8, color_key="acc"); lab.setFixedWidth(w); head.addWidget(lab)
-        head.addSpacing(38)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(7)
+        head = QHBoxLayout(); head.setSpacing(8)
+        head_text = QVBoxLayout(); head_text.setSpacing(1)
+        head_text.addWidget(Label(T2("الحساب", "Account"), size=13, color_key="acc"))
+        head_text.addWidget(Label(T2("حساب واحد بس، اختياري وبيتحفظ على الجهاز ده",
+                                     "One account only, optional and saved on this PC"),
+                                  size=8.5, color_key="muted", wrap=True))
+        head.addLayout(head_text, 1)
+        head.addWidget(Label("", size=13, icon="account"))
         lay.addLayout(head)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.NoFrame)
-        inner = QWidget(); rows_lay = QVBoxLayout(inner)
-        rows_lay.setContentsMargins(0, 0, 0, 0); rows_lay.setSpacing(6)
-        scroll.setWidget(inner); scroll.setMinimumHeight(150)
-        lay.addWidget(scroll, 1)
-        row_widgets = []
 
-        def add_row(row=None):
-            row = row or {}
-            holder = QWidget(); hl = QHBoxLayout(holder)
-            hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(6)
-            e_name = Entry(); e_name.setFixedWidth(150); e_name.setMinimumHeight(32); e_name.insert(0, row.get("name", ""))
-            e_unit = Entry(); e_unit.setFixedWidth(150); e_unit.setMinimumHeight(32); e_unit.insert(0, row.get("unit", ""))
-            e_term = Entry(justify="center"); e_term.setFixedWidth(110); e_term.setMinimumHeight(32)
-            e_term.setLayoutDirection(Qt.LeftToRight); e_term.insert(0, row.get("terminal", ""))
-            b_del = Button("🗑", role="soft"); b_del.setFixedSize(38, 32)
-            hl.addWidget(e_name); hl.addWidget(e_unit); hl.addWidget(e_term); hl.addWidget(b_del)
-            rows_lay.addWidget(holder)
-            item = (holder, e_name, e_unit, e_term)
-            row_widgets.append(item)
-            def _del(_item=item):
-                if _item in row_widgets:
-                    row_widgets.remove(_item)
-                _item[0].hide(); _item[0].deleteLater()
-            b_del.configure(command=_del)
-            return e_name
+        account = generic_account()
+        fields = {}
+        for key, label, placeholder in (
+                ("name", T2("الاسم", "Name"), T2("اكتب الاسم", "Type the name")),
+                ("unit", T2("الوحدة", "Unit"), T2("اكتب الوحدة", "Type the unit")),
+                ("building", T2("المبنى - اختياري", "Building - optional"),
+                 T2("اكتب المبنى لو موجود", "Type the building if any")),
+                ("terminal", T2("الترمنال", "Terminal"),
+                 T2("اكتب رقم الترمنال", "Type the terminal number"))):
+            lay.addWidget(Label(label, size=9, color_key="acc"))
+            entry = Entry(placeholder=placeholder, justify="center" if key == "terminal" else None)
+            entry.setMinimumHeight(36)
+            if key == "terminal":
+                entry.setLayoutDirection(Qt.LeftToRight)
+            entry.insert(0, account.get(key, ""))
+            fields[key] = entry
+            lay.addWidget(entry)
 
-        existing = generic_registration_rows()
-        if existing:
-            for r in existing:
-                add_row(r)
-        else:
-            add_row()
-        rows_lay.addStretch(1)
-        b_add = Button(T2("➕ إضافة سطر", "➕ Add row"), command=lambda: add_row(), role="soft")
-        lay.addWidget(b_add)
+        lay.addWidget(Label(T2("لو سيبته فاضي، اسم الوحدة هيتاخد من الإيصال.",
+                               "If left empty, the unit name comes from the receipt."),
+                            size=8.5, color_key="muted", wrap=True))
         msg = Label("", size=8.5, color_key="bad", wrap=True)
         lay.addWidget(msg)
 
         def save():
-            rows = [{"name": e_name.get(), "unit": e_unit.get(), "terminal": e_term.get()}
-                    for _h, e_name, e_unit, e_term in row_widgets]
-            ok, _rows = generic_registration_save(rows)
+            ok, _rows = generic_registration_save(
+                {key: entry.get() for key, entry in fields.items()})
             if not ok:
-                msg.configure(text=T2("مقدرناش نحفظ التسجيل على الجهاز.", "Could not save registration on this PC."))
+                msg.configure(text=T2("مقدرناش نحفظ الحساب على الجهاز.",
+                                      "Could not save the account on this PC."))
                 return
             win.destroy()
-            self._tray_notify(T2("اتحفظ التسجيل الاختياري ✓", "Optional registration saved ✓"), "A2R SYSTEM")
+            self._tray_notify(T2("اتحفظ الحساب ✓", "Account saved ✓"), "A2R SYSTEM")
             if self.is_mini_mode:
                 self._schedule_auto_minimize(5000)
 
         btns = QHBoxLayout(); btns.setSpacing(8)
-        btns.addWidget(Button(T2("💾 حفظ", "💾 Save"), command=save, role="primary", big=True), 1)
-        b_cancel = Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True); b_cancel.setFixedWidth(90)
+        btns.addWidget(Button(T2("حفظ الحساب", "Save account"), command=save,
+                              role="primary", big=True), 1)
+        b_cancel = Button(T2("إلغاء", "Cancel"), command=win.destroy, big=True)
+        b_cancel.setFixedWidth(90)
         btns.addWidget(b_cancel)
         lay.addLayout(btns)
-        win.show_centered(self, 500, 430)
+        for entry in fields.values():
+            entry.bind("<Return>", lambda _e: save())
+        win.show_centered(self, 430, 540, focus=fields["name"])
 
     # ---------- إيصال التصوير ----------
     def print_slip(self):
@@ -29882,7 +29920,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
         cl.addWidget(cb_employee)
         cl.addSpacing(6)
         cl.addWidget(Label(tr("slip_unit_lbl"), size=8.8))
-        cb_u = Combo(values=[""] + UNITS_LIST); cb_u.setMinimumHeight(32); cb_u.set(_unit0 or "")
+        _unit_values = [generic_unit_display(u) for u in UNITS_LIST]
+        cb_u = Combo(values=[""] + _unit_values); cb_u.setMinimumHeight(32)
+        cb_u.set(generic_unit_display(_unit0) if generic_unit_display(_unit0) in _unit_values else "")
         cl.addWidget(cb_u)
         tid_pill = Card(name="Pill")
         tpl = QHBoxLayout(tid_pill); tpl.setContentsMargins(8, 6, 8, 6)
@@ -29893,7 +29933,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay.addWidget(card)
 
         def _update_tid(*_):
-            tid = UNIT_TERMINALS.get(cb_u.get().strip(), "")
+            tid = generic_terminal_for(cb_u.get().strip())
             lbl_tid.configure(text=f"Terminal ID: {tid}" if tid else T2("رقم الماكينة: —", "Terminal ID: —"))
         cb_u.configure(command=lambda raw: _update_tid())
         cb_u.bind("<KeyRelease>", _update_tid)
@@ -29902,7 +29942,7 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def do_p(event=None):
             emp_val = cb_employee.get().strip()
             unit_val = cb_u.get().strip()
-            tid_val = UNIT_TERMINALS.get(unit_val, "")
+            tid_val = generic_terminal_for(unit_val)
             date_val = datetime.date.today().strftime('%d/%m/%Y')
             win.destroy()
             try: _save_app_prefs(**{SLIP_LAST_KEY: {"emp": emp_val, "unit": unit_val}})   # v119b phase 3 (C12)
@@ -29930,7 +29970,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
         """النسخة العامة: اختيار الوحدة اختياري. لو مفيش تسجيل/اختيار، الاسم من الإيصال (preset)."""
         preset = str(preset or "").strip()
         if not UNITS_LIST:
-            return (preset or UNSPEC, UNIT_TERMINALS.get(preset, ""))
+            unit = generic_unit_display(preset) or generic_unit_display() or UNSPEC
+            return (unit, generic_terminal_for(unit))
         from PySide6.QtCore import QEventLoop
         parent = parent or self
         win = Window(parent if isinstance(parent, QWidget) else self,
@@ -29942,21 +29983,22 @@ class MainWindow(QWidget, core.ConsoleLogic):
         lay.addWidget(Label(T2("اختار الوحدة لو عايز، أو سيبها فاضية وتتاخد من الإيصال:",
                                "Choose a unit if you want, or leave empty to use the receipt:"),
                             size=8.8, wrap=True))
-        cb = Combo(values=[""] + UNITS_LIST, readonly=True); cb.setMinimumHeight(32)
-        cb.set(preset if preset in UNITS_LIST else "")
+        unit_values = [generic_unit_display(u) for u in UNITS_LIST]
+        cb = Combo(values=[""] + unit_values, readonly=True); cb.setMinimumHeight(32)
+        cb.set(generic_unit_display(preset) if generic_unit_display(preset) in unit_values else "")
         lay.addWidget(cb)
         lbl_tid = Label("", size=9, color_key="acc")
         lay.addWidget(lbl_tid)
 
         def _update(*_):
-            tid = UNIT_TERMINALS.get(cb.get().strip(), "")
+            tid = generic_terminal_for(cb.get().strip())
             lbl_tid.configure(text=f"Terminal ID: {tid}" if tid else "")
         cb.configure(command=lambda raw: _update())
         _update()
 
         def ok(event=None):
-            u = cb.get().strip() or preset or UNSPEC
-            res["v"] = (u, UNIT_TERMINALS.get(u, ""))
+            u = cb.get().strip() or generic_unit_display(preset) or generic_unit_display() or UNSPEC
+            res["v"] = (u, generic_terminal_for(u))
             win.destroy()
 
         lay.addSpacing(6)
