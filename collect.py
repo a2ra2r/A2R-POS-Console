@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v235"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
+APP_VERSION = "v238"  # أساس 134v2/148 + «سحب الإكسل والفحص» للمشرف + خطوط وأيقونات — من غير قراءة كروت، وقراءة البيانات زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -5107,8 +5107,8 @@ def usb_status_text(st):
         "opening": T2("جاري فتح الـ USB…", "Opening USB…"),
         "locking": T2("جاري قفل الـ USB…", "Locking USB…"),
         "locked": T2("الـ USB مقفول", "USB is locked"),
-        "disabled": T2("قفل الـ USB متوقف من المشرف", "USB lock is turned off by the supervisor"),
-        "not_installed": T2("مساعد قفل USB مش مفعّل على الجهاز ده", "USB lock helper is not activated on this PC"),
+        "disabled": T2("قفل الـ USB متوقف — تشغيله من الإعدادات ← النقل والبوابة ← 🔒 شغّل قفل USB", "USB lock is off — turn it on in Settings, Transfer & portal"),
+        "not_installed": T2("مساعد قفل USB مش مفعّل — تفعيله من الإعدادات ← النقل والبوابة ← ✅ تفعيل قفل USB أول مرة", "USB lock helper is not activated — activate it in Settings, Transfer & portal"),
         "error": T2("في مشكلة في قفل الـ USB", "USB lock problem") + ((" (" + st.last_error + ")") if getattr(st, "last_error", "") else ""),
     }.get(s, T2("حالة قفل الـ USB مش معروفة لسه", "USB lock state not known yet"))
 
@@ -5116,24 +5116,25 @@ def usb_status_text(st):
 def usb_err_text(err):
     e = str(err or "")
     known = {
-        "NOT_CONSOLE": T2("الخدمة رفضت: البرنامج مش متسجّل عندها (النسخة اتغيرت؟) — المشرف يعيد تسجيل البرنامج من الإعدادات",
-                          "Helper refused: this console is not registered (binary changed?) — re-register from settings"),
-        "LOCK_DISABLED": T2("قفل الـ USB متوقف من المشرف", "USB lock is turned off by the supervisor"),
+        "NOT_CONSOLE": T2("الخدمة رفضت: البرنامج مش متسجّل عندها (نسخة البرنامج اتغيرت غالبًا). الخطوات: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🔢 إعادة تسجيل البرنامج عند المساعد، ووافق على شاشة أدمن الجهاز، وبعدها جرّب النقل تاني.",
+                          "Helper refused: this console is not registered (binary changed?). Steps: Settings, Transfer & portal, Helper maintenance, Re-register this console, approve the admin prompt, then retry."),
+        "LOCK_DISABLED": T2("قفل الـ USB متوقف حاليًا. لو عايز تشغّله: الإعدادات ← النقل والبوابة ← 🔒 شغّل قفل USB.",
+                            "USB lock is currently off. To turn it on: Settings, Transfer & portal, Turn USB lock on."),
         "ALREADY_OPEN": T2("الـ USB مفتوح أصلًا", "USB is already open"),
         "BUSY_OPENING": T2("الـ USB بيفتح دلوقتي — استنى ثواني وجرّب تاني", "USB is opening — wait a few seconds"),
         "BUSY_LOCKING": T2("الـ USB بيقفل دلوقتي — استنى ثواني وجرّب تاني", "USB is locking — wait a few seconds"),
         "CANCELLED_BY_LOCK": T2("الفتح اتلغى لأن القفل اتطلب", "Opening was cancelled by a lock request"),
-        "UAC_CANCELLED": T2("اتلغى من شاشة صلاحيات الأدمن", "Cancelled at the admin prompt"),
-        "PACKAGE_HASH": T2("بصمة حزمة المساعد مش مطابقة — ما اتنفذش حاجة", "Helper package hash mismatch — nothing was run"),
+        "UAC_CANCELLED": T2("اتلغى من شاشة صلاحيات أدمن الجهاز — جرّب تاني ووافق على الشاشة دي عشان الخطوة تكمل.", "Cancelled at the admin prompt — retry and approve it so the step completes."),
+        "PACKAGE_HASH": T2("بصمة حزمة المساعد مش مطابقة — ما اتنفذش حاجة. الخطوات: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🗑 امسح ملفات المساعد ونزّلها تاني، وبعدها فعّله من ✅ تفعيل قفل USB أول مرة.", "Helper package hash mismatch — nothing was run. Steps: Settings, Transfer & portal, Helper maintenance, Delete helper files and re-download, then activate again."),
     }
     if e in known:
         return known[e]
     if e.startswith("PIPE_UNAVAILABLE"):
-        return T2("مساعد قفل USB مش شغال على الجهاز ده — المشرف يفعّله من الإعدادات",
-                  "USB lock helper is not running on this PC — the supervisor activates it from settings")
+        return T2("مساعد قفل USB مش شغال على الجهاز ده. الخطوات: الإعدادات ← النقل والبوابة ← ✅ تفعيل قفل USB أول مرة (أدمن مرة واحدة)، ووافق على شاشة أدمن الجهاز، وبعدها جرّب تاني. لو كان مفعّل قبل كده: 🛠 صيانة المساعد ← 🩺 إصلاح المساعد.",
+                  "USB lock helper is not running. Steps: Settings, Transfer & portal, Activate USB lock first time, approve the admin prompt, then retry. If it was active before: Helper maintenance, Repair helper.")
     if e.startswith("PIPE_TIMEOUT"):
-        return T2("مساعد قفل USB ما ردّش في الوقت — جرّب تاني، ولو اتكررت المشرف يعمل إصلاح من الإعدادات",
-                  "USB lock helper did not reply in time — try again; if it repeats, repair from settings")
+        return T2("مساعد قفل USB ما ردّش في الوقت — استنى ثواني وجرّب تاني. لو اتكررت: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🩺 إصلاح المساعد، وبعدها جرّب تاني.",
+                  "USB lock helper did not reply in time — wait a few seconds and retry. If it repeats: Settings, Transfer & portal, Helper maintenance, Repair helper, then retry.")
     return T2("مساعد قفل USB رد بخطأ: ", "USB lock helper error: ") + e
 
 
@@ -18312,7 +18313,9 @@ class ConsoleLogic:
 
     def open_excel(self):
         if not self.is_supervisor:
-            messagebox.showwarning(T2("للمشرف بس", "Restricted"), tr("restricted_admin"))
+            messagebox.showwarning(T2("للمشرف بس", "Restricted"),
+                                   T2("إكسيل اليوم للمشرف بس. الخطوات: اخرج لوضع المشرف من شاشة الدخول بباسورد المشرف، وبعدها دوس «إكسيل اليوم» تاني.",
+                                      "Day Excel is supervisor-only. Steps: log in as supervisor, then press Day Excel again."))
             return
         # v119b (A7): بيفتح آخر ملف اتحفظ فعلاً (الأصلي أو «_live» لو الأصلي كان مفتوح)
         fp = self.last_generated_file
@@ -31066,8 +31069,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 lbl_dest.configure(text=T2("التاريخ المختار مش صحيح", "Invalid date"))
                 return
             p = usb_auto_dest_for(ds, usb_auto_cfg(), self._usb_auto_base_folder())
-            bak = T2(" + الاحتياطي", " + backup") if usb_auto_cfg().get("backup", True) else ""
-            lbl_dest.configure(text=T2(f"الحفظ: {p}{bak}", f"Dest: {p}{bak}"))
+            bak = T2(" + الأرشيف الاحتياطي", " + backup archive") if usb_auto_cfg().get("backup", True) else ""
+            lbl_dest.configure(text=T2(f"الحفظ النهارده في الاستقبال: {usb_auto_inbox_root(ds)} — ويتأرشف بكرة في: {p}{bak}",
+                                       f"Saved today in reception: {usb_auto_inbox_root(ds)} — archived tomorrow in: {p}{bak}"))
 
         def _manual_date(*_a):
             quick_kind["v"] = ""
@@ -31159,8 +31163,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
             self._usb_auto_run(ds, _on_status, _on_prog, _on_done)
 
         def _open_arch():
+            # الملفات المنقولة النهارده في الاستقبال، والأرشيف بكرة — افتح الاستقبال
             ds = _get_date_str() or datetime.date.today().isoformat()
-            p = usb_auto_dest_for(ds, usb_auto_cfg(), self._usb_auto_base_folder())
+            p = usb_auto_inbox_root(ds)
             os.makedirs(p, exist_ok=True)
             try: _startfile(p)
             except Exception as _e: _log_silent("usb_sup_open_arch", _e)
