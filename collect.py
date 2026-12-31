@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v232"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v236"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -5443,6 +5443,9 @@ function Get-ItemName($item) {
         try { $n = $item.Name; if ($null -ne $n) { $name = [string]$n } } catch {}
     }
     if ([string]::IsNullOrWhiteSpace($name)) { return '' }
+    # الاسم جاي بالامتداد أصلًا: ما نطلبش خاصية تانية من التلفون (MTP بطيء،
+    # وكل طلب زيادة لكل ملف بيبطّأ النقل كله)
+    if ($name.Contains('.') -and -not $name.EndsWith('.')) { return $name }
     try {
         $ext = $item.ExtendedProperty('System.FileExtension')
         if ($null -ne $ext) {
@@ -5739,8 +5742,9 @@ function Get-DestPathByHash([string]$destDir, [string]$fileName, [int64]$expSize
         $candName = if ($i -eq 0) { $safe } else { "$stem ($i)$ext" }
         $cand = [System.IO.Path]::Combine($destDir, $candName)
         if (-not [System.IO.File]::Exists($cand)) {
-            if ([string]::IsNullOrEmpty($firstFree)) { $firstFree = $cand }
-            continue
+            # أول مكان فاضي هو الوجهة — ما نلفش على 1000 اسم مرقم لكل ملف.
+            # نفس المحتوى المنقول قبل كده بيتمسك ببصمة seen قبل ما نوصل هنا.
+            return @{ Path = $cand; Same = $false }
         }
         try {
             $candInfo = New-Object System.IO.FileInfo $cand
@@ -5807,7 +5811,7 @@ function Emit-SectionProgress([string]$sec, [bool]$force = $false) {
     }
 }
 
-function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName, [string]$origName, [int64]$expSize, [string]$destRoot, [string]$metaKey = '') {
+function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName, [string]$origName, [int64]$expSize, [string]$destRoot, [string]$metaKey = '', [bool]$allowZero = $false) {
     $stageDir = ''
     try {
         if (-not [string]::IsNullOrEmpty($metaKey) -and $null -ne $script:seenSet -and $script:seenSet.Contains($metaKey)) {
@@ -5828,6 +5832,9 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
 
         $waitSec = if ($expSize -gt 0) { [Math]::Max(60, [int]($expSize / 204800)) } else { 35 }
         $deadline = [DateTime]::Now.AddSeconds($waitSec)
+        # لو مفيش ملف وصل أصلًا بعد 10 ثواني يبقى النسخ ما بدأش — فشل سريع
+        # بدل انتظار دقيقة كاملة لكل ملف صغير ما اتنقلش
+        $noLandDeadline = [DateTime]::Now.AddSeconds(10)
         [int64]$lastLen = -1
         $stableTicks = 0
         $landed = $null
@@ -5839,7 +5846,7 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
                 [int64]$curLen = 0
                 try { $curLen = (New-Object System.IO.FileInfo $landed).Length } catch {}
                 if ($expSize -gt 0 -and $curLen -eq $expSize) { break }
-                if ($curLen -gt 0 -and $curLen -eq $lastLen) {
+                if (($curLen -gt 0 -or $allowZero) -and $curLen -eq $lastLen) {
                     $stableTicks++
                     if ($expSize -le 0 -and $stableTicks -ge 4) { break }
                     if ($expSize -gt 0 -and $stableTicks -ge 10) { break }
@@ -5848,7 +5855,8 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
                     $lastLen = $curLen
                 }
             }
-            Start-Sleep -Milliseconds 120
+            if ($null -eq $landed -and [DateTime]::Now -gt $noLandDeadline) { break }
+            Start-Sleep -Milliseconds 50
         }
 
         if ($null -eq $landed -or -not [System.IO.File]::Exists($landed)) {
@@ -5856,7 +5864,7 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
             return @{ Status = 'fail'; Hash = ''; Path = '' }
         }
         $finalLen = (New-Object System.IO.FileInfo $landed).Length
-        if ($finalLen -le 0) {
+        if ($finalLen -le 0 -and -not $allowZero) {
             Write-Diag ("shell copy empty ext=" + [System.IO.Path]::GetExtension($origName) + " exp=$expSize")
             return @{ Status = 'fail'; Hash = ''; Path = '' }
         }
@@ -5885,17 +5893,25 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
 }
 
 function Copy-DriveRec([string]$srcDir, [string]$sec, [string]$relDir, [string]$destRoot, [bool]$keepSub, [bool]$filterDate, [DateTime]$targetDt, $stats, [bool]$rootOnly = $false) {
-    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($relDir)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $relDir) }
+    # اسكنر من جذره: فولدر تاريخ اليوم ما يتكررش جوه الاستقبال
+    # (Scanner/الوقت زي قبل كده، مش Scanner/التاريخ/الوقت)
+    $destRel = $relDir
+    if ($sec -eq 'Scanner') {
+        $iso = $targetDt.ToString('yyyy-MM-dd')
+        if ($destRel -eq $iso) { $destRel = '' }
+        elseif ($destRel.StartsWith($iso + '/')) { $destRel = $destRel.Substring($iso.Length + 1) }
+    }
+    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($destRel)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $destRel) }
 
     foreach ($fp in [System.IO.Directory]::GetFiles($srcDir)) {
         $stats.files++
         $name = [System.IO.Path]::GetFileName($fp)
         if (-not (Test-TransferFile $name $sec)) { $stats.skipExt++; continue }
         $fi = New-Object System.IO.FileInfo $fp
-        if ($filterDate -and -not ($sec -eq 'Scanner' -and [string]::IsNullOrEmpty($relDir)) -and -not (Test-MatchesDate $fi.LastWriteTime $name $relDir $targetDt)) { $stats.skipDate++; continue }
+        if ($filterDate -and $sec -ne 'Scanner' -and -not (Test-MatchesDate $fi.LastWriteTime $name $relDir $targetDt)) { $stats.skipDate++; continue }
         [int64]$sz = 0
         try { $sz = $fi.Length } catch {}
-        if ($sz -le 0) { $stats.skipZero++; continue }
+        if ($sz -le 0 -and $sec -ne 'Scanner') { $stats.skipZero++; continue }
         $hash = Get-Sha256 $fp
         $sk = "sha256:$sec|$(Get-SeenScope)|$hash|$sz"
         if (-not [string]::IsNullOrEmpty($hash) -and $null -ne $script:seenSet -and $script:seenSet.Contains($sk)) {
@@ -5935,11 +5951,20 @@ function Copy-DriveRec([string]$srcDir, [string]$sec, [string]$relDir, [string]$
 
 function Copy-ShellRec($shell, $folder, [string]$sec, [string]$relDir, [string]$destRoot, [bool]$keepSub, [bool]$filterDate, [DateTime]$targetDt, $stats, [bool]$rootOnly = $false) {
     if ($null -eq $folder) { return }
-    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($relDir)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $relDir) }
+    $destRel = $relDir
+    if ($sec -eq 'Scanner') {
+        $iso = $targetDt.ToString('yyyy-MM-dd')
+        if ($destRel -eq $iso) { $destRel = '' }
+        elseif ($destRel.StartsWith($iso + '/')) { $destRel = $destRel.Substring($iso.Length + 1) }
+    }
+    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($destRel)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $destRel) }
 
     foreach ($it in (Get-ShellItems $folder)) {
-        $name = Get-ItemName $it
         if (Test-IsFolder $it) {
+            # اسم الفولدر من Name على طول من غير طلبات خصائص من التلفون
+            $name = ''
+            try { $name = [string]$it.Name } catch {}
+            if ([string]::IsNullOrWhiteSpace($name)) { $name = Get-ItemName $it }
             if ($rootOnly) { continue }
             if ($filterDate -and $name.Trim() -match '^\d{4}-\d{2}-\d{2}$' -and $name.Trim() -ne $targetDt.ToString('yyyy-MM-dd')) { continue }
             $subName = Safe-Name $name
@@ -5947,14 +5972,15 @@ function Copy-ShellRec($shell, $folder, [string]$sec, [string]$relDir, [string]$
             Copy-ShellRec $shell (Get-ItemFolder $it) $sec $subRel $destRoot $keepSub $filterDate $targetDt $stats
             continue
         }
+        $name = Get-ItemName $it
         $stats.files++
         if (-not (Test-TransferFile $name $sec)) { $stats.skipExt++; continue }
-        if ($filterDate -and -not ($sec -eq 'Scanner' -and [string]::IsNullOrEmpty($relDir)) -and -not (Test-MatchesDate (Get-ItemModDate $it) $name $relDir $targetDt)) { $stats.skipDate++; continue }
         [int64]$sz = Get-ItemSize $it
         $mod = Get-ItemModDate $it
+        if ($filterDate -and $sec -ne 'Scanner' -and -not (Test-MatchesDate $mod $name $relDir $targetDt)) { $stats.skipDate++; continue }
         $modTicks = if ($null -ne $mod) { $mod.Ticks } else { 0 }
-        $metaKey = "meta|$sec|$(Get-SeenScope)|$relDir|$name|$sz|$modTicks"
-        $copyRes = Copy-OneShellFast $shell $it $destDir $name $name $sz $destRoot $metaKey
+        $metaKey = "meta|$sec|$(Get-SeenScope)|$destRel|$name|$sz|$modTicks"
+        $copyRes = Copy-OneShellFast $shell $it $destDir $name $name $sz $destRoot $metaKey ($sec -eq 'Scanner')
         if ($copyRes.Status -eq 'copied') {
             Add-SectionCount $sec
         } elseif ($copyRes.Status -eq 'skip') {
@@ -6061,27 +6087,17 @@ try {
     }
 
     if ($IncludeScanner -ne 0) {
-        $secSrc = Find-SubSource $root @('Scanner', $TargetDate)
-        $filterDate = $false
+        # الاسكنر كله من جذره: فولدر تاريخ اليوم بس من فولدرات التواريخ،
+        # وجذر الاسكنر وأي فولدر فرعي مش تاريخ يتنقل بأي نوع ملف وأي تاريخ
+        # (تكست، نسخة كونسول أحدث، أي ملف) — من غير تشغيل أو تثبيت تلقائي.
+        # قبل كده لو فولدر تاريخ اليوم موجود، أي ملف بره الجذر وفولدر التاريخ
+        # (في فولدر فرعي تاني) ما كانش بيتنقل خالص.
+        $secSrc = Find-SubSource $root @('Scanner')
         if ($null -eq $secSrc) {
-            $sRoot = Find-SubSource $root @('Scanner')
-            if ($null -ne $sRoot) {
-                        $secSrc = $sRoot
-                $filterDate = $true
-            } else {
-                Write-Diag 'Scanner folder not found'
-            }
-        }
-        if ($null -ne $secSrc) {
+            Write-Diag 'Scanner folder not found'
+        } else {
             $dst = if ($keepSub) { [System.IO.Path]::Combine($DestRoot, 'Scanner') } else { $DestRoot }
-            Copy-Section $shell $secSrc 'Scanner' $dst $keepSub $filterDate $targetDt
-            if (-not $filterDate) {
-                # ملفات جذر الاسكنر (أي نوع وأي تاريخ، زي نسخة كونسول أحدث)
-                $sRoot2 = Find-SubSource $root @('Scanner')
-                if ($null -ne $sRoot2) {
-                    Copy-Section $shell $sRoot2 'Scanner' $dst $keepSub $false $targetDt $true
-                }
-            }
+            Copy-Section $shell $secSrc 'Scanner' $dst $keepSub $true $targetDt
         }
     }
 
@@ -6220,8 +6236,8 @@ def usb_auto_archive_inbox(entry):
             dst_dir = os.path.join(dest_root, os.path.dirname(rel))
             try:
                 size = os.path.getsize(src)
-                if size <= 0:
-                    os.remove(src)  # ملف ناقص صفر، ما يتسابش معلّق
+                if size <= 0 and "scanner" not in [x.lower() for x in rel.split(os.sep)]:
+                    os.remove(src)  # ملف ناقص صفر، ما يتسابش معلّق (اسكنر: أي ملف حتى لو فاضي يتنقل ويتأرشف)
                     continue
                 os.makedirs(dst_dir, exist_ok=True)
                 digest = _usb_file_sha256(src)
@@ -34860,8 +34876,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
                       T2(f"نقل ملفات {sel_date['v']}", f"Transfer {sel_date['v']}"))
             b_go.configure(text=lbl_go)
             bak_note = T2(" + الأرشيف الاحتياطي", " + backup") if cfg.get("backup", True) else ""
-            lbl_dest.configure(text=T2(f"الحفظ في: أرشيف {sel_date['v']}{bak_note}",
-                                       f"Save to: archive {sel_date['v']}{bak_note}"))
+            lbl_dest.configure(text=T2(f"الحفظ في: استقبال {sel_date['v']} النهارده، ويتأرشف بكرة في أرشيف {sel_date['v']}{bak_note}",
+                                       f"Save to: reception {sel_date['v']} today, archived tomorrow in archive {sel_date['v']}{bak_note}"))
 
         def _fresh_dates():
             t_ = datetime.date.today()
