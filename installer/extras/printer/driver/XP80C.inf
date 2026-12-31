@@ -1,0 +1,42 @@
+; XP-80C clean printer driver package (Windows x64, Type 3 user mode / Unidrv)
+; Extracted and cleaned locally from a PrintBRM export: XP-80C only.
+; No other printer, queue, port or machine name is included in this package.
+; The Microsoft Unidrv core (UNIDRV.DLL / UNIDRVUI.DLL / UNIRES.DLL /
+; UNIDRV.HLP / STDNAMES.GPD / TTFSUB.GPD) is taken from the target
+; machine's own signed NTPRINT.INF, so nothing here needs the internet.
+; Default paper is set in XP80C.GPD: PaperSize DefaultOption = Option7
+; ("57 x 90 mm", 57 width x 90 length).
+
+[Version]
+Signature="$WINDOWS NT$"
+Provider=%Provider%
+Class=Printer
+ClassGUID={4D36E979-E325-11CE-BFC1-08002be10318}
+DriverVer=12/30/2026,1.0.0.0
+
+[Manufacturer]
+%Mfg%=Models,NTamd64
+
+[Models.NTamd64]
+"XP-80C"=XP80C_Install
+
+[XP80C_Install]
+CopyFiles=@XP80C.GPD,@XP80C.DLL,@XP80RES.DLL,@XP80C.INI
+DataSection=UNIDRV_DATA
+DataFile=XP80C.GPD
+Include=NTPRINT.INF
+Needs=UNIDRV.OEM,TTFSUB.OEM
+
+[SourceDisksNames.amd64]
+1=%DiskName%,,,
+
+[SourceDisksFiles.amd64]
+XP80C.GPD=1
+XP80C.DLL=1
+XP80RES.DLL=1
+XP80C.INI=1
+
+[Strings]
+Provider="A2R"
+Mfg="XP"
+DiskName="XP-80C driver"
