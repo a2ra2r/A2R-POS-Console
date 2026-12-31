@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v244"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v245"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v149"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -215,7 +215,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v244"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v245"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -633,7 +633,7 @@ ARCHIVE_DIRNAME = "_Receipts_Archive_"
 UNSPEC = "وحدة غير محددة"
 PRINT_TEMP_DIR = os.path.join(tempfile.gettempdir(), "A2R_Print")
 _PRINT_LOCK = threading.Lock()   # طباعة واحدة في الوقت (الملفات المؤقتة بنفس الاسم)
-_REPORT_WRITE_LOCK = threading.Lock()   # كتابة إكسيل اليوم واحدة في الوقت (فحص أو إلغاء/استرجاع)
+_REPORT_WRITE_LOCK = threading.RLock()  # كتابة إكسيل واحدة في الوقت مهما كان المستدعي (فحص/إلغاء/جسر/أرشيف) — RLock عشان المستدعي اللي ماسكه أصلًا ما يقفلش على نفسه
 _REPORT_PENDING = {"job": None, "active": False}         # أحدث كتابة إلغاء/استرجاع مستنية دورها
 _REPORT_PENDING_LOCK = threading.Lock()  # قفل الانتظار لوحده عشان الواجهة ما تقفش ورا كتابة شغالة
 
@@ -19882,6 +19882,15 @@ def build_summary(records, device_unit, date_label):
     return info, units_summary
 
 def write_report(records, out_file):
+    # القفل هنا جوه الدالة نفسها: أي مستدعي (فحص البرنامج، إلغاء/استرجاع في الخلفية،
+    # /api/scan و/api/summary_pdf من الإضافة، إكسيل يوم الأرشيف) بيكتب لوحده في دوره،
+    # فمفيش كتابتين يتزاحموا على نفس الملف ولا على _REPORT_ALT. الانتظار أقصاه مدة
+    # كتابة واحدة شغالة، والواجهة ما بتقفش لأن كتابة الإلغاء أصلًا في الخلفية.
+    with _REPORT_WRITE_LOCK:
+        return _write_report_locked(records, out_file)
+
+
+def _write_report_locked(records, out_file):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Detailed Report"
