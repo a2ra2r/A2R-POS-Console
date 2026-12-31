@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v240"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
+APP_VERSION = "v243"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
 APP_OWNER = "A2R"
 
 _SILENT_SEEN = {}
@@ -29026,14 +29026,19 @@ class MainWindow(QWidget, core.ConsoleLogic):
         def _work():
             try:
                 r = {"ok": False}
+                _replied = False
                 for _try in range(3):
                     try:
                         r = usb_parse_reply(usb_pipe_cmd("STATUS", timeout=10))
+                        _replied = bool(str(r.get("raw") or "").strip())
                     except Exception:
                         r = {"ok": False}
                     if r.get("ok"):
                         break
-                if r.get("ok"):
+                # المساعد مفعّل أصلًا (رد علينا ولو مشغول/بيقفل، أو ملفه المحمي
+                # موجود بعد تفعيل المشرف): ما نطلبش أدمن الجهاز من اليوزر تاني.
+                # طلب الأدمن أول مرة بس لو ما اتفعّلش من وضع المشرف خالص.
+                if r.get("ok") or _replied or os.path.isfile(USB_PROTECTED_EXE):
                     self.run_on_main(lambda: (setattr(self, "_usb_first_click_busy", False), _open()))
                     return
                 if _quiet:
