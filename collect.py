@@ -214,7 +214,7 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v234"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
+APP_VERSION = "v240"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
 APP_OWNER = "A2R"
 
 _SILENT_SEEN = {}
@@ -5159,8 +5159,8 @@ def usb_status_text(st):
         "opening": T2("جاري فتح الـ USB…", "Opening USB…"),
         "locking": T2("جاري قفل الـ USB…", "Locking USB…"),
         "locked": T2("الـ USB مقفول", "USB is locked"),
-        "disabled": T2("قفل الـ USB متوقف من المشرف", "USB lock is turned off by the supervisor"),
-        "not_installed": T2("مساعد قفل USB مش مفعّل على الجهاز ده", "USB lock helper is not activated on this PC"),
+        "disabled": T2("قفل الـ USB متوقف — تشغيله من الإعدادات ← النقل والبوابة ← 🔒 شغّل قفل USB", "USB lock is off — turn it on in Settings, Transfer & portal"),
+        "not_installed": T2("مساعد قفل USB مش مفعّل — تفعيله من الإعدادات ← النقل والبوابة ← ✅ تفعيل قفل USB أول مرة", "USB lock helper is not activated — activate it in Settings, Transfer & portal"),
         "error": T2("في مشكلة في قفل الـ USB", "USB lock problem") + ((" (" + st.last_error + ")") if getattr(st, "last_error", "") else ""),
     }.get(s, T2("حالة قفل الـ USB مش معروفة لسه", "USB lock state not known yet"))
 
@@ -5168,24 +5168,25 @@ def usb_status_text(st):
 def usb_err_text(err):
     e = str(err or "")
     known = {
-        "NOT_CONSOLE": T2("الخدمة رفضت: البرنامج مش متسجّل عندها (النسخة اتغيرت؟) — المشرف يعيد تسجيل البرنامج من الإعدادات",
-                          "Helper refused: this console is not registered (binary changed?) — re-register from settings"),
-        "LOCK_DISABLED": T2("قفل الـ USB متوقف من المشرف", "USB lock is turned off by the supervisor"),
+        "NOT_CONSOLE": T2("الخدمة رفضت: البرنامج مش متسجّل عندها (نسخة البرنامج اتغيرت غالبًا). الخطوات: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🔢 إعادة تسجيل البرنامج عند المساعد، ووافق على شاشة أدمن الجهاز، وبعدها جرّب النقل تاني.",
+                          "Helper refused: this console is not registered (binary changed?). Steps: Settings, Transfer & portal, Helper maintenance, Re-register this console, approve the admin prompt, then retry."),
+        "LOCK_DISABLED": T2("قفل الـ USB متوقف حاليًا. لو عايز تشغّله: الإعدادات ← النقل والبوابة ← 🔒 شغّل قفل USB.",
+                            "USB lock is currently off. To turn it on: Settings, Transfer & portal, Turn USB lock on."),
         "ALREADY_OPEN": T2("الـ USB مفتوح أصلًا", "USB is already open"),
         "BUSY_OPENING": T2("الـ USB بيفتح دلوقتي — استنى ثواني وجرّب تاني", "USB is opening — wait a few seconds"),
         "BUSY_LOCKING": T2("الـ USB بيقفل دلوقتي — استنى ثواني وجرّب تاني", "USB is locking — wait a few seconds"),
         "CANCELLED_BY_LOCK": T2("الفتح اتلغى لأن القفل اتطلب", "Opening was cancelled by a lock request"),
-        "UAC_CANCELLED": T2("اتلغى من شاشة صلاحيات الأدمن", "Cancelled at the admin prompt"),
-        "PACKAGE_HASH": T2("بصمة حزمة المساعد مش مطابقة — ما اتنفذش حاجة", "Helper package hash mismatch — nothing was run"),
+        "UAC_CANCELLED": T2("اتلغى من شاشة صلاحيات أدمن الجهاز — جرّب تاني ووافق على الشاشة دي عشان الخطوة تكمل.", "Cancelled at the admin prompt — retry and approve it so the step completes."),
+        "PACKAGE_HASH": T2("بصمة حزمة المساعد مش مطابقة — ما اتنفذش حاجة. الخطوات: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🗑 امسح ملفات المساعد ونزّلها تاني، وبعدها فعّله من ✅ تفعيل قفل USB أول مرة.", "Helper package hash mismatch — nothing was run. Steps: Settings, Transfer & portal, Helper maintenance, Delete helper files and re-download, then activate again."),
     }
     if e in known:
         return known[e]
     if e.startswith("PIPE_UNAVAILABLE"):
-        return T2("مساعد قفل USB مش شغال على الجهاز ده — المشرف يفعّله من الإعدادات",
-                  "USB lock helper is not running on this PC — the supervisor activates it from settings")
+        return T2("مساعد قفل USB مش شغال على الجهاز ده. الخطوات: الإعدادات ← النقل والبوابة ← ✅ تفعيل قفل USB أول مرة (أدمن مرة واحدة)، ووافق على شاشة أدمن الجهاز، وبعدها جرّب تاني. لو كان مفعّل قبل كده: 🛠 صيانة المساعد ← 🩺 إصلاح المساعد.",
+                  "USB lock helper is not running. Steps: Settings, Transfer & portal, Activate USB lock first time, approve the admin prompt, then retry. If it was active before: Helper maintenance, Repair helper.")
     if e.startswith("PIPE_TIMEOUT"):
-        return T2("مساعد قفل USB ما ردّش في الوقت — جرّب تاني، ولو اتكررت المشرف يعمل إصلاح من الإعدادات",
-                  "USB lock helper did not reply in time — try again; if it repeats, repair from settings")
+        return T2("مساعد قفل USB ما ردّش في الوقت — استنى ثواني وجرّب تاني. لو اتكررت: الإعدادات ← النقل والبوابة ← 🛠 صيانة المساعد ← 🩺 إصلاح المساعد، وبعدها جرّب تاني.",
+                  "USB lock helper did not reply in time — wait a few seconds and retry. If it repeats: Settings, Transfer & portal, Helper maintenance, Repair helper, then retry.")
     return T2("مساعد قفل USB رد بخطأ: ", "USB lock helper error: ") + e
 
 
@@ -5495,6 +5496,9 @@ function Get-ItemName($item) {
         try { $n = $item.Name; if ($null -ne $n) { $name = [string]$n } } catch {}
     }
     if ([string]::IsNullOrWhiteSpace($name)) { return '' }
+    # الاسم جاي بالامتداد أصلًا: ما نطلبش خاصية تانية من التلفون (MTP بطيء،
+    # وكل طلب زيادة لكل ملف بيبطّأ النقل كله)
+    if ($name.Contains('.') -and -not $name.EndsWith('.')) { return $name }
     try {
         $ext = $item.ExtendedProperty('System.FileExtension')
         if ($null -ne $ext) {
@@ -5791,8 +5795,9 @@ function Get-DestPathByHash([string]$destDir, [string]$fileName, [int64]$expSize
         $candName = if ($i -eq 0) { $safe } else { "$stem ($i)$ext" }
         $cand = [System.IO.Path]::Combine($destDir, $candName)
         if (-not [System.IO.File]::Exists($cand)) {
-            if ([string]::IsNullOrEmpty($firstFree)) { $firstFree = $cand }
-            continue
+            # أول مكان فاضي هو الوجهة — ما نلفش على 1000 اسم مرقم لكل ملف.
+            # نفس المحتوى المنقول قبل كده بيتمسك ببصمة seen قبل ما نوصل هنا.
+            return @{ Path = $cand; Same = $false }
         }
         try {
             $candInfo = New-Object System.IO.FileInfo $cand
@@ -5859,7 +5864,7 @@ function Emit-SectionProgress([string]$sec, [bool]$force = $false) {
     }
 }
 
-function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName, [string]$origName, [int64]$expSize, [string]$destRoot, [string]$metaKey = '') {
+function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName, [string]$origName, [int64]$expSize, [string]$destRoot, [string]$metaKey = '', [bool]$allowZero = $false) {
     $stageDir = ''
     try {
         if (-not [string]::IsNullOrEmpty($metaKey) -and $null -ne $script:seenSet -and $script:seenSet.Contains($metaKey)) {
@@ -5880,6 +5885,9 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
 
         $waitSec = if ($expSize -gt 0) { [Math]::Max(60, [int]($expSize / 204800)) } else { 35 }
         $deadline = [DateTime]::Now.AddSeconds($waitSec)
+        # لو مفيش ملف وصل أصلًا بعد 10 ثواني يبقى النسخ ما بدأش — فشل سريع
+        # بدل انتظار دقيقة كاملة لكل ملف صغير ما اتنقلش
+        $noLandDeadline = [DateTime]::Now.AddSeconds(10)
         [int64]$lastLen = -1
         $stableTicks = 0
         $landed = $null
@@ -5891,7 +5899,7 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
                 [int64]$curLen = 0
                 try { $curLen = (New-Object System.IO.FileInfo $landed).Length } catch {}
                 if ($expSize -gt 0 -and $curLen -eq $expSize) { break }
-                if ($curLen -gt 0 -and $curLen -eq $lastLen) {
+                if (($curLen -gt 0 -or $allowZero) -and $curLen -eq $lastLen) {
                     $stableTicks++
                     if ($expSize -le 0 -and $stableTicks -ge 4) { break }
                     if ($expSize -gt 0 -and $stableTicks -ge 10) { break }
@@ -5900,7 +5908,8 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
                     $lastLen = $curLen
                 }
             }
-            Start-Sleep -Milliseconds 120
+            if ($null -eq $landed -and [DateTime]::Now -gt $noLandDeadline) { break }
+            Start-Sleep -Milliseconds 50
         }
 
         if ($null -eq $landed -or -not [System.IO.File]::Exists($landed)) {
@@ -5908,7 +5917,7 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
             return @{ Status = 'fail'; Hash = ''; Path = '' }
         }
         $finalLen = (New-Object System.IO.FileInfo $landed).Length
-        if ($finalLen -le 0) {
+        if ($finalLen -le 0 -and -not $allowZero) {
             Write-Diag ("shell copy empty ext=" + [System.IO.Path]::GetExtension($origName) + " exp=$expSize")
             return @{ Status = 'fail'; Hash = ''; Path = '' }
         }
@@ -5937,17 +5946,25 @@ function Copy-OneShellFast($shell, $item, [string]$destDir, [string]$targetName,
 }
 
 function Copy-DriveRec([string]$srcDir, [string]$sec, [string]$relDir, [string]$destRoot, [bool]$keepSub, [bool]$filterDate, [DateTime]$targetDt, $stats, [bool]$rootOnly = $false) {
-    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($relDir)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $relDir) }
+    # اسكنر من جذره: فولدر تاريخ اليوم ما يتكررش جوه الاستقبال
+    # (Scanner/الوقت زي قبل كده، مش Scanner/التاريخ/الوقت)
+    $destRel = $relDir
+    if ($sec -eq 'Scanner') {
+        $iso = $targetDt.ToString('yyyy-MM-dd')
+        if ($destRel -eq $iso) { $destRel = '' }
+        elseif ($destRel.StartsWith($iso + '/')) { $destRel = $destRel.Substring($iso.Length + 1) }
+    }
+    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($destRel)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $destRel) }
 
     foreach ($fp in [System.IO.Directory]::GetFiles($srcDir)) {
         $stats.files++
         $name = [System.IO.Path]::GetFileName($fp)
         if (-not (Test-TransferFile $name $sec)) { $stats.skipExt++; continue }
         $fi = New-Object System.IO.FileInfo $fp
-        if ($filterDate -and -not ($sec -eq 'Scanner' -and [string]::IsNullOrEmpty($relDir)) -and -not (Test-MatchesDate $fi.LastWriteTime $name $relDir $targetDt)) { $stats.skipDate++; continue }
+        if ($filterDate -and $sec -ne 'Scanner' -and -not (Test-MatchesDate $fi.LastWriteTime $name $relDir $targetDt)) { $stats.skipDate++; continue }
         [int64]$sz = 0
         try { $sz = $fi.Length } catch {}
-        if ($sz -le 0) { $stats.skipZero++; continue }
+        if ($sz -le 0 -and $sec -ne 'Scanner') { $stats.skipZero++; continue }
         $hash = Get-Sha256 $fp
         $sk = "sha256:$sec|$(Get-SeenScope)|$hash|$sz"
         if (-not [string]::IsNullOrEmpty($hash) -and $null -ne $script:seenSet -and $script:seenSet.Contains($sk)) {
@@ -5987,11 +6004,20 @@ function Copy-DriveRec([string]$srcDir, [string]$sec, [string]$relDir, [string]$
 
 function Copy-ShellRec($shell, $folder, [string]$sec, [string]$relDir, [string]$destRoot, [bool]$keepSub, [bool]$filterDate, [DateTime]$targetDt, $stats, [bool]$rootOnly = $false) {
     if ($null -eq $folder) { return }
-    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($relDir)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $relDir) }
+    $destRel = $relDir
+    if ($sec -eq 'Scanner') {
+        $iso = $targetDt.ToString('yyyy-MM-dd')
+        if ($destRel -eq $iso) { $destRel = '' }
+        elseif ($destRel.StartsWith($iso + '/')) { $destRel = $destRel.Substring($iso.Length + 1) }
+    }
+    $destDir = if (-not $keepSub -or [string]::IsNullOrEmpty($destRel)) { $destRoot } else { [System.IO.Path]::Combine($destRoot, $destRel) }
 
     foreach ($it in (Get-ShellItems $folder)) {
-        $name = Get-ItemName $it
         if (Test-IsFolder $it) {
+            # اسم الفولدر من Name على طول من غير طلبات خصائص من التلفون
+            $name = ''
+            try { $name = [string]$it.Name } catch {}
+            if ([string]::IsNullOrWhiteSpace($name)) { $name = Get-ItemName $it }
             if ($rootOnly) { continue }
             if ($filterDate -and $name.Trim() -match '^\d{4}-\d{2}-\d{2}$' -and $name.Trim() -ne $targetDt.ToString('yyyy-MM-dd')) { continue }
             $subName = Safe-Name $name
@@ -5999,14 +6025,15 @@ function Copy-ShellRec($shell, $folder, [string]$sec, [string]$relDir, [string]$
             Copy-ShellRec $shell (Get-ItemFolder $it) $sec $subRel $destRoot $keepSub $filterDate $targetDt $stats
             continue
         }
+        $name = Get-ItemName $it
         $stats.files++
         if (-not (Test-TransferFile $name $sec)) { $stats.skipExt++; continue }
-        if ($filterDate -and -not ($sec -eq 'Scanner' -and [string]::IsNullOrEmpty($relDir)) -and -not (Test-MatchesDate (Get-ItemModDate $it) $name $relDir $targetDt)) { $stats.skipDate++; continue }
         [int64]$sz = Get-ItemSize $it
         $mod = Get-ItemModDate $it
+        if ($filterDate -and $sec -ne 'Scanner' -and -not (Test-MatchesDate $mod $name $relDir $targetDt)) { $stats.skipDate++; continue }
         $modTicks = if ($null -ne $mod) { $mod.Ticks } else { 0 }
-        $metaKey = "meta|$sec|$(Get-SeenScope)|$relDir|$name|$sz|$modTicks"
-        $copyRes = Copy-OneShellFast $shell $it $destDir $name $name $sz $destRoot $metaKey
+        $metaKey = "meta|$sec|$(Get-SeenScope)|$destRel|$name|$sz|$modTicks"
+        $copyRes = Copy-OneShellFast $shell $it $destDir $name $name $sz $destRoot $metaKey ($sec -eq 'Scanner')
         if ($copyRes.Status -eq 'copied') {
             Add-SectionCount $sec
         } elseif ($copyRes.Status -eq 'skip') {
@@ -6113,27 +6140,17 @@ try {
     }
 
     if ($IncludeScanner -ne 0) {
-        $secSrc = Find-SubSource $root @('Scanner', $TargetDate)
-        $filterDate = $false
+        # الاسكنر كله من جذره: فولدر تاريخ اليوم بس من فولدرات التواريخ،
+        # وجذر الاسكنر وأي فولدر فرعي مش تاريخ يتنقل بأي نوع ملف وأي تاريخ
+        # (تكست، نسخة كونسول أحدث، أي ملف) — من غير تشغيل أو تثبيت تلقائي.
+        # قبل كده لو فولدر تاريخ اليوم موجود، أي ملف بره الجذر وفولدر التاريخ
+        # (في فولدر فرعي تاني) ما كانش بيتنقل خالص.
+        $secSrc = Find-SubSource $root @('Scanner')
         if ($null -eq $secSrc) {
-            $sRoot = Find-SubSource $root @('Scanner')
-            if ($null -ne $sRoot) {
-                        $secSrc = $sRoot
-                $filterDate = $true
-            } else {
-                Write-Diag 'Scanner folder not found'
-            }
-        }
-        if ($null -ne $secSrc) {
+            Write-Diag 'Scanner folder not found'
+        } else {
             $dst = if ($keepSub) { [System.IO.Path]::Combine($DestRoot, 'Scanner') } else { $DestRoot }
-            Copy-Section $shell $secSrc 'Scanner' $dst $keepSub $filterDate $targetDt
-            if (-not $filterDate) {
-                # ملفات جذر الاسكنر (أي نوع وأي تاريخ، زي نسخة كونسول أحدث)
-                $sRoot2 = Find-SubSource $root @('Scanner')
-                if ($null -ne $sRoot2) {
-                    Copy-Section $shell $sRoot2 'Scanner' $dst $keepSub $false $targetDt $true
-                }
-            }
+            Copy-Section $shell $secSrc 'Scanner' $dst $keepSub $true $targetDt
         }
     }
 
@@ -6272,8 +6289,8 @@ def usb_auto_archive_inbox(entry):
             dst_dir = os.path.join(dest_root, os.path.dirname(rel))
             try:
                 size = os.path.getsize(src)
-                if size <= 0:
-                    os.remove(src)  # ملف ناقص صفر، ما يتسابش معلّق
+                if size <= 0 and "scanner" not in [x.lower() for x in rel.split(os.sep)]:
+                    os.remove(src)  # ملف ناقص صفر، ما يتسابش معلّق (اسكنر: أي ملف حتى لو فاضي يتنقل ويتأرشف)
                     continue
                 os.makedirs(dst_dir, exist_ok=True)
                 digest = _usb_file_sha256(src)
@@ -16596,7 +16613,9 @@ class ConsoleLogic:
 
     def open_excel(self):
         if not self.is_supervisor:
-            messagebox.showwarning(T2("للمشرف بس", "Restricted"), tr("restricted_admin"))
+            messagebox.showwarning(T2("للمشرف بس", "Restricted"),
+                                   T2("إكسيل اليوم للمشرف بس. الخطوات: اخرج لوضع المشرف من شاشة الدخول بباسورد المشرف، وبعدها دوس «إكسيل اليوم» تاني.",
+                                      "Day Excel is supervisor-only. Steps: log in as supervisor, then press Day Excel again."))
             return
         # v119b (A7): بيفتح آخر ملف اتحفظ فعلاً (الأصلي أو «_live» لو الأصلي كان مفتوح)
         fp = self.last_generated_file
@@ -29204,8 +29223,8 @@ class MainWindow(QWidget, core.ConsoleLogic):
                       T2(f"نقل ملفات {sel_date['v']}", f"Transfer {sel_date['v']}"))
             b_go.configure(text=lbl_go)
             bak_note = T2(" + الأرشيف الاحتياطي", " + backup") if cfg.get("backup", True) else ""
-            lbl_dest.configure(text=T2(f"الحفظ في: أرشيف {sel_date['v']}{bak_note}",
-                                       f"Save to: archive {sel_date['v']}{bak_note}"))
+            lbl_dest.configure(text=T2(f"الحفظ في: استقبال {sel_date['v']} النهارده، ويتأرشف بكرة في أرشيف {sel_date['v']}{bak_note}",
+                                       f"Save to: reception {sel_date['v']} today, archived tomorrow in archive {sel_date['v']}{bak_note}"))
 
         def _fresh_dates():
             t_ = datetime.date.today()
@@ -29373,8 +29392,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
                 lbl_dest.configure(text=T2("التاريخ المختار مش صحيح", "Invalid date"))
                 return
             p = usb_auto_dest_for(ds, usb_auto_cfg(), self._usb_auto_base_folder())
-            bak = T2(" + الاحتياطي", " + backup") if usb_auto_cfg().get("backup", True) else ""
-            lbl_dest.configure(text=T2(f"الحفظ: {p}{bak}", f"Dest: {p}{bak}"))
+            bak = T2(" + الأرشيف الاحتياطي", " + backup archive") if usb_auto_cfg().get("backup", True) else ""
+            lbl_dest.configure(text=T2(f"الحفظ النهارده في الاستقبال: {usb_auto_inbox_root(ds)} — ويتأرشف بكرة في: {p}{bak}",
+                                       f"Saved today in reception: {usb_auto_inbox_root(ds)} — archived tomorrow in: {p}{bak}"))
 
         def _manual_date(*_a):
             quick_kind["v"] = ""
@@ -29466,8 +29486,9 @@ class MainWindow(QWidget, core.ConsoleLogic):
             self._usb_auto_run(ds, _on_status, _on_prog, _on_done)
 
         def _open_arch():
+            # الملفات المنقولة النهارده في الاستقبال، والأرشيف بكرة — افتح الاستقبال
             ds = _get_date_str() or datetime.date.today().isoformat()
-            p = usb_auto_dest_for(ds, usb_auto_cfg(), self._usb_auto_base_folder())
+            p = usb_auto_inbox_root(ds)
             os.makedirs(p, exist_ok=True)
             try: _startfile(p)
             except Exception as _e: _log_silent("usb_sup_open_arch", _e)
