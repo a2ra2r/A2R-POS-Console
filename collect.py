@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v245"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v247"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v149"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -215,7 +215,10 @@ try:
 except ImportError:
     PYPDF_AVAILABLE = False
 
-APP_VERSION = "v245"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+# رقم موحّد (طلب أحمد 2026-12-31): اليوزر والمشرف والعامة نفس الرقم طول ما هو نفس
+# التعديل، واسم النسخة هو اللي يفرّق. أي تعديل مشترك بعد كده يزوّد الرقم واحد في
+# التلات فروع مع بعض (main/supervisor-cards/generic-user) والإنستولرات بتاخده منهم.
+APP_VERSION = "v247"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
