@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v250"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v251"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v149"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -218,7 +218,7 @@ except ImportError:
 # رقم موحّد (طلب أحمد 2026-12-31): اليوزر والمشرف والعامة نفس الرقم طول ما هو نفس
 # التعديل، واسم النسخة هو اللي يفرّق. أي تعديل مشترك بعد كده يزوّد الرقم واحد في
 # التلات فروع مع بعض (main/supervisor-cards/generic-user) والإنستولرات بتاخده منهم.
-APP_VERSION = "v250"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v251"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -11107,6 +11107,26 @@ def _pc_parallel(fn, items, stop=None):
     return out
 
 
+_PC_TIMINGS = {}
+_PC_TIMINGS_LOCK = threading.Lock()
+
+def _pc_timing_add(name, dt, count=1):
+    try:
+        with _PC_TIMINGS_LOCK:
+            t = _PC_TIMINGS.setdefault(name, [0.0, 0])
+            t[0] += float(dt); t[1] += int(count)
+    except Exception:
+        pass
+
+def _pc_timings_reset():
+    with _PC_TIMINGS_LOCK:
+        _PC_TIMINGS.clear()
+
+def _pc_timings_snapshot():
+    with _PC_TIMINGS_LOCK:
+        return {k: {"seconds": round(v[0], 2), "count": v[1]}
+                for k, v in sorted(_PC_TIMINGS.items())}
+
 def _pc_make_rapid(small=False):
     """نسخة محرك RapidOCR جديدة للخيط الحالي. النماذج مضمّنة بس:
     من غير ملفاتها ما نشغّلش الافتراضي عشان ما يحاولش ينزّل وقت
@@ -11365,13 +11385,13 @@ def _pc_ocr_windows(img_path):
     return many[0] if many else None
 
 
-def _pc_ocr_image(img_path, pass_no=0, prefer=""):
+def _pc_ocr_image(img_path, pass_no=0, prefer="", small=False):
     """محركات القراءة بالترتيب، مع تفضيل محرك مختلف في التمريرات اللي بعد الأولى
     عشان التصويت ما يبقاش نفس المحرك بيغلط نفس الغلطة."""
     errors = []
     engines = []
     if _pc_rapid_engine() is not None:
-        engines.append((_pc_rapid_label(), lambda: _pc_ocr_rapid(img_path)))
+        engines.append((_pc_rapid_label(), lambda: _pc_ocr_rapid(img_path, small=small)))
     if _pc_tesseract_exe():
         engines.append(("Tesseract", lambda: _pc_ocr_tesseract(img_path, 3 if pass_no == 0 else 11)))
     if sys.platform == "win32":
@@ -11961,7 +11981,7 @@ def _pc_choose_wide_column_split(cs, x0, x1, unit, page_w):
     return best[1] if best else [(x0, x1)]
 
 
-def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=True, parallel_inner=False):
+def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=False, parallel_inner=False):
     """مسار سريع ودقيق لشبكات الإيصالات (1..8 أعمدة):
     1) إزالة حبر القلم الجاف الأزرق مع الحفاظ على Grayscale النظيف (أفضل بكتير لـ RapidOCR).
     2) فصل الأعمدة بإسقاط الحبر العمودي (يتخطى شريط الهيدر العلوي بتاع A2R).
@@ -12096,7 +12116,10 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                     _jobs.append((_ci, _png))
             def _col_job(job):
                 _ci, _png = job
-                return _ci, _pc_ocr_rapid(_png, small=True)
+                _t0 = time.time()
+                _r = _pc_ocr_rapid(_png, small=True)
+                _pc_timing_add("columns", time.time() - _t0)
+                return _ci, _r
             for _ci, _lines in _pc_parallel(_col_job, _jobs, stop=stop):
                 _col_lines[_ci] = _lines
         for ci, (x0, x1) in enumerate(cols, 1):
@@ -12115,7 +12138,9 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                 if not ok:
                     continue
                 buf.tofile(col_png)
+                _t0 = time.time()
                 lines = _pc_ocr_rapid(col_png, small=True)
+                _pc_timing_add("columns", time.time() - _t0)
             if not lines:
                 continue
             items = sorted(
@@ -12211,11 +12236,17 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
             # (ملف صفحة واحدة ودقيق) بدل إيصال ورا إيصال؛ الدمج
             # واسترجاع الشريط يفضلوا تسلسليين زي ما هم
             _pre2 = {}
-            if parallel_inner and accurate and len(buckets) > 1:
+            if parallel_inner and len(buckets) > 1:
                 _jobs2 = []
                 for _ri, _b in enumerate(buckets, 1):
                     if not _b:
                         continue
+                    if not accurate:
+                        _pr = _pc_parse_cell(_b)
+                        if (_pr and _pr.get("card") and _pr.get("amount") is not None
+                                and _pr.get("receipt_no") and not _pr.get("review")
+                                and _pc_bin_ok(_pr.get("brand"), _pr.get("card")) is not False):
+                            continue
                     _bl = max(0, x0 - 6)
                     _br = min(W, x1 + 6)
                     _bt = max(0, int(body_top + min(x.t for x in _b) - 18))
@@ -12234,7 +12265,10 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                         _jobs2.append((_ri, _png))
                 def _job2(job):
                     _ri, _png = job
-                    return _ri, _pc_ocr_rapid(_png)
+                    _t0 = time.time()
+                    _r = _pc_ocr_rapid(_png, small=not accurate)
+                    _pc_timing_add("second_read", time.time() - _t0)
+                    return _ri, _r
                 for _ri, _lines in _pc_parallel(_job2, _jobs2, stop=stop):
                     _pre2[_ri] = _lines
             _col_recs = []
@@ -12305,7 +12339,12 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                             ok2, buf2 = cv2.imencode(".png", rgu)
                             if ok2:
                                 buf2.tofile(rc_png)
-                                lines2 = _pre2[ri] if ri in _pre2 else _pc_ocr_rapid(rc_png)
+                                if ri in _pre2:
+                                    lines2 = _pre2[ri]
+                                else:
+                                    _t0 = time.time()
+                                    lines2 = _pc_ocr_rapid(rc_png, small=not accurate)
+                                    _pc_timing_add("second_read", time.time() - _t0)
                                 if lines2:
                                     lines2_local = [_PcLine(ln.text, ln.l / rsc, ln.t / rsc, ln.r / rsc, ln.b / rsc, conf=ln.conf) for ln in lines2]
                                 rec2 = _pc_parse_cell(lines2) if lines2 else None
@@ -12346,7 +12385,7 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                                     or not rec.get("receipt_no")
                                     or rec.get("_conflict_vals")
                                     or _pc_bin_ok(rec.get("brand"), rec.get("card")) is False):
-                                _eng = _pc_rapid_engine()
+                                _eng = _pc_rapid_engine() if accurate else _pc_rapid_engine_small()
                                 _b_local = [_PcLine(ln.text, ln.l + x0 - bl, ln.t + body_top - bt, ln.r + x0 - bl, ln.b + body_top - bt, conf=ln.conf) for ln in b_items]
                                 if (not rec.get("card") or "card" in (rec.get("_conflict_vals") or {})
                                         or _pc_bin_ok(rec.get("brand"), rec.get("card")) is False):
@@ -12395,7 +12434,8 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                                         if _an < 2 or _ac < 0.80:
                                             rec["review"] = True
                                             rec["notes"].append("المبلغ من تمريرة الشريط بدليل ضعيف — محتاج مراجعة من الصورة")
-                                if (not rec.get("receipt_no") or not rec.get("time")
+                                if (not rec.get("receipt_no")
+                                        or (accurate and not rec.get("time"))
                                         or "receipt_no" in (rec.get("_conflict_vals") or {})):
                                     _no_s, _time_s, _nc, _nn = _pc_recover_receipt_by_strip(
                                         _eng, raw_crop, lines2_local or _b_local)
@@ -12507,7 +12547,7 @@ def _pc_cache_decode(obj):
     return obj
 
 
-def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
+def _pc_read_payment_file(path, progress=None, accurate=False, stop=None):
     """قراءة ملف دفع مع كاش بنتيجة الفحص لنفس بصمة الملف: إعادة
     فحص نفس الملف بنفس المحتوى ترجع النتيجة فورًا بدل القراءة من
     الأول. المفتاح بصمة المحتوى + وضع الدقة + رقم الإصدار، فأي
@@ -12558,7 +12598,7 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
     return recs, engine, info
 
 
-def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None):
+def _pc_read_payment_file_uncached(path, progress=None, accurate=False, stop=None):
     """قراءة ملف إيصالات دفع (PDF أو صورة).
     دقيق: تحويل أعلى + إزالة ظلال/CLAHE/Adaptive + كل إيصال يتقص ويتكبر ويتعدل ميلانه ويتقرا لوحده.
     سريع: تمريرات الصفحة بس. اختلاف القراءات على مبلغ/كارت/رقم إيصال = مش معروف ومحتاج مراجعة."""
@@ -12567,9 +12607,13 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
     engines = set()
     try:
         _pc_check_stop(stop)
+        _pc_timings_reset()
+        _t_all = time.time()
         if ext == ".pdf":
-            pages = _pc_render_pdf(path, tmp, 300 if accurate else 220,
+            _t0 = time.time()
+            pages = _pc_render_pdf(path, tmp, 300,
                                    (lambda i, n: progress(f"تحويل صفحة {i} من {n} لصورة…")) if progress else None)
+            _pc_timing_add("render", time.time() - _t0, len(pages))
         elif ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"):
             pages = [path]
         else:
@@ -12586,7 +12630,7 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
             _pc_check_stop(stop)
             if progress:
                 progress(f"قراءة صفحة {pi} من {len(pages)}…")
-            col_recs = _pc_read_columns_rapid(page_path, pi, tmp_page, progress=progress, stop=stop, accurate=accurate, parallel_inner=(len(pages) == 1))
+            col_recs = _pc_read_columns_rapid(page_path, pi, tmp_page, progress=progress, stop=stop, accurate=accurate, parallel_inner=True)
             if col_recs:
                 engines.add(_pc_rapid_label())
                 return col_recs, engines
@@ -12611,7 +12655,9 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
 
             def _do_pass(vi):
                 _pc_check_stop(stop)
-                lines, engine = _pc_ocr_image(_variant(vi), vi, prefer=prefer[vi])
+                _t0 = time.time()
+                lines, engine = _pc_ocr_image(_variant(vi), vi, prefer=prefer[vi], small=not accurate)
+                _pc_timing_add("fallback_pass", time.time() - _t0)
                 engines.add(engine)
                 if vi:
                     lines = [_PcLine(x.text, x.l - 24, x.t - 24, x.r - 24, x.b - 24, conf=x.conf) for x in lines]
@@ -12705,7 +12751,7 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
                     or any(r.get("_synthetic") for r in rs)
                     for rs in by_place.values())
 
-            for _vi in (1, 2):
+            for _vi in ((1,) if not accurate else (1, 2)):
                 if not _need_more():
                     break
                 try:
@@ -12771,7 +12817,9 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
                             else:
                                 crop_path, review_png = _pc_crop_receipt(
                                     page_path, bounds, tmp_page, f"crop-{pi}-{ci}.png")
-                                lines, engine = _pc_ocr_image(crop_path, 1, prefer=alt)
+                                _t0 = time.time()
+                                lines, engine = _pc_ocr_image(crop_path, 1, prefer=alt, small=not accurate)
+                                _pc_timing_add("fallback_crop", time.time() - _t0)
                                 engines.add(engine)
                             crop_rec = _pc_parse_cell(lines)
                             def _incomplete(rec):
@@ -12795,7 +12843,7 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
 
                             # لسه ناقص: جرّب المحرك التاني على نفس القص
                             # (RapidOCR قصاد Tesseract) وكمّل الناقص بس
-                            if _incomplete(crop_rec) and _pc_rapid_engine() is not None \
+                            if accurate and _incomplete(crop_rec) and _pc_rapid_engine() is not None \
                                     and _pc_tesseract_exe():
                                 try:
                                     other = _pc_rapid_label() if alt == "Tesseract" else "Tesseract"
@@ -12826,7 +12874,7 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
                             if crop_rec is None or not crop_rec.get("card") \
                                     or crop_rec.get("amount") is None \
                                     or not crop_rec.get("receipt_no") \
-                                    or not crop_rec.get("time"):
+                                    or (accurate and not crop_rec.get("time")):
                                 # تمريرة الشريط للناقص في مسار الشبكة كمان
                                 try:
                                     import cv2 as _cv2
@@ -12932,8 +12980,10 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
             return page_recs, engines
 
         all_recs = []
-        for _recs, _engines in _pc_parallel(
-                _read_page, list(enumerate(pages, 1)), stop=stop):
+        # الصفحات تسلسليًا والتوازي جوه الصفحة (أعمدة + إيصالات
+        # مشكوك فيها) بنفس حد العمال والذاكرة — صفحة تقيلة ما
+        # تعطلش الباقي ورا عاملين بس
+        for _recs, _engines in [_read_page(j) for j in enumerate(pages, 1)]:
             all_recs.extend(_recs)
             engines.update(_engines)
         if not all_recs:
@@ -12943,7 +12993,14 @@ def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None
         all_recs, _dropped_rows = _pc_drop_invented_duplicate_row(all_recs)
         _pc_judge(all_recs)
         a2r_info = _pc_apply_a2r_metadata(all_recs, _pc_a2r_metadata(path))
-        info = {"pages": len(pages), "workers": _pc_workers(),
+        _pc_timing_add("total", time.time() - _t_all)
+        _timings = _pc_timings_snapshot()
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as _fh:
+                _fh.write("card-check timings " + json.dumps(_timings) + "\n")
+        except Exception:
+            pass
+        info = {"pages": len(pages), "workers": _pc_workers(), "timings": _timings,
                 "dropped_rows": _dropped_rows, **a2r_info,
                 "mode": "قراءة دقيقة حرارية (كل إيصال لوحده)" if accurate else "قراءة سريعة (الصفحة كلها)"}
         return all_recs, " + ".join(sorted(engines)), info
@@ -13026,7 +13083,7 @@ def _pc_write_cross_day(file_recs, out_path):
 
 
 def sup_cards_check(folder_path, day, payment_files, progress=None, compare=True,
-                    accurate=True, cross_day=False, save_with_day=True, stop=None):
+                    accurate=False, cross_day=False, save_with_day=True, stop=None):
     """فحص كروت حر للمشرف: أي ملفات دفع، مقارنة اختيارية بيوم أرشيف، إكسل لكل ملف.
     تقرير فقط — مفيش أي تعديل على معاملات الأرشيف. ملف يفشل ما يوقفش الباقي."""
     import hashlib as _hashlib
@@ -30998,11 +31055,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
             opt_row = QHBoxLayout()
             opt_row.setSpacing(10)
             grp_mode = QButtonGroup(dlg)
-            r_acc = QRadioButton("قراءة دقيقة حرارية (أبطأ)")
+            r_acc = QRadioButton("قراءة دقيقة حرارية (أبطأ جدًا — كل إيصال لوحده)")
             r_fast = QRadioButton("قراءة سريعة")
             grp_mode.addButton(r_acc)
             grp_mode.addButton(r_fast)
-            r_acc.setChecked(True)
+            r_fast.setChecked(True)
             opt_row.addWidget(r_acc)
             opt_row.addWidget(r_fast)
             opt_row.addStretch(1)
