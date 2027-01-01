@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v250"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v251"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v234"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -218,7 +218,7 @@ except ImportError:
 # رقم موحّد (طلب أحمد 2026-12-31): اليوزر والمشرف والعامة نفس الرقم طول ما هو نفس
 # التعديل، واسم النسخة هو اللي يفرّق. أي تعديل مشترك بعد كده يزوّد الرقم واحد في
 # التلات فروع مع بعض (main/supervisor-cards/generic-user) والإنستولرات بتاخده منهم.
-APP_VERSION = "v250"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
+APP_VERSION = "v251"  # نسخة عامة لأي مكان: يوزر من غير فحص كروت، من غير أسامي/وحدات/ترمنال جاهزة
 APP_OWNER = "A2R"
 
 _SILENT_SEEN = {}
