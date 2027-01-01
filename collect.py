@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v248"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v249"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v149"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -218,7 +218,7 @@ except ImportError:
 # رقم موحّد (طلب أحمد 2026-12-31): اليوزر والمشرف والعامة نفس الرقم طول ما هو نفس
 # التعديل، واسم النسخة هو اللي يفرّق. أي تعديل مشترك بعد كده يزوّد الرقم واحد في
 # التلات فروع مع بعض (main/supervisor-cards/generic-user) والإنستولرات بتاخده منهم.
-APP_VERSION = "v248"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v249"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -259,7 +259,7 @@ def _embedded_app_icon_path():
         import base64 as _b64
         d = os.path.join(os.path.expanduser("~"), ".a2r-system")
         os.makedirs(d, exist_ok=True)
-        fp = os.path.join(d, "app-icon-v248.png")
+        fp = os.path.join(d, "app-icon-v249.png")
         raw = _b64.b64decode(_APP_ICON_B64)
         if not os.path.exists(fp) or os.path.getsize(fp) != len(raw):
             with open(fp, "wb") as fh: fh.write(raw)
@@ -9262,6 +9262,99 @@ def _pc_bin_ok(brand, card):
     return None
 
 
+def _pc_amount_in(t):
+    """مبلغ من سطر واحد بمنطق POS2 الأخير: النقطة العشرية ممكن مسافة
+    (250 75 EGP) وآلاف المسافة مجموعات 3 (2 500 75 = 2500.75 مش
+    500.75)، وEGP ممكن تتقسم أو تتقرا E0P. ترتيب المحاولات: EGP
+    الصريح بتاع POS2 الأول، وبعده حذف غير الأرقام بتاع الكونسول
+    (نقطة ساقطة بعد فاصلة آلاف)، وبعده العشري العادي، وبعده مسافة
+    عشرية مربوطة بشكل السطر كله أو بعد ليبل AMOUNT — عشان تاريخ
+    أو وقت أو رقم ترمنال ما يبقاش مبلغ."""
+    tt = _pc_confuse(_pc_norm_digits(t)).replace("AM0UNT", "AMOUNT").replace("APPR0VED", "APPROVED")
+    _egp = r"E\s*[CGQ6O0]\s*P\b"
+    mm = re.search(r"(?<![\d.,])(\d{1,3}(?:[.,\s]\d{3})+|\d+)[.,\s](\d{2})(?!\d)\s*" + _egp, tt, re.I)
+    if mm:
+        try:
+            return float(re.sub(r"[.,\s]", "", mm.group(1)) + "." + mm.group(2))
+        except ValueError:
+            pass
+    # نقطة ساقطة/أرقام متقسمة قبل EGP: حذف غير الأرقام، آخر رقمين قرش
+    mm = re.search(r"([\d][\d,.\s]{1,12}?)\s*" + _egp, tt, re.I)
+    if mm:
+        digits = re.sub(r"\D", "", mm.group(1))
+        if 3 <= len(digits) <= 7:
+            try:
+                return float(digits[:-2] + "." + digits[-2:])
+            except ValueError:
+                pass
+    if re.search(r"1\.06|202\d", tt):
+        return None
+    mm = re.search(r"(?<![\d.,])(\d{1,3}(?:,\d{3})*|\d+)\s*[.,]\s*(\d{2})(?!\d)", tt)
+    if mm:
+        try:
+            return float(mm.group(1).replace(",", "") + "." + mm.group(2))
+        except ValueError:
+            return None
+    # مسافة عشرية من غير EGP: السطر كله مبلغ بس (ليبل اختياري)
+    mm = re.fullmatch(
+        r"\s*(?:AMOUNT\s*[:\-]?\s*|APPROVED\s+)?"
+        r"(\d{1,3}(?:[.,\s]\d{3})+|\d+)\s(\d{2})"
+        r"(?:\s*(?:" + _egp + r"|APPROVED))?\s*", tt, re.I)
+    if mm:
+        try:
+            return float(re.sub(r"[.,\s]", "", mm.group(1)) + "." + mm.group(2))
+        except ValueError:
+            pass
+    # ليبل AMOUNT في أي مكان: اللي بعده مباشرة مبلغ بمسافة عشرية
+    mm = re.search(
+        r"AMOUNT\s*[:\-]?\s*(\d{1,3}(?:[.,\s]\d{3})+|\d+)\s(\d{2})(?!\d)",
+        tt, re.I)
+    if mm:
+        try:
+            return float(re.sub(r"[.,\s]", "", mm.group(1)) + "." + mm.group(2))
+        except ValueError:
+            pass
+    return None
+
+
+def _pc_lines_adjacent(a, b):
+    """تجاور سطرين زي POS2: نفس الصف بفجوة معقولة، أو فوق بعض
+    بتداخل أفقي — عشان مبلغ متقسم سطرين يتركّب من جارين بس."""
+    h = max(a.b - a.t, b.b - b.t)
+    if h <= 0:
+        return True
+    if abs(a.cy - b.cy) <= h:
+        gap = max(b.l - a.r, a.l - b.r)
+        return gap <= max(a.r - a.l, b.r - b.l) + h
+    vgap = max(b.t - a.b, a.t - b.b)
+    overlap = min(a.r, b.r) - max(a.l, b.l)
+    return vgap <= 1.5 * h and overlap > -h
+
+
+def _pc_amount_from_pair(a, b):
+    """مبلغ متقسم سطرين (صحيح في سطر وقرشين/EGP في اللي جنبه) زي
+    POS2: الجزء الأول شكله كامل مربوط أول وآخر، والتاني قرشين
+    بالظبط مع EGP اختيارية أو EGP لوحدها، وبعدين يتعاد تحليل
+    المركّب بـ_pc_amount_in."""
+    if not _pc_lines_adjacent(a, b):
+        return None
+    if abs(a.cy - b.cy) <= max(a.b - a.t, b.b - b.t):
+        first, second = (a, b) if a.cx <= b.cx else (b, a)
+    else:
+        first, second = (a, b) if a.cy <= b.cy else (b, a)
+    t1 = _pc_confuse(_pc_norm_digits(first.text)).strip().replace("AM0UNT", "AMOUNT")
+    t2 = _pc_confuse(_pc_norm_digits(second.text)).strip()
+    if not re.fullmatch(
+            r"(?:AMOUNT\s*[:\-]?\s*)?(?:\d{1,3}(?:[.,\s]\d{3})+|\d+)",
+            t1, re.I):
+        return None
+    if not re.fullmatch(r"(?:\d{2}\s*(?:E\s*[CGQ6O0]\s*P\b)?|E\s*[CGQ6O0]\s*P\b)",
+                        t2, re.I):
+        return None
+    return _pc_amount_in(t1 + " " + t2)
+
+
+
 def _pc_parse_cell(cell_in):
     cell = sorted(cell_in or [], key=lambda x: x.cy)
     texts = [_pc_norm_digits(x.text) for x in cell]
@@ -9335,33 +9428,7 @@ def _pc_parse_cell(cell_in):
             r["brand"] = "MASTER"
 
     def amt_bound(t):
-        tt = _pc_confuse(t)
-        # 1) مبلغ صريح بجنب EGP (يتعامل مع النقطة الساقطة مثل 40970EGP و 290EGP و 1.894 52EGP و 1,54874 EGP)
-        mm = re.search(r"(\d[\d,.\s]{0,10}?)\s*E[CGQ6]P", tt, re.I)
-        if mm:
-            raw = mm.group(1).strip()
-            m2 = re.search(r"(\d{1,3}(?:[.,]\d{3})+|\d+)[.,\s](\d{2})$", raw)
-            if m2:
-                try:
-                    return float(re.sub(r"[.,\s]", "", m2.group(1)) + "." + m2.group(2))
-                except ValueError:
-                    pass
-            digits = re.sub(r"\D", "", raw)
-            if 3 <= len(digits) <= 7:
-                try:
-                    return float(digits[:-2] + "." + digits[-2:])
-                except ValueError:
-                    pass
-        # 2) مبلغ عشري عادي
-        if re.search(r"1\.06|202\d", tt):
-            return None
-        mm = re.search(r"(?<![\d.,])(\d{1,3}(?:,\d{3})*|\d+)\s*[.,]\s*(\d{2})(?!\d)", tt)
-        if mm:
-            try:
-                return float(mm.group(1).replace(",", "") + "." + mm.group(2))
-            except ValueError:
-                return None
-        return None
+        return _pc_amount_in(t)
 
     card_cy = card_line.cy if card_line else None
 
@@ -9369,11 +9436,28 @@ def _pc_parse_cell(cell_in):
         return bool(re.search(r"E[CGQ6O0]P", _pc_confuse(t), re.I))
 
     def _amt_at(i):
-        # سطر إصدار البرنامج في ذيل الإيصال مش مبلغ (زي POS2)
+        # سطر إصدار البرنامج في ذيل الإيصال مش مبلغ (زي POS2).
+        # السطر لوحده الأول، وبعده جارينه i-1/i+1 تحت سطر الكارت
+        # لمبلغ متقسم سطرين (زي POS2) — ما يتعممش على كل أزواج
+        # الخلية عشان ما يركّبش مبلغ من رقمين مالهمش علاقة.
         u = texts[i].upper()
         if "VERSION" in u or "APP V" in u:
             return None
-        return amt_bound(texts[i])
+        v = amt_bound(texts[i])
+        if v is not None:
+            return v
+        for j in (i - 1, i + 1):
+            if not (0 <= j < len(texts)):
+                continue
+            uj = texts[j].upper()
+            if "VERSION" in uj or "APP V" in uj:
+                continue
+            if card_cy is not None and cell[j].cy <= card_cy:
+                continue
+            v = _pc_amount_from_pair(cell[i], cell[j])
+            if v is not None:
+                return v
+        return None
 
     # مرّ على أسطر EGP الأول (أدق من مجرد كلمة AMOUNT)
     for i, t in enumerate(texts):
@@ -9567,6 +9651,21 @@ def _pc_cluster_counts(vals, tol):
             groups[-1].append(x)
     return [(sum(g) / len(g), len(g)) for g in groups]
 
+def _pc_merge_close_centers(centers, min_pitch):
+    """دمج مراكز المحور القريبة زي POS2 (_pcAxisCenters): مركزين
+    متتاليين أقرب من min_pitch*0.6 بيندمجوا في متوسطهم، والمقارنة
+    مع آخر مركز مدمج. ده بيصلّح مركز الصف المنقسم اللي كان بيطلّع
+    صف وهمي والعدد في حدود السقف فـ_cap_clusters ما يلمسوش."""
+    if not centers or min_pitch <= 0:
+        return list(centers or [])
+    out = [float(sorted(centers)[0])]
+    for c in sorted(centers)[1:]:
+        if c - out[-1] < min_pitch * 0.6:
+            out[-1] = (out[-1] + c) / 2.0
+        else:
+            out.append(float(c))
+    return out
+
 
 def _pc_grid_geometry(anchors, page_w, page_h, marker_points=None, evidence=None):
     """هندسة شبكة الإيصالات (5×3) من أماكن سطور الكارت الفعلية في كل تمريرات
@@ -9631,6 +9730,10 @@ def _pc_grid_geometry(anchors, page_w, page_h, marker_points=None, evidence=None
         return _cap_clusters(best, cap)
     row_c = _cap_clusters(row_cl, 3)
     col_c = _cap_clusters(col_cl, 5)
+    # دمج المراكز القريبة بحدود POS2 (صفوف 0.20h وأعمدة 0.11w)
+    # حتى لو العدد في حدود السقف: مركز منقسم كان بيسيب صف وهمي
+    row_c = _pc_merge_close_centers(row_c, h * 0.20)
+    col_c = _pc_merge_close_centers(col_c, w * 0.11)
     if len(row_c) >= 2:
         # مسافة الصفوف من الصفوف الحقيقية بعد حذف الذيل، مش من
         # فجوة الذيل الأقصر اللي كانت بتصغّر القص
@@ -9705,6 +9808,9 @@ def _pc_grid_geometry(anchors, page_w, page_h, marker_points=None, evidence=None
 
         col_c = _marker_complete(col_c, 0, w, 5, w * 0.09, w * 0.11)
         row_c = _marker_complete(row_c, 1, h, 3, h * 0.09, h * 0.15)
+        # مركز علامة قريب من موجود ممكن يعيد الانقسام: دمج تاني
+        row_c = _pc_merge_close_centers(row_c, h * 0.20)
+        col_c = _pc_merge_close_centers(col_c, w * 0.11)
         if len(row_c) >= 2:
             _rd = [row_c[i] - row_c[i - 1] for i in range(1, len(row_c))
                    if row_c[i] - row_c[i - 1] >= h * 0.15]
@@ -9793,6 +9899,8 @@ def _pc_extract_page(lines, page_no, page_w=0, page_h=0):
         row_c = [h * (0.145 + (i + 0.5) * 0.285) for i in range(3)]
     if not col_c or not row_c:
         return []
+    col_c = _pc_merge_close_centers(col_c, w * 0.11)
+    row_c = _pc_merge_close_centers(row_c, h * 0.20)
     pitch = h * 0.285
     if len(row_c) >= 2:
         diffs = sorted(row_c[i] - row_c[i - 1] for i in range(1, len(row_c)))
@@ -9854,6 +9962,7 @@ def _pc_extract_page(lines, page_no, page_w=0, page_h=0):
         rec["_pitch"] = pitch
         rec["place"] = f"صف {r + 1} - عمود {c + 1}"
         out.append(rec)
+    out, _dropped = _pc_drop_invented_duplicate_row(out)
     return out
 
 
@@ -9952,6 +10061,61 @@ def _pc_order_by_layout(recs):
         ordered.extend(chosen[1])
     recs[:] = ordered
     return recs
+
+
+def _pc_drop_invented_duplicate_row(recs):
+    """حذف الصف الوهمي المكرر بالكامل زي POS2
+    (pcDropInventedDuplicateRow): صف كامل نسخة طبق الأصل من آخر
+    صف اتساب في نفس الصفحة (نفس الأعمدة، رقم إيصال وكارت ومبلغ
+    متطابقين في كل خانة، إيصالين على الأقل) ده اختراع شبكة مش
+    إيصالات حقيقية، فيتشال قبل الحكم عشان ما يزوّدش العدد ولا
+    يطلع «مكرر بالظبط». أي اختلاف أو نقص = الصف يفضل زي ما هو.
+    بيرجّع (القايمة بعد الحذف، عدد الصفوف المحذوفة)."""
+    if not recs:
+        return recs, 0
+    rows = {}
+    order = []
+    for r in recs:
+        key = (r.get("page"), r.get("grid_row"))
+        if key not in rows:
+            rows[key] = []
+            order.append(key)
+        rows[key].append(r)
+    if len(order) < 2:
+        return recs, 0
+    dropped = set()
+    prev_kept = None
+    prev_page = None
+    for key in sorted(order, key=lambda k: (k[0] if k[0] is not None else 0,
+                                            k[1] if k[1] is not None else 0)):
+        page, _row = key
+        if page != prev_page:
+            prev_kept = None
+            prev_page = page
+        cur = rows[key]
+        if (prev_kept is not None and len(cur) >= 2
+                and len(cur) == len(prev_kept)):
+            by_col = {r.get("grid_col"): r for r in prev_kept}
+            same = True
+            for r in cur:
+                p = by_col.get(r.get("grid_col"))
+                if (p is None or not r.get("receipt_no")
+                        or r.get("receipt_no") != p.get("receipt_no")
+                        or not r.get("card") or r.get("card") != p.get("card")
+                        or r.get("amount") is None or p.get("amount") is None
+                        or abs(r["amount"] - p["amount"]) > 0.004):
+                    same = False
+                    break
+            if same:
+                dropped.add(key)
+                continue
+        prev_kept = cur
+    if not dropped:
+        return recs, 0
+    return ([r for r in recs
+             if (r.get("page"), r.get("grid_row")) not in dropped],
+            len(dropped))
+
 
 
 def _pc_judge(recs):
@@ -10868,68 +11032,143 @@ class _PcRapidWrapper:
                 for i in range(len(txts))], getattr(out, "elapse", 0)
 
 
-def _pc_rapid_engine():
-    if not _PC_RAPID["tried"]:
-        _PC_RAPID["tried"] = True
-        try:
-            from rapidocr import RapidOCR
-            from rapidocr.utils.typings import ModelType, OCRVersion
-            det = os.path.join(BUNDLE_DIR, "ocr-models", "PP-OCRv6_det_medium.onnx")
-            rec = os.path.join(BUNDLE_DIR, "ocr-models", "PP-OCRv6_rec_medium.onnx")
-            params = {"Global.text_score": 0.3, "Global.max_side_len": 3000,
-                      "Global.log_level": "error"}
-            if os.path.isfile(det) and os.path.isfile(rec):
-                params.update({
-                    "Det.model_type": ModelType.MEDIUM,
-                    "Det.ocr_version": OCRVersion.PPOCRV6,
-                    "Det.model_path": det,
-                    "Rec.model_type": ModelType.MEDIUM,
-                    "Rec.ocr_version": OCRVersion.PPOCRV6,
-                    "Rec.model_path": rec,
-                })
-                _PC_RAPID["label"] = "RapidOCR PP-OCRv6 medium (محلي)"
-            else:
-                # من غير ملفات medium المدمجة ما نشغّلش الافتراضي: ممكن
-                # يحاول ينزّل موديل وقت التشغيل، والفحص أوفلاين تمامًا
-                _PC_RAPID["label"] = "RapidOCR PP-OCRv6 medium (محلي)"
-                return None
-            _PC_RAPID["engine"] = _PcRapidWrapper(RapidOCR(params=params))
-        except Exception as e:
-            _log_silent("pc_rapid_import", e)
-    return _PC_RAPID["engine"]
+_PC_TLS = threading.local()
 
 
-_PC_RAPID_SMALL = {"tried": False, "engine": None}
+def _pc_workers():
+    """عدد عمال قراءة الكروت بالتوازي: على قد الأنوية ناقص واحد
+    (الواجهة تفضل خفيفة)، وبحد أقصى 2 وبحد ذاكرة — كل عامل ليه
+    نسخة محرك لوحده فالذاكرة بتتضرب في عدد العمال، وجهاز ذاكرته
+    قليلة يشتغل بعاملين أو واحد بدل ما يهنّج."""
+    try:
+        cpu = os.cpu_count() or 1
+    except Exception:
+        cpu = 1
+    workers = max(1, min(2, cpu - 1))
+    try:
+        _env_w = int(os.environ.get("A2R_PC_WORKERS") or 0)
+        if _env_w:
+            return max(1, min(2, _env_w))
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            import ctypes as _ct
+
+            class _MemStatus(_ct.Structure):
+                _fields_ = [("dwLength", _ct.c_ulong),
+                            ("dwMemoryLoad", _ct.c_ulong),
+                            ("ullTotalPhys", _ct.c_ulonglong),
+                            ("ullAvailPhys", _ct.c_ulonglong),
+                            ("ullTotalPageFile", _ct.c_ulonglong),
+                            ("ullAvailPageFile", _ct.c_ulonglong),
+                            ("ullTotalVirtual", _ct.c_ulonglong),
+                            ("ullAvailVirtual", _ct.c_ulonglong),
+                            ("ullAvailExtendedVirtual", _ct.c_ulonglong)]
+            _ms = _MemStatus()
+            _ms.dwLength = _ct.sizeof(_MemStatus)
+            _ct.windll.kernel32.GlobalMemoryStatusEx(_ct.byref(_ms))
+            total_gb = _ms.ullTotalPhys / (1024 ** 3)
+            avail_gb = _ms.ullAvailPhys / (1024 ** 3)
+        else:
+            total_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+            avail_gb = total_gb
+            try:
+                for _ln in open("/proc/meminfo", encoding="utf-8"):
+                    if _ln.startswith("MemAvailable:"):
+                        avail_gb = int(_ln.split()[1]) / (1024 ** 2)
+                        break
+            except Exception:
+                pass
+        # قياس محلي على ملف حقيقي: 3 عمال بمحرك متوسط خلّصوا
+        # الذاكرة واتقتلت العملية، فالحد عاملين وذاكرة فاضية
+        # كفاية، وإلا عامل واحد بدل ما البرنامج يقع
+        if total_gb < 6 or avail_gb < 3.0:
+            workers = 1
+    except Exception:
+        pass
+    return workers
 
 
-def _pc_rapid_engine_small():
-    """محرك صغير سريع لقراءة الأعمدة الأولى؛ الـmedium بيشتغل بس على
-    الإيصال اللي ناقصه حقل أساسي، بدل ما يقرا كل عمود وكل إيصال."""
-    if not _PC_RAPID_SMALL["tried"]:
-        _PC_RAPID_SMALL["tried"] = True
-        try:
-            from rapidocr import RapidOCR
-            from rapidocr.utils.typings import ModelType, OCRVersion
+def _pc_parallel(fn, items, stop=None):
+    """تنفيذ fn على items بالتوازي مع الحفاظ على الترتيب. عامل
+    واحد أو عنصر واحد = نفس التنفيذ التسلسلي القديم بالحرف."""
+    items = list(items)
+    workers = _pc_workers()
+    if workers <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    out = [None] * len(items)
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="a2r-cards") as ex:
+        futs = {ex.submit(fn, x): i for i, x in enumerate(items)}
+        for fut in as_completed(futs):
+            _pc_check_stop(stop)
+            out[futs[fut]] = fut.result()
+    return out
+
+
+def _pc_make_rapid(small=False):
+    """نسخة محرك RapidOCR جديدة للخيط الحالي. النماذج مضمّنة بس:
+    من غير ملفاتها ما نشغّلش الافتراضي عشان ما يحاولش ينزّل وقت
+    التشغيل، والفحص أوفلاين تمامًا ومفيش صورة بتطلع بره الجهاز."""
+    try:
+        from rapidocr import RapidOCR
+        from rapidocr.utils.typings import ModelType, OCRVersion
+        if small:
             import rapidocr as _rapidocr_pkg
             _models = os.path.join(os.path.dirname(_rapidocr_pkg.__file__), "models")
             det = os.path.join(_models, "PP-OCRv6_det_small.onnx")
             rec = os.path.join(_models, "PP-OCRv6_rec_small.onnx")
-            if not (os.path.isfile(det) and os.path.isfile(rec)):
-                # مفيش تنزيل وقت التشغيل: لو small مش في الحزمة نرجع
-                # للـmedium المدمج بدل ما RapidOCR يطلب النت
-                return _pc_rapid_engine()
-            params = {"Global.text_score": 0.3, "Global.max_side_len": 3000,
-                      "Global.log_level": "error",
-                      "Det.model_type": ModelType.SMALL,
-                      "Det.ocr_version": OCRVersion.PPOCRV6,
-                      "Det.model_path": det,
-                      "Rec.model_type": ModelType.SMALL,
-                      "Rec.ocr_version": OCRVersion.PPOCRV6,
-                      "Rec.model_path": rec}
-            _PC_RAPID_SMALL["engine"] = _PcRapidWrapper(RapidOCR(params=params))
-        except Exception as e:
-            _log_silent("pc_rapid_small_import", e)
-    return _PC_RAPID_SMALL["engine"] or _pc_rapid_engine()
+            mtype = ModelType.SMALL
+        else:
+            det = os.path.join(BUNDLE_DIR, "ocr-models", "PP-OCRv6_det_medium.onnx")
+            rec = os.path.join(BUNDLE_DIR, "ocr-models", "PP-OCRv6_rec_medium.onnx")
+            mtype = ModelType.MEDIUM
+        if not (os.path.isfile(det) and os.path.isfile(rec)):
+            return None
+        params = {"Global.text_score": 0.3, "Global.max_side_len": 3000,
+                  "Global.log_level": "error",
+                  "Det.model_type": mtype,
+                  "Det.ocr_version": OCRVersion.PPOCRV6,
+                  "Det.model_path": det,
+                  "Rec.model_type": mtype,
+                  "Rec.ocr_version": OCRVersion.PPOCRV6,
+                  "Rec.model_path": rec}
+        _w = _pc_workers()
+        if _w > 1:
+            # كل عامل نسخته لوحده، وخيوط ONNX الداخلية تتقسم على
+            # العمال بدل ما كل نسخة تاخد الأنوية كلها وتزحم الباقي
+            _intra = max(1, (os.cpu_count() or 1) // _w)
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = _intra
+            params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        return _PcRapidWrapper(RapidOCR(params=params))
+    except Exception as e:
+        _log_silent("pc_rapid_import", e)
+        return None
+
+
+def _pc_rapid_engine():
+    """محرك medium بتاع الخيط الحالي (كل عامل نسخته لوحده، فمفيش
+    محرك واحد مشترك بين خيوط التوازي)."""
+    eng = getattr(_PC_TLS, "medium", None)
+    if eng is None and not getattr(_PC_TLS, "medium_tried", False):
+        _PC_TLS.medium_tried = True
+        eng = _pc_make_rapid(small=False)
+        _PC_TLS.medium = eng
+        if eng is not None:
+            _PC_RAPID["engine"] = eng
+    return eng
+
+
+def _pc_rapid_engine_small():
+    """محرك صغير سريع لقراءة الأعمدة الأولى بتاع الخيط الحالي؛
+    الـmedium بيشتغل بس على الإيصال اللي ناقصه حقل أساسي."""
+    eng = getattr(_PC_TLS, "small", None)
+    if eng is None and not getattr(_PC_TLS, "small_tried", False):
+        _PC_TLS.small_tried = True
+        eng = _pc_make_rapid(small=True)
+        _PC_TLS.small = eng
+    return eng or _pc_rapid_engine()
 
 
 def _pc_rapid_label():
@@ -11059,32 +11298,26 @@ $lang=[Windows.Globalization.Language]::new('en-US')
 $eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
 if(-not $eng){$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()}
 if(-not $eng){throw 'Windows OCR unavailable'}
-$file=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($args[0])) ([Windows.Storage.StorageFile])
-$stream=Await ($file.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
-$dec=Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bmp=Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$res=Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-$out=@()
-foreach($line in $res.Lines){$words=@();foreach($w in $line.Words){$words+=@{text=$w.Text;x=$w.BoundingRect.X;y=$w.BoundingRect.Y;w=$w.BoundingRect.Width;h=$w.BoundingRect.Height}};$out+=@{text=$line.Text;words=$words}}
-$out|ConvertTo-Json -Depth 5 -Compress
+$all=@()
+foreach($path in $args){
+  try{
+    $file=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream=Await ($file.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+    $dec=Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp=Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res=Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    $out=@()
+    foreach($line in $res.Lines){$words=@();foreach($w in $line.Words){$words+=@{text=$w.Text;x=$w.BoundingRect.X;y=$w.BoundingRect.Y;w=$w.BoundingRect.Width;h=$w.BoundingRect.Height}};$out+=@{text=$line.Text;words=$words}}
+    $all+=@{lines=$out}
+  }catch{ $all+=@{lines=@();error=$_.Exception.Message} }
+}
+$all|ConvertTo-Json -Depth 6 -Compress
 """
 
 
-def _pc_ocr_windows(img_path):
-    if sys.platform != "win32":
-        return None
-    flags = subprocess.CREATE_NO_WINDOW
-    res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                          "-Command", _PC_WIN_OCR_PS, os.path.abspath(img_path)],
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         creationflags=flags, timeout=120)
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.decode("utf-8", "ignore")[-500:] or "Windows OCR failed")
-    data = json.loads(res.stdout.decode("utf-8", "ignore") or "[]")
-    if isinstance(data, dict):
-        data = [data]
+def _pc_win_lines(data):
     lines = []
-    for item in data:
+    for item in data or []:
         words = item.get("words") or []
         if words:
             l = min(float(w["x"]) for w in words)
@@ -11096,6 +11329,40 @@ def _pc_ocr_windows(img_path):
         lines.append(_PcLine(item.get("text", ""), l, t, r, b, conf=0.75))  # Windows OCR ما بيرجعش ثقة — متوسطة
     return lines
 
+
+def _pc_ocr_windows_many(img_paths):
+    """Windows OCR لصور كتير في عملية PowerShell واحدة بدل عملية
+    لكل صورة (فتح العملية وتحميل المحرك كان بيتكرر مع كل قصّة).
+    بيرجّع قايمة سطور لكل صورة بنفس الترتيب، أو None لو مش ويندوز."""
+    if sys.platform != "win32" or not img_paths:
+        return None
+    flags = subprocess.CREATE_NO_WINDOW
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-Command", _PC_WIN_OCR_PS]
+        + [os.path.abspath(x) for x in img_paths],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=flags, timeout=120 + 60 * len(img_paths))
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.decode("utf-8", "ignore")[-500:] or "Windows OCR failed")
+    data = json.loads(res.stdout.decode("utf-8", "ignore") or "[]")
+    if isinstance(data, dict):
+        data = [data]
+    out = []
+    for i in range(len(img_paths)):
+        item = data[i] if i < len(data) else {}
+        if isinstance(item, dict) and "lines" in item:
+            out.append(_pc_win_lines(item.get("lines")))
+        elif isinstance(item, dict):
+            out.append(_pc_win_lines([item]))
+        else:
+            out.append([])
+    return out
+
+
+def _pc_ocr_windows(img_path):
+    many = _pc_ocr_windows_many([img_path])
+    return many[0] if many else None
 
 
 def _pc_ocr_image(img_path, pass_no=0, prefer=""):
@@ -11578,24 +11845,11 @@ def _pc_recover_amount_by_strip(eng, crop_bgr, lines_in):
         votes = {}
         for txt, conf in (recs or []):
             t = _pc_confuse(_pc_norm_digits(txt))
-            mm = re.search(r"(\d[\d,.\s]{0,10}?)\s*E[CGQ6]P", t, re.I)
-            val = None
-            if mm:
-                raw = mm.group(1).strip()
-                m2 = re.search(r"(\d{1,3}(?:[.,]\d{3})+|\d+)[.,\s](\d{2})$", raw)
-                if m2:
-                    try:
-                        val = float(re.sub(r"[.,\s]", "", m2.group(1)) + "." + m2.group(2))
-                    except ValueError:
-                        pass
-                if val is None:
-                    dg = re.sub(r"\D", "", raw)
-                    if 3 <= len(dg) <= 7:
-                        try:
-                            val = float(dg[:-2] + "." + dg[-2:])
-                        except ValueError:
-                            pass
-            # من غير EGP في الشريط ما ناخدش رقم عشري: ممكن يكون سطر تاني جنب AMOUNT
+            # نفس منطق مبلغ POS2 (آلاف المسافة ما تتقراش ناقصة)،
+            # ومن غير EGP في الشريط ما ناخدش رقم: ممكن يكون سطر
+            # تاني جنب AMOUNT
+            val = (_pc_amount_in(t)
+                   if re.search(r"E\s*[CGQ6O0]\s*P\b", t, re.I) else None)
             if val is not None and 1 <= val <= 100000:
                 prev = votes.get(val, (0, 0.0))
                 votes[val] = (prev[0] + 1, max(prev[1], float(conf)))
@@ -11707,7 +11961,7 @@ def _pc_choose_wide_column_split(cs, x0, x1, unit, page_w):
     return best[1] if best else [(x0, x1)]
 
 
-def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=True):
+def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=True, parallel_inner=False):
     """مسار سريع ودقيق لشبكات الإيصالات (1..8 أعمدة):
     1) إزالة حبر القلم الجاف الأزرق مع الحفاظ على Grayscale النظيف (أفضل بكتير لـ RapidOCR).
     2) فصل الأعمدة بإسقاط الحبر العمودي (يتخطى شريط الهيدر العلوي بتاع A2R).
@@ -11823,6 +12077,28 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
             return None
         recs = []
         _expected_total = 0
+        # ملف صفحة واحدة: قراءة الأعمدة الأولى بالتوازي (كل عامل
+        # بمحركه الصغير لوحده) بدل عمود ورا عمود. ملف صفحات كتير
+        # التوازي على الصفحات نفسها، فمفيش تجميعات متداخلة تزحم.
+        _col_lines = {}
+        if parallel_inner and len(cols) > 1:
+            _jobs = []
+            for _ci, (_x0, _x1) in enumerate(cols, 1):
+                _col = gray[body_top:, _x0:_x1]
+                _ch, _cw = _col.shape
+                _sc = min(1.8, 480.0 / _cw) if _cw < 480 else 1.0
+                _col_u = cv2.resize(_col, (int(_cw * _sc), int(_ch * _sc)),
+                                    interpolation=cv2.INTER_CUBIC) if _sc > 1.02 else _col
+                _png = os.path.join(tmp, f"col-{page_no}-{_ci}.png")
+                _ok, _buf = cv2.imencode(".png", _col_u)
+                if _ok:
+                    _buf.tofile(_png)
+                    _jobs.append((_ci, _png))
+            def _col_job(job):
+                _ci, _png = job
+                return _ci, _pc_ocr_rapid(_png, small=True)
+            for _ci, _lines in _pc_parallel(_col_job, _jobs, stop=stop):
+                _col_lines[_ci] = _lines
         for ci, (x0, x1) in enumerate(cols, 1):
             _pc_check_stop(stop)
             if progress:
@@ -11831,12 +12107,15 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
             ch, cw = col.shape
             sc = min(1.8, 480.0 / cw) if cw < 480 else 1.0
             col_u = cv2.resize(col, (int(cw * sc), int(ch * sc)), interpolation=cv2.INTER_CUBIC) if sc > 1.02 else col
-            col_png = os.path.join(tmp, f"col-{page_no}-{ci}.png")
-            ok, buf = cv2.imencode(".png", col_u)
-            if not ok:
-                continue
-            buf.tofile(col_png)
-            lines = _pc_ocr_rapid(col_png, small=True)
+            if ci in _col_lines:
+                lines = _col_lines[ci]
+            else:
+                col_png = os.path.join(tmp, f"col-{page_no}-{ci}.png")
+                ok, buf = cv2.imencode(".png", col_u)
+                if not ok:
+                    continue
+                buf.tofile(col_png)
+                lines = _pc_ocr_rapid(col_png, small=True)
             if not lines:
                 continue
             items = sorted(
@@ -11928,6 +12207,36 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
             # العدد المتوقع في العمود من العلامات نفسها: لو اللي اتقرا
             # أقل، المسار ده مش موثوق والصفحة ترجع لمسار الشبكة
             _expected_total += _exp_col
+            # القراءة التانية المكبّرة لكل إيصال في العمود بالتوازي
+            # (ملف صفحة واحدة ودقيق) بدل إيصال ورا إيصال؛ الدمج
+            # واسترجاع الشريط يفضلوا تسلسليين زي ما هم
+            _pre2 = {}
+            if parallel_inner and accurate and len(buckets) > 1:
+                _jobs2 = []
+                for _ri, _b in enumerate(buckets, 1):
+                    if not _b:
+                        continue
+                    _bl = max(0, x0 - 6)
+                    _br = min(W, x1 + 6)
+                    _bt = max(0, int(body_top + min(x.t for x in _b) - 18))
+                    _bb = min(H, int(body_top + max(x.b for x in _b) + 18))
+                    _raw = bgr[_bt:_bb, _bl:_br]
+                    if _raw.size == 0:
+                        continue
+                    _rg = cv2.cvtColor(_raw, cv2.COLOR_BGR2GRAY)
+                    _rsc = min(2.2, 760.0 / max(1, _rg.shape[1])) if _rg.shape[1] < 760 else 1.0
+                    _rgu = cv2.resize(_rg, (int(_rg.shape[1] * _rsc), int(_rg.shape[0] * _rsc)),
+                                      interpolation=cv2.INTER_CUBIC) if _rsc > 1.02 else _rg
+                    _png = os.path.join(tmp, f"rc2-{page_no}-{ci}-{_ri}.png")
+                    _ok, _buf = cv2.imencode(".png", _rgu)
+                    if _ok:
+                        _buf.tofile(_png)
+                        _jobs2.append((_ri, _png))
+                def _job2(job):
+                    _ri, _png = job
+                    return _ri, _pc_ocr_rapid(_png)
+                for _ri, _lines in _pc_parallel(_job2, _jobs2, stop=stop):
+                    _pre2[_ri] = _lines
             _col_recs = []
             for ri, b_items in enumerate(buckets, 1):
                 if not b_items:
@@ -11996,7 +12305,7 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                             ok2, buf2 = cv2.imencode(".png", rgu)
                             if ok2:
                                 buf2.tofile(rc_png)
-                                lines2 = _pc_ocr_rapid(rc_png)
+                                lines2 = _pre2[ri] if ri in _pre2 else _pc_ocr_rapid(rc_png)
                                 if lines2:
                                     lines2_local = [_PcLine(ln.text, ln.l / rsc, ln.t / rsc, ln.r / rsc, ln.b / rsc, conf=ln.conf) for ln in lines2]
                                 rec2 = _pc_parse_cell(lines2) if lines2 else None
@@ -12160,7 +12469,96 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
         return None
 
 
+
+def _pc_cache_dir():
+    return os.path.join(_sup_documents_base(), SUP_CARDS_DIRNAME, ".pc-cache")
+
+
+def _pc_cache_key(path, accurate):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return f"{h.hexdigest()}-{'acc' if accurate else 'fast'}-{APP_VERSION}.json"
+    except Exception:
+        return ""
+
+
+def _pc_cache_encode(obj):
+    if isinstance(obj, bytes):
+        return {"__b64__": base64.b64encode(obj).decode("ascii")}
+    if isinstance(obj, tuple):
+        return [_pc_cache_encode(x) for x in obj]
+    if isinstance(obj, list):
+        return [_pc_cache_encode(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _pc_cache_encode(v) for k, v in obj.items()}
+    return obj
+
+
+def _pc_cache_decode(obj):
+    if isinstance(obj, dict):
+        if set(obj) == {"__b64__"}:
+            return base64.b64decode(obj["__b64__"])
+        return {k: _pc_cache_decode(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pc_cache_decode(x) for x in obj]
+    return obj
+
+
 def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
+    """قراءة ملف دفع مع كاش بنتيجة الفحص لنفس بصمة الملف: إعادة
+    فحص نفس الملف بنفس المحتوى ترجع النتيجة فورًا بدل القراءة من
+    الأول. المفتاح بصمة المحتوى + وضع الدقة + رقم الإصدار، فأي
+    تعديل في الملف أو تحديث للبرنامج يبطل الكاش لوحده. الكاش في
+    فولدر فحص الكروت بس، ما بيلمسش الأرشيف ولا معاملاته."""
+    _pc_check_stop(stop)
+    key = _pc_cache_key(path, accurate)
+    cache_path = os.path.join(_pc_cache_dir(), key) if key else ""
+    if cache_path and os.path.isfile(cache_path):
+        try:
+            with open(cache_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            recs = _pc_cache_decode(data["recs"])
+            for r in recs:
+                if isinstance(r.get("_bounds"), list):
+                    r["_bounds"] = tuple(r["_bounds"])
+                if isinstance(r.get("_anchor"), list):
+                    r["_anchor"] = tuple(r["_anchor"])
+            if progress:
+                progress("نفس بصمة الملف اتفحصت قبل كده — النتيجة من الكاش ✓")
+            info = dict(data.get("info") or {})
+            info["from_cache"] = True
+            return recs, data.get("engine", ""), info
+        except Exception as e:
+            _log_silent("pc_cache_load", e)
+    recs, engine, info = _pc_read_payment_file_uncached(
+        path, progress=progress, accurate=accurate, stop=stop)
+    if cache_path:
+        try:
+            os.makedirs(_pc_cache_dir(), exist_ok=True)
+            tmp_path = cache_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump({"recs": _pc_cache_encode(recs), "engine": engine,
+                           "info": info}, fh, ensure_ascii=False)
+            os.replace(tmp_path, cache_path)
+            # حد للكاش: أحدث 40 نتيجة بس
+            files = sorted(
+                (os.path.join(_pc_cache_dir(), f)
+                 for f in os.listdir(_pc_cache_dir()) if f.endswith(".json")),
+                key=lambda f: os.path.getmtime(f), reverse=True)
+            for old in files[40:]:
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+        except Exception as e:
+            _log_silent("pc_cache_save", e)
+    return recs, engine, info
+
+
+def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None):
     """قراءة ملف إيصالات دفع (PDF أو صورة).
     دقيق: تحويل أعلى + إزالة ظلال/CLAHE/Adaptive + كل إيصال يتقص ويتكبر ويتعدل ميلانه ويتقرا لوحده.
     سريع: تمريرات الصفحة بس. اختلاف القراءات على مبلغ/كارت/رقم إيصال = مش معروف ومحتاج مراجعة."""
@@ -12176,38 +12574,51 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
             pages = [path]
         else:
             raise RuntimeError("ملف الدفع لازم يكون PDF أو صورة")
-        all_recs = []
-        for pi, page_path in enumerate(pages, 1):
+        def _read_page(job):
+            # صفحة واحدة كاملة (أعمدة أو شبكة) — الصفحات بتتقرا
+            # بالتوازي على الأنوية، كل عامل بمحركه وملفاته المؤقتة
+            # لوحده، والنتيجة بتتجمع بترتيب الصفحات زي التسلسلي.
+            pi, page_path = job
+            page_recs = []
+            engines = set()
+            tmp_page = os.path.join(tmp, f"page-{pi}")
+            os.makedirs(tmp_page, exist_ok=True)
             _pc_check_stop(stop)
             if progress:
                 progress(f"قراءة صفحة {pi} من {len(pages)}…")
-            # المسار الجديد (فصل الأعمدة + إزالة الحبر الأزرق + RapidOCR Grayscale):
-            # أسرع ~4-5x وأدق بكتير من إجبار Tesseract على شبكة 5 أعمدة دفعة واحدة.
-            col_recs = _pc_read_columns_rapid(page_path, pi, tmp, progress=progress, stop=stop, accurate=accurate)
+            col_recs = _pc_read_columns_rapid(page_path, pi, tmp_page, progress=progress, stop=stop, accurate=accurate, parallel_inner=(len(pages) == 1))
             if col_recs:
                 engines.add(_pc_rapid_label())
-                all_recs.extend(col_recs)
-                continue
+                return col_recs, engines
             from PIL import Image
             with Image.open(page_path) as im:
                 pw, ph = im.size
-            variants = [page_path]
-            for level in (1, 2):
-                enh = os.path.join(tmp, f"enh{level}-{pi}.png")
-                try:
-                    variants.append(_pc_enhance_image(page_path, enh, level))
-                except Exception as e:
-                    _log_silent("pc_enhance", e)
+            # مسار الرجوع خفيف: RapidOCR الأول على الصفحة زي ما هي،
+            # وباقي المحركات عند الاختلاف/النقص بس (قبل كده كل
+            # تمريرة كانت بتشتغل دايمًا وWindows OCR عملية لكل صورة)
             prefer = ["", "Tesseract", "Windows OCR"]
             passes, pass_lines = [], []
-            for vi, variant in enumerate(variants[:2]):
+
+            def _variant(vi):
+                if vi == 0:
+                    return page_path
+                enh = os.path.join(tmp_page, f"enh{vi}-{pi}.png")
+                try:
+                    return _pc_enhance_image(page_path, enh, vi)
+                except Exception as e:
+                    _log_silent("pc_enhance", e)
+                    return page_path
+
+            def _do_pass(vi):
                 _pc_check_stop(stop)
-                lines, engine = _pc_ocr_image(variant, vi, prefer=prefer[vi])
+                lines, engine = _pc_ocr_image(_variant(vi), vi, prefer=prefer[vi])
                 engines.add(engine)
                 if vi:
                     lines = [_PcLine(x.text, x.l - 24, x.t - 24, x.r - 24, x.b - 24, conf=x.conf) for x in lines]
                 pass_lines.append(lines)
                 passes.append(_pc_extract_page(lines, pi, pw, ph))
+
+            _do_pass(0)
 
             def _anchors_of(all_lines):
                 return [(x.cx, x.cy) for ls in all_lines for x in ls
@@ -12286,20 +12697,19 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                                      marker_points=_markers_of(pass_lines),
                                      evidence=_evidence_of(pass_lines))
             by_place = _build_by_place(geom, passes, pi)
-            need_third = any(
-                len({(r["card"], r["amount"], r["receipt_no"]) for r in rs}) > 1
-                or any(not r["card"] or r["amount"] is None or not r["receipt_no"]
-                       for r in rs if not r.get("_synthetic"))
-                or any(r.get("_synthetic") for r in rs)
-                for rs in by_place.values())
-            if need_third and len(variants) > 2:
+            def _need_more():
+                return any(
+                    len({(r["card"], r["amount"], r["receipt_no"]) for r in rs}) > 1
+                    or any(not r["card"] or r["amount"] is None or not r["receipt_no"]
+                           for r in rs if not r.get("_synthetic"))
+                    or any(r.get("_synthetic") for r in rs)
+                    for rs in by_place.values())
+
+            for _vi in (1, 2):
+                if not _need_more():
+                    break
                 try:
-                    _pc_check_stop(stop)
-                    lines, engine = _pc_ocr_image(variants[2], 2, prefer=prefer[2])
-                    engines.add(engine)
-                    lines = [_PcLine(x.text, x.l - 24, x.t - 24, x.r - 24, x.b - 24, conf=x.conf) for x in lines]
-                    pass_lines.append(lines)
-                    passes.append(_pc_extract_page(lines, pi, pw, ph))
+                    _do_pass(_vi)
                     geom = _pc_grid_geometry(_anchors_of(pass_lines), pw, ph,
                                              marker_points=_markers_of(pass_lines),
                                              evidence=_evidence_of(pass_lines)) or geom
@@ -12307,8 +12717,38 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                 except _PcStopped:
                     raise
                 except Exception as e:
-                    _log_silent("pc_third_pass", e)
+                    _log_silent("pc_extra_pass", e)
+                    break
             places = sorted(by_place, key=lambda s_: [int(x) for x in re.findall(r"\d+", s_)])
+            # لو مفيش RapidOCR ولا Tesseract، قصّات الصفحة كلها
+            # بتتقرا بـWindows OCR في عملية واحدة بدل عملية لكل قصّة
+            _win_crops = {}
+            if (sys.platform == "win32" and _pc_rapid_engine() is None
+                    and not _pc_tesseract_exe()):
+                try:
+                    _jobs = []
+                    for _ci, _place in enumerate(places, 1):
+                        _rs = by_place[_place]
+                        _bounds = next((r.get("_bounds") for r in _rs
+                                        if r.get("_bounds")), None)
+                        _synth = bool(_rs and _rs[0].get("_synthetic"))
+                        if _bounds and (_synth or accurate):
+                            _cp, _rp = _pc_crop_receipt(
+                                page_path, _bounds, tmp_page,
+                                f"crop-{pi}-{_ci}.png")
+                            _jobs.append((_place, _cp, _rp))
+                    if _jobs:
+                        _win_lines = _pc_ocr_windows_many(
+                            [j[1] for j in _jobs]) or []
+                        for (_place, _cp, _rp), _lines in zip(_jobs, _win_lines):
+                            _win_crops[_place] = (_lines, _rp)
+                        if _win_crops:
+                            engines.add("Windows OCR")
+                except _PcStopped:
+                    raise
+                except Exception as e:
+                    _log_silent("pc_win_batch", e)
+                    _win_crops = {}
             for ci, place in enumerate(places, 1):
                 _pc_check_stop(stop)
                 rs = by_place[place]
@@ -12321,13 +12761,18 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                         # القيمة الغلط الموجودة لازم حد يتحداها، مش
                         # الناقص بس. السريع مقصوص الخانات الفايتة بس.
                         if synthetic or accurate:
-                            crop_path, review_png = _pc_crop_receipt(
-                                page_path, bounds, tmp, f"crop-{pi}-{ci}.png")
                             if progress:
                                 progress(f"صفحة {pi} من {len(pages)} — إيصال {ci} من {len(places)}…")
                             alt = "Tesseract" if any("RapidOCR" in e for e in engines) else _pc_rapid_label()
-                            lines, engine = _pc_ocr_image(crop_path, 1, prefer=alt)
-                            engines.add(engine)
+                            if place in _win_crops:
+                                lines, review_png = _win_crops[place]
+                                engine = "Windows OCR"
+                                crop_path = os.path.join(tmp_page, f"crop-{pi}-{ci}.png")
+                            else:
+                                crop_path, review_png = _pc_crop_receipt(
+                                    page_path, bounds, tmp_page, f"crop-{pi}-{ci}.png")
+                                lines, engine = _pc_ocr_image(crop_path, 1, prefer=alt)
+                                engines.add(engine)
                             crop_rec = _pc_parse_cell(lines)
                             def _incomplete(rec):
                                 return (rec is None or not rec.get("card")
@@ -12368,9 +12813,9 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                             alt_crop_path = ""
                             if (crop_rec is None or not crop_rec.get("card")
                                     or crop_rec.get("amount") is None or not crop_rec.get("receipt_no")):
-                                _alt = os.path.join(tmp, f"alt_crop-{pi}-{ci}.png")
+                                _alt = os.path.join(tmp_page, f"alt_crop-{pi}-{ci}.png")
                                 if _pc_enhance_thermal_cv2(
-                                        os.path.join(tmp, f"raw_crop-{pi}-{ci}.png"),
+                                        os.path.join(tmp_page, f"raw_crop-{pi}-{ci}.png"),
                                         _alt, mode="adaptive", border=20, deskew=True):
                                     alt_crop_path = _alt
                             if alt_crop_path:
@@ -12386,7 +12831,7 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                                 try:
                                     import cv2 as _cv2
                                     _raw = _cv2.imread(
-                                        os.path.join(tmp, f"raw_crop-{pi}-{ci}.png"))
+                                        os.path.join(tmp_page, f"raw_crop-{pi}-{ci}.png"))
                                     _eng = _pc_rapid_engine()
                                     if _raw is not None and _eng is not None:
                                         _local = [_PcLine(x.text, x.l - 20, x.t - 20,
@@ -12437,7 +12882,7 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                                 crop_rec["place"] = place
                         else:
                             crop_path, review_png = _pc_crop_receipt(
-                                page_path, bounds, tmp, f"crop-{pi}-{ci}.png")
+                                page_path, bounds, tmp_page, f"crop-{pi}-{ci}.png")
                     except _PcStopped:
                         raise
                     except Exception as e:
@@ -12483,12 +12928,23 @@ def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
                     if review_png and (merged.get("review") or not merged.get("card")
                                        or merged.get("amount") is None or not merged.get("receipt_no")):
                         merged["_review_png"] = review_png
-                    all_recs.append(merged)
+                    page_recs.append(merged)
+            return page_recs, engines
+
+        all_recs = []
+        for _recs, _engines in _pc_parallel(
+                _read_page, list(enumerate(pages, 1)), stop=stop):
+            all_recs.extend(_recs)
+            engines.update(_engines)
         if not all_recs:
             raise RuntimeError("مفيش إيصالات كروت اتقرت من الملف — اتأكد إنه ملف إيصالات دفع (شبكة إيصالات)")
+        # الصف الوهمي المكرر بالكامل يتشال قبل الحكم (زي POS2) —
+        # بيغطي مسار الأعمدة والشبكة مع بعض
+        all_recs, _dropped_rows = _pc_drop_invented_duplicate_row(all_recs)
         _pc_judge(all_recs)
         a2r_info = _pc_apply_a2r_metadata(all_recs, _pc_a2r_metadata(path))
-        info = {"pages": len(pages), **a2r_info,
+        info = {"pages": len(pages), "workers": _pc_workers(),
+                "dropped_rows": _dropped_rows, **a2r_info,
                 "mode": "قراءة دقيقة حرارية (كل إيصال لوحده)" if accurate else "قراءة سريعة (الصفحة كلها)"}
         return all_recs, " + ".join(sorted(engines)), info
     finally:
