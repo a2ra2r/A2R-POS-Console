@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # نفسها من خيط الواجهة (show_from_system_tray) زي دوسة أيقونة الصينية بالظبط.
 _SINGLE_INSTANCE_MUTEX = None
 _VERSION_MUTEX = None
-_DISPLAY_VERSION = "v251"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
+_DISPLAY_VERSION = "v252"  # رقم العرض في رسالة التعارض — لازم يطابق APP_VERSION تحت
 _THIS_VERSION = "v149"  # لازم يطابق APP_VERSION تحت
 _SHOW_EVENT = None
 _SHOW_EVENT_NAME = "Local\\A2R_Insurance_Console_Show_v130"
@@ -218,7 +218,7 @@ except ImportError:
 # رقم موحّد (طلب أحمد 2026-12-31): اليوزر والمشرف والعامة نفس الرقم طول ما هو نفس
 # التعديل، واسم النسخة هو اللي يفرّق. أي تعديل مشترك بعد كده يزوّد الرقم واحد في
 # التلات فروع مع بعض (main/supervisor-cards/generic-user) والإنستولرات بتاخده منهم.
-APP_VERSION = "v251"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
+APP_VERSION = "v252"  # فرع المشرف: أقوى قراءة كروت محلية PP-OCRv6 medium + مميزات POS2 — قراءة 134v2/148 زي ما هي
 APP_OWNER = "Ahmed Ramadan"
 
 _SILENT_SEEN = {}
@@ -11981,7 +11981,7 @@ def _pc_choose_wide_column_split(cs, x0, x1, unit, page_w):
     return best[1] if best else [(x0, x1)]
 
 
-def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=False, parallel_inner=False):
+def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, accurate=True, parallel_inner=False):
     """مسار سريع ودقيق لشبكات الإيصالات (1..8 أعمدة):
     1) إزالة حبر القلم الجاف الأزرق مع الحفاظ على Grayscale النظيف (أفضل بكتير لـ RapidOCR).
     2) فصل الأعمدة بإسقاط الحبر العمودي (يتخطى شريط الهيدر العلوي بتاع A2R).
@@ -12109,15 +12109,14 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                 _sc = min(1.8, 480.0 / _cw) if _cw < 480 else 1.0
                 _col_u = cv2.resize(_col, (int(_cw * _sc), int(_ch * _sc)),
                                     interpolation=cv2.INTER_CUBIC) if _sc > 1.02 else _col
-                _png = os.path.join(tmp, f"col-{page_no}-{_ci}.png")
-                _ok, _buf = cv2.imencode(".png", _col_u)
-                if _ok:
-                    _buf.tofile(_png)
-                    _jobs.append((_ci, _png))
+                # الصورة من الذاكرة على طول بدل كتابة PNG على القرص
+                # وقراءتها تاني — نفس البكسلات بالظبط (PNG بلا فقد)
+                # فالدقة ما تتغيرش والشغل المكرر يتشال
+                _jobs.append((_ci, _col_u))
             def _col_job(job):
-                _ci, _png = job
+                _ci, _img = job
                 _t0 = time.time()
-                _r = _pc_ocr_rapid(_png, small=True)
+                _r = _pc_ocr_rapid(_img, small=True)
                 _pc_timing_add("columns", time.time() - _t0)
                 return _ci, _r
             for _ci, _lines in _pc_parallel(_col_job, _jobs, stop=stop):
@@ -12133,13 +12132,8 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
             if ci in _col_lines:
                 lines = _col_lines[ci]
             else:
-                col_png = os.path.join(tmp, f"col-{page_no}-{ci}.png")
-                ok, buf = cv2.imencode(".png", col_u)
-                if not ok:
-                    continue
-                buf.tofile(col_png)
                 _t0 = time.time()
-                lines = _pc_ocr_rapid(col_png, small=True)
+                lines = _pc_ocr_rapid(col_u, small=True)
                 _pc_timing_add("columns", time.time() - _t0)
             if not lines:
                 continue
@@ -12258,15 +12252,11 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                     _rsc = min(2.2, 760.0 / max(1, _rg.shape[1])) if _rg.shape[1] < 760 else 1.0
                     _rgu = cv2.resize(_rg, (int(_rg.shape[1] * _rsc), int(_rg.shape[0] * _rsc)),
                                       interpolation=cv2.INTER_CUBIC) if _rsc > 1.02 else _rg
-                    _png = os.path.join(tmp, f"rc2-{page_no}-{ci}-{_ri}.png")
-                    _ok, _buf = cv2.imencode(".png", _rgu)
-                    if _ok:
-                        _buf.tofile(_png)
-                        _jobs2.append((_ri, _png))
+                    _jobs2.append((_ri, _rgu))
                 def _job2(job):
-                    _ri, _png = job
+                    _ri, _img = job
                     _t0 = time.time()
-                    _r = _pc_ocr_rapid(_png, small=not accurate)
+                    _r = _pc_ocr_rapid(_img, small=not accurate)
                     _pc_timing_add("second_read", time.time() - _t0)
                     return _ri, _r
                 for _ri, _lines in _pc_parallel(_job2, _jobs2, stop=stop):
@@ -12335,15 +12325,12 @@ def _pc_read_columns_rapid(page_path, page_no, tmp, progress=None, stop=None, ac
                             rg = cv2.cvtColor(raw_crop, cv2.COLOR_BGR2GRAY)
                             rsc = min(2.2, 760.0 / max(1, rg.shape[1])) if rg.shape[1] < 760 else 1.0
                             rgu = cv2.resize(rg, (int(rg.shape[1] * rsc), int(rg.shape[0] * rsc)), interpolation=cv2.INTER_CUBIC) if rsc > 1.02 else rg
-                            rc_png = os.path.join(tmp, f"rc2-{page_no}-{ci}-{ri}.png")
-                            ok2, buf2 = cv2.imencode(".png", rgu)
-                            if ok2:
-                                buf2.tofile(rc_png)
+                            if True:
                                 if ri in _pre2:
                                     lines2 = _pre2[ri]
                                 else:
                                     _t0 = time.time()
-                                    lines2 = _pc_ocr_rapid(rc_png, small=not accurate)
+                                    lines2 = _pc_ocr_rapid(rgu, small=not accurate)
                                     _pc_timing_add("second_read", time.time() - _t0)
                                 if lines2:
                                     lines2_local = [_PcLine(ln.text, ln.l / rsc, ln.t / rsc, ln.r / rsc, ln.b / rsc, conf=ln.conf) for ln in lines2]
@@ -12547,7 +12534,7 @@ def _pc_cache_decode(obj):
     return obj
 
 
-def _pc_read_payment_file(path, progress=None, accurate=False, stop=None):
+def _pc_read_payment_file(path, progress=None, accurate=True, stop=None):
     """قراءة ملف دفع مع كاش بنتيجة الفحص لنفس بصمة الملف: إعادة
     فحص نفس الملف بنفس المحتوى ترجع النتيجة فورًا بدل القراءة من
     الأول. المفتاح بصمة المحتوى + وضع الدقة + رقم الإصدار، فأي
@@ -12598,7 +12585,7 @@ def _pc_read_payment_file(path, progress=None, accurate=False, stop=None):
     return recs, engine, info
 
 
-def _pc_read_payment_file_uncached(path, progress=None, accurate=False, stop=None):
+def _pc_read_payment_file_uncached(path, progress=None, accurate=True, stop=None):
     """قراءة ملف إيصالات دفع (PDF أو صورة).
     دقيق: تحويل أعلى + إزالة ظلال/CLAHE/Adaptive + كل إيصال يتقص ويتكبر ويتعدل ميلانه ويتقرا لوحده.
     سريع: تمريرات الصفحة بس. اختلاف القراءات على مبلغ/كارت/رقم إيصال = مش معروف ومحتاج مراجعة."""
@@ -13083,7 +13070,7 @@ def _pc_write_cross_day(file_recs, out_path):
 
 
 def sup_cards_check(folder_path, day, payment_files, progress=None, compare=True,
-                    accurate=False, cross_day=False, save_with_day=True, stop=None):
+                    accurate=True, cross_day=False, save_with_day=True, stop=None):
     """فحص كروت حر للمشرف: أي ملفات دفع، مقارنة اختيارية بيوم أرشيف، إكسل لكل ملف.
     تقرير فقط — مفيش أي تعديل على معاملات الأرشيف. ملف يفشل ما يوقفش الباقي."""
     import hashlib as _hashlib
@@ -31055,11 +31042,11 @@ class MainWindow(QWidget, core.ConsoleLogic):
             opt_row = QHBoxLayout()
             opt_row.setSpacing(10)
             grp_mode = QButtonGroup(dlg)
-            r_acc = QRadioButton("قراءة دقيقة حرارية (أبطأ جدًا — كل إيصال لوحده)")
-            r_fast = QRadioButton("قراءة سريعة")
+            r_acc = QRadioButton("قراءة دقيقة حرارية (الافتراضية — أبطأ، كل إيصال لوحده)")
+            r_fast = QRadioButton("قراءة سريعة (أقل دقة)")
             grp_mode.addButton(r_acc)
             grp_mode.addButton(r_fast)
-            r_fast.setChecked(True)
+            r_acc.setChecked(True)
             opt_row.addWidget(r_acc)
             opt_row.addWidget(r_fast)
             opt_row.addStretch(1)
