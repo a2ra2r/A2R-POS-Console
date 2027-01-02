@@ -331,7 +331,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit $tag --title $title --latest=false
           } else {
-            gh release create $tag @files --latest=false --title $title --notes $notes
+            # --target على كوميت البناء نفسه عشان التاج يرتبط بفرع installer مش بالفرع الافتراضي (main). التاج الموجود أصلًا ما بيتحركش.
+            gh release create $tag @files --target "${{ github.sha }}" --latest=false --title $title --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $rels = gh release list --limit 100 --json tagName,publishedAt | ConvertFrom-Json
